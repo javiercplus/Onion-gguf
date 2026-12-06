@@ -39,6 +39,7 @@ add_library(gguf_stream STATIC
     src/io_uring_reader.cpp
     src/memory_pool.cpp
     src/vram_ring_buffer.cpp
+    src/vram_layer_cache.cpp
     src/moe_router.cpp
     src/pipeline.cpp
 )

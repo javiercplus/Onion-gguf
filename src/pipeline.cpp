@@ -40,28 +40,43 @@ ggml_tensor* find_resident_or_null(const std::unordered_map<std::string, ggml_te
     return (it == map.end()) ? nullptr : it->second;
 }
 
+struct LayerTensorView {
+    const VramLayerCache& cache;
+    const VramRingBuffer& ring;
+    int layer_idx;
+    size_t vram_slot;
+    bool pinned;
+
+    ggml_tensor* get(const std::string& name) const {
+        return pinned ? cache.get_tensor(layer_idx, name) : ring.get_tensor(vram_slot, name);
+    }
+
+    ggml_tensor* try_get(const std::string& name) const noexcept {
+        return pinned ? cache.try_get_tensor(layer_idx, name) : ring.try_get_tensor(vram_slot, name);
+    }
+};
+
 ggml_tensor* build_gqa_attention(ggml_context* ctx,
                                  const ModelHyperparams& hparams,
-                                 const VramRingBuffer& ring,
-                                 size_t vram_slot,
+                                 const LayerTensorView& weights,
                                  const std::string& prefix,
                                  ggml_tensor* cur) {
-    ggml_tensor* wq = ring.get_tensor(vram_slot, prefix + "attn_q.weight");
-    ggml_tensor* wk = ring.get_tensor(vram_slot, prefix + "attn_k.weight");
-    ggml_tensor* wv = ring.get_tensor(vram_slot, prefix + "attn_v.weight");
-    ggml_tensor* wo = ring.get_tensor(vram_slot, prefix + "attn_output.weight");
+    ggml_tensor* wq = weights.get(prefix + "attn_q.weight");
+    ggml_tensor* wk = weights.get(prefix + "attn_k.weight");
+    ggml_tensor* wv = weights.get(prefix + "attn_v.weight");
+    ggml_tensor* wo = weights.get(prefix + "attn_output.weight");
 
     ggml_tensor* q = ggml_mul_mat(ctx, wq, cur);
     ggml_tensor* k = ggml_mul_mat(ctx, wk, cur);
     ggml_tensor* v = ggml_mul_mat(ctx, wv, cur);
 
-    if (ggml_tensor* bq = ring.try_get_tensor(vram_slot, prefix + "attn_q.bias")) {
+    if (ggml_tensor* bq = weights.try_get(prefix + "attn_q.bias")) {
         q = ggml_add(ctx, q, bq);
     }
-    if (ggml_tensor* bk = ring.try_get_tensor(vram_slot, prefix + "attn_k.bias")) {
+    if (ggml_tensor* bk = weights.try_get(prefix + "attn_k.bias")) {
         k = ggml_add(ctx, k, bk);
     }
-    if (ggml_tensor* bv = ring.try_get_tensor(vram_slot, prefix + "attn_v.bias")) {
+    if (ggml_tensor* bv = weights.try_get(prefix + "attn_v.bias")) {
         v = ggml_add(ctx, v, bv);
     }
 
@@ -133,17 +148,25 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
         throw std::runtime_error("DoubleBufferedPipeline: ggml_gallocr_new failed");
     }
 
-    total_vram_bytes_ = index_.resident_vram_bytes() +
-                        2 * vram_ring_.slot_bytes() +
-                        (moe_vram_buf_.num_slots() > 0 ? moe_vram_buf_.slot_bytes() : 0);
-
     const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
-    if (budget_bytes > 0 && total_vram_bytes_ > budget_bytes) {
-        throw std::runtime_error("DoubleBufferedPipeline: required VRAM (" +
-                                 std::to_string(total_vram_bytes_ / (1024 * 1024)) +
+    const size_t base_vram = index_.resident_vram_bytes() +
+                             2 * vram_ring_.slot_bytes() +
+                             (moe_vram_buf_.num_slots() > 0 ? moe_vram_buf_.slot_bytes() : 0);
+
+    if (budget_bytes > 0 && base_vram > budget_bytes) {
+        throw std::runtime_error("DoubleBufferedPipeline: required base VRAM (" +
+                                 std::to_string(base_vram / (1024 * 1024)) +
                                  " MiB) exceeds --vram-budget (" +
                                  std::to_string(config.vram_budget_mb) + " MiB)");
     }
+
+    // Reserve ~256 MiB (or remaining headroom) for ggml_gallocr scratch & future KV cache
+    const size_t scratch_headroom = std::min<size_t>(256ULL * 1024ULL * 1024ULL, budget_bytes / 8);
+    const size_t pin_budget = (budget_bytes > base_vram + scratch_headroom)
+                                  ? (budget_bytes - base_vram - scratch_headroom)
+                                  : 0;
+    vram_cache_ = VramLayerCache(compute_backend_.get(), index_, reader_, pin_budget);
+    total_vram_bytes_ = base_vram + vram_cache_.vram_bytes();
 
     load_resident_tensors();
 
@@ -327,13 +350,15 @@ void DoubleBufferedPipeline::embed_token(int32_t token_id, std::vector<float>& o
 
 void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
                                                  size_t vram_slot,
+                                                 bool pinned,
                                                  std::vector<float>& hidden) {
     const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
-    ggml_tensor* attn_norm = vram_ring_.get_tensor(vram_slot, prefix + "attn_norm.weight");
-    ggml_tensor* ffn_norm  = vram_ring_.get_tensor(vram_slot, prefix + "ffn_norm.weight");
-    ggml_tensor* w_gate    = vram_ring_.get_tensor(vram_slot, prefix + "ffn_gate.weight");
-    ggml_tensor* w_up      = vram_ring_.get_tensor(vram_slot, prefix + "ffn_up.weight");
-    ggml_tensor* w_down    = vram_ring_.get_tensor(vram_slot, prefix + "ffn_down.weight");
+    const LayerTensorView weights{vram_cache_, vram_ring_, layer_idx, vram_slot, pinned};
+    ggml_tensor* attn_norm = weights.get(prefix + "attn_norm.weight");
+    ggml_tensor* ffn_norm  = weights.get(prefix + "ffn_norm.weight");
+    ggml_tensor* w_gate    = weights.get(prefix + "ffn_gate.weight");
+    ggml_tensor* w_up      = weights.get(prefix + "ffn_up.weight");
+    ggml_tensor* w_down    = weights.get(prefix + "ffn_down.weight");
 
     const int64_t n_embd = index_.hparams().n_embd;
     const float eps      = index_.hparams().rms_norm_eps;
@@ -351,7 +376,7 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     ggml_tensor* cur = ggml_rms_norm(ctx.get(), x, eps);
     cur = ggml_mul(ctx.get(), cur, attn_norm);
 
-    ggml_tensor* attn_out = build_gqa_attention(ctx.get(), index_.hparams(), vram_ring_, vram_slot, prefix, cur);
+    ggml_tensor* attn_out = build_gqa_attention(ctx.get(), index_.hparams(), weights, prefix, cur);
     ggml_tensor* h = ggml_add(ctx.get(), x, attn_out);
 
     ggml_tensor* ffn_in = ggml_rms_norm(ctx.get(), h, eps);
@@ -377,16 +402,20 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
         throw std::runtime_error("execute_dense_layer: ggml_backend_graph_compute failed");
     }
     ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-    vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
+    if (!pinned) {
+        vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
+    }
 }
 
 void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                                                size_t vram_slot,
+                                               bool pinned,
                                                std::vector<float>& hidden,
                                                TelemetryReport& telemetry) {
     const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
-    ggml_tensor* attn_norm = vram_ring_.get_tensor(vram_slot, prefix + "attn_norm.weight");
-    ggml_tensor* ffn_norm  = vram_ring_.get_tensor(vram_slot, prefix + "ffn_norm.weight");
+    const LayerTensorView weights{vram_cache_, vram_ring_, layer_idx, vram_slot, pinned};
+    ggml_tensor* attn_norm = weights.get(prefix + "attn_norm.weight");
+    ggml_tensor* ffn_norm  = weights.get(prefix + "ffn_norm.weight");
     ggml_tensor* router_w  = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
 
     const int64_t n_embd = index_.hparams().n_embd;
@@ -408,7 +437,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         ggml_set_input(x);
 
         ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
-        ggml_tensor* attn_out = build_gqa_attention(ctx.get(), index_.hparams(), vram_ring_, vram_slot, prefix, cur);
+        ggml_tensor* attn_out = build_gqa_attention(ctx.get(), index_.hparams(), weights, prefix, cur);
         ggml_tensor* h        = ggml_add(ctx.get(), x, attn_out);
         ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);
@@ -541,7 +570,9 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     telemetry.gpu_compute_ms += elapsed_ms(gpu_moe_t0, gpu_moe_t1);
 
     moe_vram_buf_.record_compute_done(0, compute_backend_.get());
-    vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
+    if (!pinned) {
+        vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
+    }
 
     telemetry.experts_loaded  += sel.expert_ids.size();
     telemetry.experts_skipped += static_cast<size_t>(plan.moe.n_experts) - sel.expert_ids.size();
@@ -602,48 +633,53 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
     embed_token(token_id, hidden);
 
     const int n_layers = static_cast<int>(index_.layers().size());
-    if (n_layers > 0) {
-        enqueue_prefetch(0, 0);
+    const int first_stream_layer = static_cast<int>(vram_cache_.pinned_layer_count());
+    if (first_stream_layer < n_layers) {
+        enqueue_prefetch(first_stream_layer, static_cast<size_t>(first_stream_layer % 2));
     }
 
     for (int L = 0; L < n_layers; ++L) {
+        const bool pinned = vram_cache_.is_pinned(L);
         const size_t cur_slot = static_cast<size_t>(L % 2);
-        if (L + 1 < n_layers) {
-            enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));
-        }
-
-        PinnedHostPool::SlotMetadata meta;
-        if (!host_pool_.acquire_for_dma(cur_slot, meta)) {
-            std::lock_guard<std::mutex> lock(io_mtx_);
-            if (io_error_) {
-                std::rethrow_exception(io_error_);
-            }
-            throw std::runtime_error("DoubleBufferedPipeline: aborted while waiting for host slot");
-        }
-
-        telemetry.nvme_read_ms += meta.nvme_read_ms;
-        telemetry.bytes_read_nvme += meta.bytes_read;
-
-        vram_ring_.wait_compute_done(cur_slot);
         const LayerPlan& plan = index_.layers().at(static_cast<size_t>(L));
-        vram_ring_.bind_layer(cur_slot, plan);
 
-        const auto dma_t0 = Clock::now();
-        ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
-        vram_ring_.upload_slot_async(cur_slot, xfer, plan, host_pool_.slot_data(cur_slot), meta.tensor_host_offsets);
-        const auto dma_t1 = Clock::now();
+        if (!pinned) {
+            if (L + 1 < n_layers) {
+                enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));
+            }
 
-        telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
-        telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+            PinnedHostPool::SlotMetadata meta;
+            if (!host_pool_.acquire_for_dma(cur_slot, meta)) {
+                std::lock_guard<std::mutex> lock(io_mtx_);
+                if (io_error_) {
+                    std::rethrow_exception(io_error_);
+                }
+                throw std::runtime_error("DoubleBufferedPipeline: aborted while waiting for host slot");
+            }
 
-        host_pool_.release_slot(cur_slot);
-        vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
+            telemetry.nvme_read_ms += meta.nvme_read_ms;
+            telemetry.bytes_read_nvme += meta.bytes_read;
+
+            vram_ring_.wait_compute_done(cur_slot);
+            vram_ring_.bind_layer(cur_slot, plan);
+
+            const auto dma_t0 = Clock::now();
+            ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+            vram_ring_.upload_slot_async(cur_slot, xfer, plan, host_pool_.slot_data(cur_slot), meta.tensor_host_offsets);
+            const auto dma_t1 = Clock::now();
+
+            telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+            telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+
+            host_pool_.release_slot(cur_slot);
+            vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
+        }
 
         if (plan.moe.is_moe) {
-            execute_moe_layer(L, cur_slot, hidden, telemetry);
+            execute_moe_layer(L, cur_slot, pinned, hidden, telemetry);
         } else {
             const auto gpu_t0 = Clock::now();
-            execute_dense_layer(L, cur_slot, hidden);
+            execute_dense_layer(L, cur_slot, pinned, hidden);
             const auto gpu_t1 = Clock::now();
             telemetry.gpu_compute_ms += elapsed_ms(gpu_t0, gpu_t1);
         }

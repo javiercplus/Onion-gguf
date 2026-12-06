@@ -3,6 +3,7 @@
 #include "gguf_stream/gguf_parser.hpp"
 #include "gguf_stream/io_uring_reader.hpp"
 #include "gguf_stream/memory_pool.hpp"
+#include "gguf_stream/vram_layer_cache.hpp"
 #include "gguf_stream/vram_ring_buffer.hpp"
 
 #include "ggml-alloc.h"
@@ -72,6 +73,7 @@ public:
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
+    [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
 
 private:
     struct IoTask {
@@ -85,9 +87,10 @@ private:
     void io_worker_loop(std::stop_token stoken);
 
     void embed_token(int32_t token_id, std::vector<float>& out_hidden);
-    void execute_dense_layer(int layer_idx, size_t vram_slot, std::vector<float>& hidden);
+    void execute_dense_layer(int layer_idx, size_t vram_slot, bool pinned, std::vector<float>& hidden);
     void execute_moe_layer(int layer_idx,
                            size_t vram_slot,
+                           bool pinned,
                            std::vector<float>& hidden,
                            TelemetryReport& telemetry);
     void compute_logits(const std::vector<float>& hidden, std::vector<float>& out_logits);
@@ -98,6 +101,7 @@ private:
     IoUringReader reader_;
     PinnedHostPool host_pool_;
     VramRingBuffer vram_ring_;
+    VramLayerCache vram_cache_;
 
     // Phase 3: Dedicated MoE active-expert staging (allocated only if model has MoE layers)
     AlignedHostBuffer moe_host_buf_;

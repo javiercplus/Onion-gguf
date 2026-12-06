@@ -217,6 +217,7 @@ int main(int argc, char** argv) {
                   << "Backend    : " << pipeline.backend_name() << "\n"
                   << "I/O Engine : " << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
                   << " (O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
+                  << "Pinned     : " << pipeline.pinned_layers() << " / " << hp.n_layers << " layers in VRAM\n"
                   << "VRAM Usage : " << std::fixed << std::setprecision(2)
                   << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
                   << " MiB / " << cfg.vram_budget_mb << " MiB budget\n"
