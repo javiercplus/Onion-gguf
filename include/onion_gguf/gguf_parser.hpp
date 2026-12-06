@@ -52,8 +52,11 @@ struct ModelHyperparams {
     int n_layers = 0;
     int n_embd = 0;
     int n_ff = 0;
+    int n_ff_exp = 0;
     int n_head = 0;
     int n_head_kv = 0;
+    int key_length = 0;
+    int value_length = 0;
     int n_vocab = 0;
     int n_experts = 0;
     int n_experts_used = 0;
@@ -74,6 +77,9 @@ public:
     [[nodiscard]] const std::vector<TensorLocation>& resident_tensors() const noexcept {
         return resident_tensors_;
     }
+    [[nodiscard]] const std::vector<TensorLocation>& auxiliary_tensors() const noexcept {
+        return auxiliary_tensors_;
+    }
     [[nodiscard]] const std::vector<LayerPlan>& layers() const noexcept { return layers_; }
     [[nodiscard]] size_t max_layer_io_bytes() const noexcept { return max_layer_io_bytes_; }
     [[nodiscard]] size_t max_layer_vram_bytes() const noexcept { return max_layer_vram_bytes_; }
@@ -86,6 +92,7 @@ private:
     ModelHyperparams hparams_;
     uint64_t data_offset_ = 0;
     std::vector<TensorLocation> resident_tensors_;
+    std::vector<TensorLocation> auxiliary_tensors_;
     std::vector<LayerPlan> layers_;
     size_t max_layer_io_bytes_ = 0;
     size_t max_layer_vram_bytes_ = 0;

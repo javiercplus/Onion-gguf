@@ -59,9 +59,9 @@ struct LayerTensorView {
 };
 
 int64_t infer_kv_dim(const GgufIndex& idx) {
-    if (!idx.layers().empty()) {
-        for (const auto& t : idx.layers()[0].tensors) {
-            if (t.name == "blk.0.attn_k.weight") {
+    for (const auto& layer : idx.layers()) {
+        for (const auto& t : layer.tensors) {
+            if (t.name.ends_with(".attn_k.weight")) {
                 return t.ne[1];
             }
         }
@@ -69,11 +69,15 @@ int64_t infer_kv_dim(const GgufIndex& idx) {
     const int64_t n_embd = std::max<int64_t>(1, idx.hparams().n_embd);
     const int64_t n_head = std::max<int64_t>(1, idx.hparams().n_head);
     const int64_t n_kv   = idx.hparams().n_head_kv > 0 ? idx.hparams().n_head_kv : n_head;
+    if (idx.hparams().key_length > 0) {
+        return static_cast<int64_t>(idx.hparams().key_length) * n_kv;
+    }
     return (n_embd / n_head) * n_kv;
 }
 
 int infer_rope_mode(const std::string& arch) noexcept {
-    if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen3" || arch == "qwen3moe") {
+    if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen3" || arch == "qwen3moe" ||
+        arch == "qwen4" || arch == "qwen4exp") {
         return GGML_ROPE_TYPE_NEOX;
     }
     return GGML_ROPE_TYPE_NORMAL;
@@ -155,9 +159,16 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     const int rope_mode = infer_rope_mode(hparams.arch);
     const int n_ctx_orig = hparams.context_length > 0 ? hparams.context_length : 4096;
 
-    // Reshape for RoPE: [head_dim, n_heads, n_tokens(=1)]
+    // Reshape for QK-Norm (Qwen3/Qwen4) and RoPE: [head_dim, n_heads, n_tokens(=1)]
     ggml_tensor* q_3d = ggml_reshape_3d(ctx, q, head_dim, n_head, 1);
     ggml_tensor* k_3d = ggml_reshape_3d(ctx, k, head_dim, n_head_kv, 1);
+
+    if (ggml_tensor* q_norm = weights.try_get(prefix + "attn_q_norm.weight")) {
+        q_3d = ggml_mul(ctx, ggml_rms_norm(ctx, q_3d, hparams.rms_norm_eps), q_norm);
+    }
+    if (ggml_tensor* k_norm = weights.try_get(prefix + "attn_k_norm.weight")) {
+        k_3d = ggml_mul(ctx, ggml_rms_norm(ctx, k_3d, hparams.rms_norm_eps), k_norm);
+    }
 
     ggml_tensor* q_rope = ggml_rope_ext(ctx, q_3d, pos_tensor, nullptr,
                                         rope_dims, rope_mode, n_ctx_orig,

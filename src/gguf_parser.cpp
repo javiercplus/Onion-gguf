@@ -65,6 +65,13 @@ bool is_resident_layer_tensor(std::string_view name) noexcept {
            name.find("shexp") != std::string_view::npos;
 }
 
+bool is_auxiliary_non_block_tensor(std::string_view name) noexcept {
+    // Large auxiliary non-block tables (e.g., Qwen4 per_layer_token_embd.weight, 11 GiB)
+    // must not be counted as mandatory resident VRAM.
+    return name == "per_layer_token_embd.weight" ||
+           name.find("per_layer_") != std::string_view::npos;
+}
+
 bool is_moe_packed_expert_tensor(std::string_view name) noexcept {
     return name.ends_with("ffn_gate_exps.weight") ||
            name.ends_with("ffn_up_exps.weight") ||
@@ -120,9 +127,12 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
 
     index.hparams_.n_layers       = get_int_kv(ctx.get(), arch + ".block_count", 0);
     index.hparams_.n_embd         = get_int_kv(ctx.get(), arch + ".embedding_length", 0);
-    index.hparams_.n_ff           = get_int_kv(ctx.get(), arch + ".feed_forward_length", 0);
+    index.hparams_.n_ff_exp       = get_int_kv(ctx.get(), arch + ".expert_feed_forward_length", 0);
+    index.hparams_.n_ff           = get_int_kv(ctx.get(), arch + ".feed_forward_length", index.hparams_.n_ff_exp);
     index.hparams_.n_head         = get_int_kv(ctx.get(), arch + ".attention.head_count", 0);
     index.hparams_.n_head_kv      = get_int_kv(ctx.get(), arch + ".attention.head_count_kv", index.hparams_.n_head);
+    index.hparams_.key_length     = get_int_kv(ctx.get(), arch + ".attention.key_length", 0);
+    index.hparams_.value_length   = get_int_kv(ctx.get(), arch + ".attention.value_length", 0);
     index.hparams_.n_experts      = get_int_kv(ctx.get(), arch + ".expert_count", 0);
     index.hparams_.n_experts_used = get_int_kv(ctx.get(), arch + ".expert_used_count", 0);
     index.hparams_.rms_norm_eps   = get_float_kv(ctx.get(), arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
@@ -187,18 +197,26 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         }
 
         const int blk = parse_block_index(loc.name);
-        if (blk < 0 || is_resident_layer_tensor(loc.name)) {
+        if (blk < 0 && is_auxiliary_non_block_tensor(loc.name)) {
+            index.auxiliary_tensors_.push_back(std::move(loc));
+        } else if (blk < 0 || is_resident_layer_tensor(loc.name)) {
             index.resident_vram_bytes_ += align_up_size(loc.raw_size, vram_alignment);
             index.resident_tensors_.push_back(std::move(loc));
         } else if (is_moe_packed_expert_tensor(loc.name)) {
             auto& layer = index.layers_[static_cast<size_t>(blk)];
             layer.moe.is_moe = true;
-            layer.moe.n_experts = index.hparams_.n_experts > 0
-                                      ? index.hparams_.n_experts
-                                      : static_cast<int>(loc.ne[2]);
-            layer.moe.n_experts_used = index.hparams_.n_experts_used > 0
-                                           ? index.hparams_.n_experts_used
-                                           : 2;
+            const int detected_experts =
+                index.hparams_.n_experts > 0 ? index.hparams_.n_experts : static_cast<int>(loc.ne[2]);
+            layer.moe.n_experts = detected_experts;
+            if (index.hparams_.n_experts == 0 && detected_experts > 0) {
+                index.hparams_.n_experts = detected_experts;
+            }
+            const int detected_used =
+                index.hparams_.n_experts_used > 0 ? index.hparams_.n_experts_used : 2;
+            layer.moe.n_experts_used = std::min(detected_used, std::max(1, detected_experts));
+            if (index.hparams_.n_experts_used == 0) {
+                index.hparams_.n_experts_used = layer.moe.n_experts_used;
+            }
             if (loc.name.ends_with("ffn_gate_exps.weight")) {
                 layer.moe.gate_exps = std::move(loc);
             } else if (loc.name.ends_with("ffn_up_exps.weight")) {
