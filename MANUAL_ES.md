@@ -14,9 +14,16 @@ English: [MANUAL.md](MANUAL.md) · Resumen: [README.md](README.md) · Arquitectu
 - SDK de `Vulkan` + `glslc` (auto-detectado) y/o CUDA Toolkit
 - Opcional: `liburing-dev` (si no está instalado, `onion-gguf` usa syscalls directas `<linux/io_uring.h>`)
 
+**Compilación Vulkan (AMD / Intel / NVIDIA):**
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_VULKAN=ON
 cmake --build build -j
+```
+
+**Compilación NVIDIA CUDA (arquitectura Turing `sm_75` por defecto, ajustable con `-DCMAKE_CUDA_ARCHITECTURES`):**
+```bash
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF
+cmake --build build-cuda -j
 ```
 
 ### Opciones de CMake
@@ -24,7 +31,8 @@ cmake --build build -j
 | Opción | Por defecto | Descripción |
 | :--- | :--- | :--- |
 | `ONION_GGUF_VULKAN` | `ON` (si Vulkan + `glslc` están presentes) | Habilita el backend GPU Vulkan de `ggml` |
-| `ONION_GGUF_CUDA` | `OFF` | Habilita el backend CUDA de `ggml` + memoria fijada (`cudaHostRegister`) |
+| `ONION_GGUF_CUDA` | `OFF` | Habilita `ggml-cuda`, DMA fijado con `cudaHostRegister` (`CUDA::cudart`) y FlashAttention nativo en `Q8_0` |
+| `CMAKE_CUDA_ARCHITECTURES` | `75` (con `ONION_GGUF_CUDA=ON`) | Arquitectura SM objetivo (ej. `75` para Quadro T2000 / GTX 16xx / RTX 20xx, `86` para RTX 30xx, `89` para RTX 40xx) |
 | `ONION_GGUF_SANITIZERS` | `OFF` | Habilita `-fsanitize=address,undefined` para auditoría de memoria |
 
 ---
@@ -40,7 +48,7 @@ cmake --build build -j
 | `-n, --n-predict <N>` | `64` | Número máximo de tokens a generar |
 | `--vram-budget <MB>` | `3500` | Presupuesto máximo de VRAM en MiB; fija capas `0..K-1` y transmite `K..N-1` |
 | `--ctx-size <N>` | `4096` | Tamaño de ventana de contexto KV (probado hasta `32768+`) |
-| `--kv-type <f16\|q8_0>` | `f16` | Tipo de cuantización de la caché KV (`q8_0` reduce VRAM/disco a la mitad) |
+| `--kv-type <f16\|q8_0>` | `f16` | Tipo de cuantización de la caché KV (`q8_0` reduce VRAM/disco a la mitad; ruta rápida nativa `Q8_0` en CUDA) |
 | `--kv-offload-disk` | `off` | Vuelca bloques KV por capa a un archivo temporal `O_DIRECT` (`--kv-offload-nvme` alias compatible) |
 | `--kv-offload-dir <ruta>` | `/tmp` | Directorio/punto de montaje para volcado KV en disco (ej. `/mnt/nvme/tmp`) |
 | `--temp <float>` | `0.7` | Temperatura de muestreo |
@@ -50,7 +58,8 @@ cmake --build build -j
 | `--chat` | `auto` | Envuelve el prompt en ChatML (`<\|im_start\|>user\n...\n<\|im_start\|>assistant\n`) |
 | `--no-chat` | `off` | Desactiva ChatML automático incluso si existe `tokenizer.chat_template` |
 | `--gpu-device <idx>` | `0` | Índice del dispositivo GPU |
-| `--cpu` | `off` | Fuerza ejecución en CPU `ggml` |
+| `--backend <modo>` | `auto` | Selección de backend: `auto` (`CUDA0` → `Vulkan0` → `CPU`), `cuda`, `vulkan` o `cpu` |
+| `--cpu` | `off` | Fuerza ejecución en CPU `ggml` (alias de `--backend cpu`) |
 | `--benchmark` | `off` | Muestra telemetría por token y resumen agregado (Disco/PCIe/GPU) |
 | `--synthetic-moe` | `off` | Genera y mide un modelo GGUF sintético Qwen MoE |
 | `--synthetic-dense` | `off` | Genera y mide un modelo GGUF sintético denso |
@@ -81,6 +90,22 @@ cmake --build build -j
   -p "Cuenta del 1 al 10:" \
   --vram-budget 6500 --ctx-size 32768 --kv-type q8_0 \
   --kv-offload-disk --kv-offload-dir /tmp --chat -n 32 --greedy --benchmark
+```
+
+### Ajuste para GPU NVIDIA de 4 GB (Quadro T2000 / Turing `sm_75`)
+Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-budget 3200`), y usa `--kv-type q8_0` para activar la ruta rápida nativa `Q8_0` FlashAttention en CUDA junto con DMA PCIe sin copias (`cudaHostRegister`):
+```bash
+# Fijado 100% en VRAM para modelos <= 3B Q4_K_M:
+./build-cuda/onion-gguf-cli \
+  -m /ruta/al/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  -p "Escribe una función en C++20 para verificar números primos:" \
+  --backend cuda --vram-budget 3200 --ctx-size 4096 --kv-type q8_0 --chat -n 64 --greedy --benchmark
+
+# Streaming híbrido NVMe/SSD para modelos 7B+ en 4 GB de VRAM:
+./build-cuda/onion-gguf-cli \
+  -m /ruta/al/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
+  -p "Explica cómo funciona io_uring en Linux:" \
+  --backend cuda --vram-budget 3200 --ctx-size 4096 --kv-type q8_0 --kv-offload-disk --chat -n 64 --greedy --benchmark
 ```
 
 ### Streaming Híbrido por Capas (Simulación de GPU de 4 GB)

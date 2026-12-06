@@ -14,9 +14,16 @@ Español: [MANUAL_ES.md](MANUAL_ES.md) · Overview: [README.md](README.md) · Ar
 - `Vulkan` SDK + `glslc` (auto-detected) and/or CUDA Toolkit
 - Optional: `liburing-dev` (if absent, `onion-gguf` uses raw `<linux/io_uring.h>` syscalls directly)
 
+**Vulkan build (AMD / Intel / NVIDIA):**
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_VULKAN=ON
 cmake --build build -j
+```
+
+**NVIDIA CUDA build (defaults to Turing `sm_75`, overrideable via `-DCMAKE_CUDA_ARCHITECTURES`):**
+```bash
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF
+cmake --build build-cuda -j
 ```
 
 ### CMake Options
@@ -24,7 +31,8 @@ cmake --build build -j
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `ONION_GGUF_VULKAN` | `ON` (if Vulkan + `glslc` found) | Enable `ggml` Vulkan GPU backend |
-| `ONION_GGUF_CUDA` | `OFF` | Enable `ggml` CUDA backend + `cudaHostRegister` pinned memory |
+| `ONION_GGUF_CUDA` | `OFF` | Enable `ggml-cuda` backend, `CUDA::cudart` `cudaHostRegister` pinned DMA, and native `Q8_0` KV FlashAttention |
+| `CMAKE_CUDA_ARCHITECTURES` | `75` (when `ONION_GGUF_CUDA=ON`) | Target CUDA SM architecture (e.g., `75` for Quadro T2000 / GTX 16xx / RTX 20xx, `86` for RTX 30xx, `89` for RTX 40xx) |
 | `ONION_GGUF_SANITIZERS` | `OFF` | Enable `-fsanitize=address,undefined` for host leak/UB checks |
 
 ---
@@ -40,7 +48,7 @@ cmake --build build -j
 | `-n, --n-predict <N>` | `64` | Maximum tokens to generate |
 | `--vram-budget <MB>` | `3500` | Maximum VRAM budget in MiB; pins layers `0..K-1` and streams `K..N-1` |
 | `--ctx-size <N>` | `4096` | KV cache context window length (tested up to `32768+`) |
-| `--kv-type <f16\|q8_0>` | `f16` | KV cache storage format (`q8_0` halves KV size; cast to `F32` on Vulkan attention) |
+| `--kv-type <f16\|q8_0>` | `f16` | KV cache storage format (`q8_0` halves KV size; uses native `Q8_0` FlashAttention on CUDA, casts to `F32` on Vulkan) |
 | `--kv-offload-disk` | `off` | Spill per-layer KV cache to an unlinked `O_DIRECT` disk file (`--kv-offload-nvme` accepted as alias) |
 | `--kv-offload-dir <path>` | `/tmp` | Mount directory for disk KV offload (e.g., `/mnt/nvme/tmp`) |
 | `--temp <float>` | `0.7` | Sampling temperature |
@@ -50,7 +58,8 @@ cmake --build build -j
 | `--chat` | `auto` | Wrap prompt in ChatML (`<\|im_start\|>user\n...\n<\|im_start\|>assistant\n`) |
 | `--no-chat` | `off` | Disable auto ChatML even when `tokenizer.chat_template` exists in GGUF |
 | `--gpu-device <idx>` | `0` | GPU device index |
-| `--cpu` | `off` | Force `ggml` CPU backend |
+| `--backend <mode>` | `auto` | Backend selection: `auto` (`CUDA0` → `Vulkan0` → `CPU`), `cuda`, `vulkan`, or `cpu` |
+| `--cpu` | `off` | Force `ggml` CPU backend (alias for `--backend cpu`) |
 | `--benchmark` | `off` | Print per-token and aggregate NVMe/PCIe/GPU telemetry |
 | `--synthetic-moe` | `off` | Generate and benchmark a synthetic Qwen MoE GGUF |
 | `--synthetic-dense` | `off` | Generate and benchmark a synthetic dense GGUF |
@@ -81,6 +90,22 @@ cmake --build build -j
   -p "Count from 1 to 10:" \
   --vram-budget 6500 --ctx-size 32768 --kv-type q8_0 \
   --kv-offload-disk --kv-offload-dir /tmp --chat -n 32 --greedy --benchmark
+```
+
+### 4 GB NVIDIA GPU Tuning (Quadro T2000 / Turing `sm_75`)
+Leave ~800 MiB headroom for the display compositor and CUDA scratch buffers (`--vram-budget 3200`), and pair `--kv-type q8_0` to activate the native CUDA `Q8_0` FlashAttention fast-path plus `cudaHostRegister` pinned PCIe DMA:
+```bash
+# 100% VRAM pinning for <= 3B Q4_K_M models:
+./build-cuda/onion-gguf-cli \
+  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  -p "Write a C++20 prime check:" \
+  --backend cuda --vram-budget 3200 --ctx-size 4096 --kv-type q8_0 --chat -n 64 --greedy --benchmark
+
+# Hybrid NVMe/SSD streaming for 7B+ models on 4 GB VRAM:
+./build-cuda/onion-gguf-cli \
+  -m /path/to/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
+  -p "Explain Linux io_uring:" \
+  --backend cuda --vram-budget 3200 --ctx-size 4096 --kv-type q8_0 --kv-offload-disk --chat -n 64 --greedy --benchmark
 ```
 
 ### Hybrid Layer Streaming (4 GB VRAM Simulation)

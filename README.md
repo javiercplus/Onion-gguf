@@ -4,10 +4,11 @@
 
 > **[github.com/javiercplus/onion-gguf](https://github.com/javiercplus/onion-gguf)**
 
-Zero-copy C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + Vulkan, built to run large dense and MoE models on modest GPUs and tiered storage by peeling and streaming layers like an onion.
+Zero-copy C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA / Vulkan**, built to run large dense and MoE models on modest GPUs and tiered storage by peeling and streaming layers like an onion.
 
 ## Highlights
 
+- **CUDA & Vulkan Backends (`--backend auto|cuda|vulkan|cpu`):** Auto-prioritizes `CUDA0` (Turing `sm_75`+ FP16 Tensor Cores, `cudaHostRegister` zero-copy PCIe DMA, native `Q8_0` FlashAttention KV fast-path), falling back seamlessly to `Vulkan0` and CPU.
 - **Async `io_uring` + `O_DIRECT` Streaming:** Double-buffered PCIe DMA (`PinnedHostPool` + 2-slot `VramRingBuffer`) overlaps disk reads for `Layer[i+1]` with GPU compute for `Layer[i]`.
 - **Static VRAM Layer Pinning (`VramLayerCache`):** Greedily pins layers `0..K-1` inside `--vram-budget` (zero disk I/O, zero PCIe transfer) and streams `K..N-1`.
 - **Sparse MoE Expert Streaming:** Evaluates resident routers (`ffn_gate_inp`) first and dispatches scattered `io_uring_prep_readv` reads only for active `top-k` experts.
@@ -25,19 +26,34 @@ Zero-copy C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`)
 
 ## Dependencies & Quick Build
 
-Requires Linux >= 6.1, C++20, `CMake` >= 3.20, `Ninja`, `Vulkan` + `glslc` (or CUDA), and `ggml` (`../llama.cpp/ggml`, optional `liburing`).
+Requires Linux >= 6.1, C++20, `CMake` >= 3.20, `Ninja`, `Vulkan` + `glslc` and/or **CUDA Toolkit (`nvcc`)**, and `ggml` (`third_party/ggml` or `../llama.cpp/ggml`, optional `liburing`).
 
+**Vulkan Build (AMD / Intel / NVIDIA):**
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_VULKAN=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+**CUDA Build (NVIDIA Turing `sm_75` default, override via `-DCMAKE_CUDA_ARCHITECTURES`):**
+```bash
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF
+cmake --build build-cuda -j
+ctest --test-dir build-cuda --output-on-failure
+```
+
 ## Quick Start
 
-**CLI Generation:**
+**CLI Generation (4 GB NVIDIA GPU, e.g. Quadro T2000):**
 ```bash
-./build/onion-gguf-cli -m model.gguf -p "Write a C++20 prime check:" --vram-budget 6500 --chat -n 64 --greedy
+./build-cuda/onion-gguf-cli -m model-3b-q4_k_m.gguf -p "Write a C++20 prime check:" \
+  --vram-budget 3200 --kv-type q8_0 --chat -n 64 --greedy --benchmark
+```
+
+**Hybrid Streaming for 7B+ Models on 4 GB VRAM:**
+```bash
+./build-cuda/onion-gguf-cli -m model-7b-q4_k_m.gguf -p "Explain io_uring:" \
+  --vram-budget 3200 --kv-type q8_0 --kv-offload-disk --chat -n 64 --greedy --benchmark
 ```
 
 **OpenAI-Compatible HTTP/SSE Server:**
