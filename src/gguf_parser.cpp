@@ -101,9 +101,7 @@ TensorLocation MoeExpertTable::slice_for_expert(const TensorLocation& packed,
 }
 
 GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
-    if (vram_alignment == 0) {
-        vram_alignment = 1;
-    }
+    vram_alignment = std::max<size_t>(vram_alignment, kMinVramTensorAlignment);
 
     gguf_init_params params{
         /*.no_alloc =*/ true,
@@ -200,7 +198,7 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         if (blk < 0 && is_auxiliary_non_block_tensor(loc.name)) {
             index.auxiliary_tensors_.push_back(std::move(loc));
         } else if (blk < 0 || is_resident_layer_tensor(loc.name)) {
-            index.resident_vram_bytes_ += align_up_size(loc.raw_size, vram_alignment);
+            index.resident_vram_bytes_ += padded_tensor_vram_bytes(loc.type, loc.ne[0], loc.raw_size, vram_alignment);
             index.resident_tensors_.push_back(std::move(loc));
         } else if (is_moe_packed_expert_tensor(loc.name)) {
             auto& layer = index.layers_[static_cast<size_t>(blk)];
@@ -227,7 +225,7 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         } else {
             auto& layer = index.layers_[static_cast<size_t>(blk)];
             layer.total_aligned_io_bytes += loc.aligned_size;
-            layer.total_vram_bytes += align_up_size(loc.raw_size, vram_alignment);
+            layer.total_vram_bytes += padded_tensor_vram_bytes(loc.type, loc.ne[0], loc.raw_size, vram_alignment);
             layer.tensors.push_back(std::move(loc));
         }
     }
@@ -254,9 +252,9 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
                 align_up_size(up_slice + kDirectIoBlockSize, kDirectIoBlockSize) +
                 align_up_size(down_slice + kDirectIoBlockSize, kDirectIoBlockSize);
             const size_t vram_per_exp =
-                align_up_size(gate_slice, vram_alignment) +
-                align_up_size(up_slice, vram_alignment) +
-                align_up_size(down_slice, vram_alignment);
+                padded_tensor_vram_bytes(layer.moe.gate_exps.type, layer.moe.gate_exps.ne[0], gate_slice, vram_alignment) +
+                padded_tensor_vram_bytes(layer.moe.up_exps.type, layer.moe.up_exps.ne[0], up_slice, vram_alignment) +
+                padded_tensor_vram_bytes(layer.moe.down_exps.type, layer.moe.down_exps.ne[0], down_slice, vram_alignment);
 
             index.max_moe_active_io_bytes_ =
                 std::max(index.max_moe_active_io_bytes_, static_cast<size_t>(k) * io_per_exp);

@@ -17,7 +17,7 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
         return;
     }
 
-    const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), 32);
+    const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), kMinVramTensorAlignment);
 
     // Greedily determine how many complete layers 0 .. K-1 fit in available_vram_bytes
     size_t used_vram = 0;
@@ -27,7 +27,7 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
     for (const auto& layer : layers) {
         size_t layer_bytes = 0;
         for (const auto& t : layer.tensors) {
-            layer_bytes += align_up_size(t.raw_size, align);
+            layer_bytes += padded_tensor_vram_bytes(t.type, t.ne[0], t.raw_size, align);
             max_io = std::max(max_io, t.aligned_size);
         }
         if (used_vram + layer_bytes > available_vram_bytes) {

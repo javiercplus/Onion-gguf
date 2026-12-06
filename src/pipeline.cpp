@@ -339,7 +339,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     , is_cuda_(backend_is_cuda(compute_backend_.get()))
     , gpu_device_(config.gpu_device)
     , index_(GgufIndex::load(config.model_path,
-                             std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32)))
+                             std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment)))
     , reader_(config.model_path, 64)
     , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), is_cuda_)
     , vram_ring_(compute_backend_.get(), 2, std::max<size_t>(index_.max_layer_vram_bytes(), 4096))
@@ -361,11 +361,11 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
         throw std::runtime_error("DoubleBufferedPipeline: ggml_gallocr_new failed");
     }
 
-    const size_t align = std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32);
+    const size_t align = std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment);
     size_t embd_vram_bytes = 0;
     size_t output_vram_bytes = 0;
     for (const auto& t : index_.resident_tensors()) {
-        const size_t sz = align_up_size(t.raw_size, align);
+        const size_t sz = padded_tensor_vram_bytes(t.type, t.ne[0], t.raw_size, align);
         if (t.name == "token_embd.weight") {
             embd_vram_bytes += sz;
         } else if (t.name == "output.weight") {
@@ -491,10 +491,10 @@ void DoubleBufferedPipeline::load_resident_tensors() {
         if (group.empty()) {
             return;
         }
-        const size_t align = std::max<size_t>(ggml_backend_get_alignment(target_backend), 32);
+        const size_t align = std::max<size_t>(ggml_backend_get_alignment(target_backend), kMinVramTensorAlignment);
         size_t total_bytes = 0;
         for (const TensorLocation* t : group) {
-            total_bytes += align_up_size(t->raw_size, align);
+            total_bytes += padded_tensor_vram_bytes(t->type, t->ne[0], t->raw_size, align);
         }
         total_bytes = align_up_size(std::max<size_t>(total_bytes, 4096), align);
         out_buf.reset(ggml_backend_alloc_buffer(target_backend, total_bytes));

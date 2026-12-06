@@ -1,7 +1,10 @@
 #pragma once
 
+#include "onion_gguf/raii.hpp"
+
 #include "ggml.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +12,26 @@
 #include <vector>
 
 namespace onion_gguf {
+
+constexpr size_t kMinVramTensorAlignment = 512;
+
+/**
+ * Computes the aligned VRAM byte footprint of a tensor, accounting for
+ * ggml-cuda MATRIX_ROW_PADDING (512 elements on quantized tensors) and
+ * backend alignment (minimum 512 bytes).
+ */
+[[nodiscard]] inline size_t padded_tensor_vram_bytes(ggml_type type,
+                                                     int64_t ne0,
+                                                     size_t raw_size,
+                                                     size_t alignment) noexcept {
+    size_t sz = raw_size;
+    constexpr int64_t kCudaMatrixRowPadding = 512;
+    if (ggml_is_quantized(type) && ne0 > 0 && (ne0 % kCudaMatrixRowPadding) != 0) {
+        sz += ggml_row_size(type, kCudaMatrixRowPadding - (ne0 % kCudaMatrixRowPadding));
+    }
+    const size_t eff_align = std::max<size_t>(alignment, kMinVramTensorAlignment);
+    return align_up_size(sz, eff_align);
+}
 
 struct TensorLocation {
     std::string name;

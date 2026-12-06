@@ -6,7 +6,7 @@
 namespace onion_gguf {
 
 VramRingBuffer::VramRingBuffer(ggml_backend_t backend, size_t num_slots, size_t slot_vram_bytes)
-    : alignment_(std::max<size_t>(ggml_backend_get_alignment(backend), 32))
+    : alignment_(std::max<size_t>(ggml_backend_get_alignment(backend), kMinVramTensorAlignment))
     , slot_bytes_(align_up_size(std::max<size_t>(slot_vram_bytes, 4096), alignment_)) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     if (dev != nullptr) {
