@@ -1,0 +1,673 @@
+#include "gguf_stream/pipeline.hpp"
+#include "gguf_stream/moe_router.hpp"
+#include "gguf_stream/raii.hpp"
+
+#include "ggml-cpu.h"
+#if defined(GGUF_STREAM_USE_CUDA)
+#include "ggml-cuda.h"
+#endif
+#if defined(GGUF_STREAM_USE_VULKAN)
+#include "ggml-vulkan.h"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+
+namespace gguf_stream {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point start, Clock::time_point end) noexcept {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+ggml_tensor* find_resident(const std::unordered_map<std::string, ggml_tensor*>& map,
+                           const std::string& name) {
+    auto it = map.find(name);
+    if (it == map.end()) {
+        throw std::runtime_error("DoubleBufferedPipeline: missing resident tensor " + name);
+    }
+    return it->second;
+}
+
+ggml_tensor* find_resident_or_null(const std::unordered_map<std::string, ggml_tensor*>& map,
+                                   const std::string& name) noexcept {
+    auto it = map.find(name);
+    return (it == map.end()) ? nullptr : it->second;
+}
+
+ggml_tensor* build_gqa_attention(ggml_context* ctx,
+                                 const ModelHyperparams& hparams,
+                                 const VramRingBuffer& ring,
+                                 size_t vram_slot,
+                                 const std::string& prefix,
+                                 ggml_tensor* cur) {
+    ggml_tensor* wq = ring.get_tensor(vram_slot, prefix + "attn_q.weight");
+    ggml_tensor* wk = ring.get_tensor(vram_slot, prefix + "attn_k.weight");
+    ggml_tensor* wv = ring.get_tensor(vram_slot, prefix + "attn_v.weight");
+    ggml_tensor* wo = ring.get_tensor(vram_slot, prefix + "attn_output.weight");
+
+    ggml_tensor* q = ggml_mul_mat(ctx, wq, cur);
+    ggml_tensor* k = ggml_mul_mat(ctx, wk, cur);
+    ggml_tensor* v = ggml_mul_mat(ctx, wv, cur);
+
+    if (ggml_tensor* bq = ring.try_get_tensor(vram_slot, prefix + "attn_q.bias")) {
+        q = ggml_add(ctx, q, bq);
+    }
+    if (ggml_tensor* bk = ring.try_get_tensor(vram_slot, prefix + "attn_k.bias")) {
+        k = ggml_add(ctx, k, bk);
+    }
+    if (ggml_tensor* bv = ring.try_get_tensor(vram_slot, prefix + "attn_v.bias")) {
+        v = ggml_add(ctx, v, bv);
+    }
+
+    const int64_t n_head    = std::max<int64_t>(1, hparams.n_head);
+    const int64_t n_head_kv = hparams.n_head_kv > 0 ? hparams.n_head_kv : n_head;
+    const int64_t q_dim     = wq->ne[1];
+    if (q_dim % n_head != 0 || n_head % n_head_kv != 0) {
+        throw std::runtime_error("build_gqa_attention: invalid head configuration");
+    }
+    const int64_t head_dim = q_dim / n_head;
+    if (wk->ne[1] != head_dim * n_head_kv || wv->ne[1] != head_dim * n_head_kv) {
+        throw std::runtime_error("build_gqa_attention: K/V projection dimensions mismatch head_dim * n_head_kv");
+    }
+
+    ggml_tensor* q_h = ggml_reshape_3d(ctx, q, head_dim, 1, n_head);
+    ggml_tensor* k_h = ggml_reshape_3d(ctx, k, head_dim, 1, n_head_kv);
+    ggml_tensor* v_h = ggml_reshape_3d(ctx, v, head_dim, 1, n_head_kv);
+
+    ggml_tensor* qk_score = ggml_soft_max(ctx, ggml_mul_mat(ctx, k_h, q_h));
+    ggml_tensor* v_t      = ggml_cont(ctx, ggml_transpose(ctx, v_h));
+    ggml_tensor* attn_ctx = ggml_mul_mat(ctx, v_t, qk_score);
+    ggml_tensor* attn_flat = ggml_reshape_1d(ctx, attn_ctx, q_dim);
+    return ggml_mul_mat(ctx, wo, attn_flat);
+}
+
+}  // namespace
+
+ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& config) {
+    if (config.use_gpu) {
+#if defined(GGUF_STREAM_USE_CUDA)
+        if (ggml_backend_cuda_get_device_count() > 0) {
+            ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
+            if (ptr) {
+                return ptr;
+            }
+        }
+#endif
+#if defined(GGUF_STREAM_USE_VULKAN)
+        if (ggml_backend_vk_get_device_count() > 0) {
+            ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
+            if (ptr) {
+                return ptr;
+            }
+        }
+#endif
+    }
+    ggml_backend_ptr cpu(ggml_backend_cpu_init());
+    if (!cpu) {
+        throw std::runtime_error("DoubleBufferedPipeline: failed to initialize ggml CPU backend");
+    }
+    return cpu;
+}
+
+DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
+    : compute_backend_(create_backend(config))
+    , index_(GgufIndex::load(config.model_path,
+                             std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32)))
+    , reader_(config.model_path, 64)
+    , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), config.use_gpu)
+    , vram_ring_(compute_backend_.get(), 2, std::max<size_t>(index_.max_layer_vram_bytes(), 4096))
+    , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
+                        ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), config.use_gpu)
+                        : AlignedHostBuffer())
+    , moe_vram_buf_(compute_backend_.get(),
+                    index_.max_moe_active_vram_bytes() > 0 ? 1 : 0,
+                    index_.max_moe_active_vram_bytes())
+    , graph_allocr_(ggml_gallocr_new(ggml_backend_get_default_buffer_type(compute_backend_.get()))) {
+    if (!graph_allocr_) {
+        throw std::runtime_error("DoubleBufferedPipeline: ggml_gallocr_new failed");
+    }
+
+    total_vram_bytes_ = index_.resident_vram_bytes() +
+                        2 * vram_ring_.slot_bytes() +
+                        (moe_vram_buf_.num_slots() > 0 ? moe_vram_buf_.slot_bytes() : 0);
+
+    const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
+    if (budget_bytes > 0 && total_vram_bytes_ > budget_bytes) {
+        throw std::runtime_error("DoubleBufferedPipeline: required VRAM (" +
+                                 std::to_string(total_vram_bytes_ / (1024 * 1024)) +
+                                 " MiB) exceeds --vram-budget (" +
+                                 std::to_string(config.vram_budget_mb) + " MiB)");
+    }
+
+    load_resident_tensors();
+
+    io_thread_ = std::jthread([this](std::stop_token st) {
+        io_worker_loop(st);
+    });
+}
+
+DoubleBufferedPipeline::~DoubleBufferedPipeline() {
+    {
+        std::lock_guard<std::mutex> lock(io_mtx_);
+        io_stop_ = true;
+    }
+    io_cv_.notify_all();
+    host_pool_.shutdown();
+    if (io_thread_.joinable()) {
+        io_thread_.request_stop();
+        io_thread_.join();
+    }
+    if (compute_backend_) {
+        ggml_backend_synchronize(compute_backend_.get());
+    }
+}
+
+void DoubleBufferedPipeline::load_resident_tensors() {
+    const auto& residents = index_.resident_tensors();
+    if (residents.empty()) {
+        return;
+    }
+
+    const size_t align = std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32);
+    const size_t total_vram = align_up_size(std::max<size_t>(index_.resident_vram_bytes(), 4096), align);
+    resident_buf_.reset(ggml_backend_alloc_buffer(compute_backend_.get(), total_vram));
+    if (!resident_buf_) {
+        throw std::runtime_error("DoubleBufferedPipeline: failed to allocate resident VRAM buffer");
+    }
+
+    ggml_init_params params{
+        /*.mem_size   =*/ ggml_tensor_overhead() * (residents.size() + 8),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    resident_meta_ctx_.reset(ggml_init(params));
+    if (!resident_meta_ctx_) {
+        throw std::runtime_error("DoubleBufferedPipeline: ggml_init failed for resident tensors");
+    }
+
+    size_t max_io = kDirectIoBlockSize;
+    for (const auto& t : residents) {
+        max_io = std::max(max_io, t.aligned_size);
+    }
+    AlignedHostBuffer staging(max_io, false);
+
+    uint8_t* base_ptr = static_cast<uint8_t*>(ggml_backend_buffer_get_base(resident_buf_.get()));
+    size_t cursor = 0;
+
+    for (const auto& tloc : residents) {
+        ggml_tensor* tensor = ggml_new_tensor(resident_meta_ctx_.get(), tloc.type, tloc.n_dims, tloc.ne.data());
+        if (!tensor) {
+            throw std::runtime_error("DoubleBufferedPipeline: ggml_new_tensor failed for " + tloc.name);
+        }
+        ggml_set_name(tensor, tloc.name.c_str());
+
+        const size_t alloc_sz = ggml_backend_buffer_get_alloc_size(resident_buf_.get(), tensor);
+        if (cursor + alloc_sz > total_vram) {
+            throw std::runtime_error("DoubleBufferedPipeline: resident VRAM buffer overflow");
+        }
+        tensor->buffer = resident_buf_.get();
+        tensor->data   = base_ptr + cursor;
+        if (ggml_backend_buffer_init_tensor(resident_buf_.get(), tensor) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("DoubleBufferedPipeline: init_tensor failed for " + tloc.name);
+        }
+
+        const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
+        reader_.read_batch(std::span<const ReadRequest>(&req, 1));
+        ggml_backend_tensor_set(tensor, staging.data() + tloc.head_pad, 0, tloc.raw_size);
+
+        resident_tensors_.emplace(tloc.name, tensor);
+        cursor = align_up_size(cursor + alloc_sz, align);
+    }
+}
+
+void DoubleBufferedPipeline::enqueue_prefetch(int layer_idx, size_t host_slot) {
+    {
+        std::lock_guard<std::mutex> lock(io_mtx_);
+        io_queue_.push(IoTask{layer_idx, host_slot});
+    }
+    io_cv_.notify_one();
+}
+
+void DoubleBufferedPipeline::io_worker_loop(std::stop_token stoken) {
+    while (!stoken.stop_requested()) {
+        IoTask task{};
+        {
+            std::unique_lock<std::mutex> lock(io_mtx_);
+            io_cv_.wait(lock, [&] {
+                return io_stop_ || stoken.stop_requested() || !io_queue_.empty();
+            });
+            if (io_stop_ || stoken.stop_requested()) {
+                return;
+            }
+            task = io_queue_.front();
+            io_queue_.pop();
+        }
+
+        try {
+            if (!host_pool_.acquire_for_read(task.host_slot)) {
+                return;
+            }
+            const LayerPlan& plan = index_.layers().at(static_cast<size_t>(task.layer_idx));
+            uint8_t* dst_base = host_pool_.slot_data(task.host_slot);
+
+            std::vector<ReadRequest> reqs;
+            reqs.reserve(plan.tensors.size());
+            std::vector<size_t> offsets;
+            offsets.reserve(plan.tensors.size());
+
+            size_t cursor = 0;
+            for (const auto& tloc : plan.tensors) {
+                reqs.push_back(ReadRequest{
+                    tloc.aligned_offset,
+                    dst_base + cursor,
+                    tloc.aligned_size,
+                });
+                offsets.push_back(cursor);
+                cursor += tloc.aligned_size;
+            }
+
+            const auto t0 = Clock::now();
+            reader_.read_batch(reqs);
+            const auto t1 = Clock::now();
+
+            PinnedHostPool::SlotMetadata meta;
+            meta.layer_idx           = task.layer_idx;
+            meta.tensor_host_offsets = std::move(offsets);
+            meta.nvme_read_ms        = elapsed_ms(t0, t1);
+            meta.bytes_read          = cursor;
+
+            host_pool_.mark_ready_for_dma(task.host_slot, std::move(meta));
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(io_mtx_);
+            io_error_ = std::current_exception();
+            host_pool_.shutdown();
+            return;
+        }
+    }
+}
+
+void DoubleBufferedPipeline::embed_token(int32_t token_id, std::vector<float>& out_hidden) {
+    ggml_tensor* embd = find_resident(resident_tensors_, "token_embd.weight");
+    const size_t n_embd = static_cast<size_t>(index_.hparams().n_embd);
+    out_hidden.resize(n_embd);
+
+    const size_t ctx_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+    ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+    if (!ctx) {
+        throw std::runtime_error("embed_token: ggml_init failed");
+    }
+
+    ggml_tensor* idx = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    ggml_set_name(idx, "token_idx");
+    ggml_set_input(idx);
+
+    ggml_tensor* row = ggml_get_rows(ctx.get(), embd, idx);
+    ggml_set_output(row);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, row);
+
+    if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+        !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+        throw std::runtime_error("embed_token: ggml_gallocr_alloc_graph failed");
+    }
+
+    ggml_backend_tensor_set(idx, &token_id, 0, sizeof(token_id));
+    if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("embed_token: ggml_backend_graph_compute failed");
+    }
+    ggml_backend_tensor_get(row, out_hidden.data(), 0, n_embd * sizeof(float));
+}
+
+void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
+                                                 size_t vram_slot,
+                                                 std::vector<float>& hidden) {
+    const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+    ggml_tensor* attn_norm = vram_ring_.get_tensor(vram_slot, prefix + "attn_norm.weight");
+    ggml_tensor* ffn_norm  = vram_ring_.get_tensor(vram_slot, prefix + "ffn_norm.weight");
+    ggml_tensor* w_gate    = vram_ring_.get_tensor(vram_slot, prefix + "ffn_gate.weight");
+    ggml_tensor* w_up      = vram_ring_.get_tensor(vram_slot, prefix + "ffn_up.weight");
+    ggml_tensor* w_down    = vram_ring_.get_tensor(vram_slot, prefix + "ffn_down.weight");
+
+    const int64_t n_embd = index_.hparams().n_embd;
+    const float eps      = index_.hparams().rms_norm_eps;
+
+    const size_t ctx_size = ggml_tensor_overhead() * 80 + ggml_graph_overhead();
+    ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+    if (!ctx) {
+        throw std::runtime_error("execute_dense_layer: ggml_init failed");
+    }
+
+    ggml_tensor* x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+    ggml_set_name(x, "hidden_in");
+    ggml_set_input(x);
+
+    ggml_tensor* cur = ggml_rms_norm(ctx.get(), x, eps);
+    cur = ggml_mul(ctx.get(), cur, attn_norm);
+
+    ggml_tensor* attn_out = build_gqa_attention(ctx.get(), index_.hparams(), vram_ring_, vram_slot, prefix, cur);
+    ggml_tensor* h = ggml_add(ctx.get(), x, attn_out);
+
+    ggml_tensor* ffn_in = ggml_rms_norm(ctx.get(), h, eps);
+    ffn_in = ggml_mul(ctx.get(), ffn_in, ffn_norm);
+
+    ggml_tensor* gate = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), w_gate, ffn_in));
+    ggml_tensor* up   = ggml_mul_mat(ctx.get(), w_up, ffn_in);
+    ggml_tensor* ffn  = ggml_mul_mat(ctx.get(), w_down, ggml_mul(ctx.get(), gate, up));
+
+    ggml_tensor* out = ggml_add(ctx.get(), h, ffn);
+    ggml_set_output(out);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+        !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+        throw std::runtime_error("execute_dense_layer: ggml_gallocr_alloc_graph failed");
+    }
+
+    ggml_backend_tensor_set(x, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+    if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("execute_dense_layer: ggml_backend_graph_compute failed");
+    }
+    ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+    vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
+}
+
+void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
+                                               size_t vram_slot,
+                                               std::vector<float>& hidden,
+                                               TelemetryReport& telemetry) {
+    const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+    ggml_tensor* attn_norm = vram_ring_.get_tensor(vram_slot, prefix + "attn_norm.weight");
+    ggml_tensor* ffn_norm  = vram_ring_.get_tensor(vram_slot, prefix + "ffn_norm.weight");
+    ggml_tensor* router_w  = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
+
+    const int64_t n_embd = index_.hparams().n_embd;
+    const float eps      = index_.hparams().rms_norm_eps;
+
+    std::vector<float> h_buf(static_cast<size_t>(n_embd));
+    std::vector<float> ffn_in_buf(static_cast<size_t>(n_embd));
+
+    // Step 1: Attention sub-block + FFN norm
+    const auto gpu_attn_t0 = Clock::now();
+    {
+        const size_t ctx_size = ggml_tensor_overhead() * 80 + ggml_graph_overhead();
+        ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+        if (!ctx) {
+            throw std::runtime_error("execute_moe_layer(attn): ggml_init failed");
+        }
+
+        ggml_tensor* x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+        ggml_set_input(x);
+
+        ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
+        ggml_tensor* attn_out = build_gqa_attention(ctx.get(), index_.hparams(), vram_ring_, vram_slot, prefix, cur);
+        ggml_tensor* h        = ggml_add(ctx.get(), x, attn_out);
+        ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
+        ggml_set_output(h);
+        ggml_set_output(ffn_in);
+
+        ggml_cgraph* gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, h);
+        ggml_build_forward_expand(gf, ffn_in);
+
+        if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+            !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+            throw std::runtime_error("execute_moe_layer(attn): ggml_gallocr_alloc_graph failed");
+        }
+        ggml_backend_tensor_set(x, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("execute_moe_layer(attn): ggml_backend_graph_compute failed");
+        }
+        ggml_backend_tensor_get(h, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        ggml_backend_tensor_get(ffn_in, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+    }
+
+    // Step 2: Evaluate resident router before issuing any disk read
+    const LayerPlan& plan = index_.layers().at(static_cast<size_t>(layer_idx));
+    const ExpertSelection sel = evaluate_moe_router(
+        compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf, plan.moe.n_experts_used);
+    const auto gpu_attn_t1 = Clock::now();
+    telemetry.gpu_compute_ms += elapsed_ms(gpu_attn_t0, gpu_attn_t1);
+
+    // Step 3: Build scattered io_uring readv requests exclusively for top-k active experts
+    LayerPlan active_plan;
+    active_plan.layer_idx = layer_idx;
+    std::vector<ReadvRequest> readv_reqs;
+    std::vector<size_t> host_offsets;
+    readv_reqs.reserve(sel.expert_ids.size() * 3);
+    host_offsets.reserve(sel.expert_ids.size() * 3);
+    active_plan.tensors.reserve(sel.expert_ids.size() * 3);
+
+    size_t host_cursor = 0;
+    uint8_t* moe_host_base = moe_host_buf_.data();
+
+    auto append_expert_slice = [&](const TensorLocation& packed, int eid, const std::string& sname) {
+        TensorLocation slice = plan.moe.slice_for_expert(packed, eid, sname);
+        if (host_cursor + slice.aligned_size > moe_host_buf_.capacity()) {
+            throw std::runtime_error("execute_moe_layer: moe_host_buf_ capacity exceeded");
+        }
+        ReadvRequest r;
+        r.aligned_offset = slice.aligned_offset;
+        r.iovs.push_back(iovec{moe_host_base + host_cursor, slice.aligned_size});
+        readv_reqs.push_back(std::move(r));
+        host_offsets.push_back(host_cursor);
+        host_cursor += slice.aligned_size;
+        active_plan.tensors.push_back(std::move(slice));
+    };
+
+    for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+        const int eid = sel.expert_ids[k];
+        const std::string ep = "exp." + std::to_string(eid) + ".";
+        append_expert_slice(plan.moe.gate_exps, eid, ep + "gate");
+        append_expert_slice(plan.moe.up_exps,   eid, ep + "up");
+        append_expert_slice(plan.moe.down_exps, eid, ep + "down");
+    }
+
+    const auto io_t0 = Clock::now();
+    reader_.readv_batch(readv_reqs);
+    const auto io_t1 = Clock::now();
+    telemetry.nvme_read_ms += elapsed_ms(io_t0, io_t1);
+    telemetry.bytes_read_nvme += host_cursor;
+
+    // Step 4: Upload only the active top-k experts to moe_vram_buf_
+    moe_vram_buf_.wait_compute_done(0);
+    moe_vram_buf_.bind_layer(0, active_plan);
+    const auto dma_t0 = Clock::now();
+    ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+    moe_vram_buf_.upload_slot_async(0, xfer, active_plan, moe_host_base, host_offsets);
+    const auto dma_t1 = Clock::now();
+    telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+    for (const auto& t : active_plan.tensors) {
+        telemetry.bytes_transferred_pcie += t.raw_size;
+    }
+    moe_vram_buf_.wait_dma_done(0, compute_backend_.get());
+
+    // Step 5: Weighted SwiGLU sum over active top-k experts
+    const auto gpu_moe_t0 = Clock::now();
+    {
+        const size_t ctx_size = ggml_tensor_overhead() * (32 + sel.expert_ids.size() * 12) + ggml_graph_overhead();
+        ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+        if (!ctx) {
+            throw std::runtime_error("execute_moe_layer(ffn): ggml_init failed");
+        }
+
+        ggml_tensor* h_t      = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+        ggml_tensor* ffn_in_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+        ggml_set_input(h_t);
+        ggml_set_input(ffn_in_t);
+
+        ggml_tensor* moe_sum = nullptr;
+        for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+            const int eid = sel.expert_ids[k];
+            const std::string ep = "exp." + std::to_string(eid) + ".";
+            ggml_tensor* w_gate = moe_vram_buf_.get_tensor(0, ep + "gate");
+            ggml_tensor* w_up   = moe_vram_buf_.get_tensor(0, ep + "up");
+            ggml_tensor* w_down = moe_vram_buf_.get_tensor(0, ep + "down");
+
+            ggml_tensor* gate = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), w_gate, ffn_in_t));
+            ggml_tensor* up   = ggml_mul_mat(ctx.get(), w_up, ffn_in_t);
+            ggml_tensor* exp_out = ggml_mul_mat(ctx.get(), w_down, ggml_mul(ctx.get(), gate, up));
+            ggml_tensor* scaled  = ggml_scale(ctx.get(), exp_out, sel.weights[k]);
+            moe_sum = (moe_sum == nullptr) ? scaled : ggml_add(ctx.get(), moe_sum, scaled);
+        }
+
+        ggml_tensor* out = ggml_add(ctx.get(), h_t, moe_sum);
+        ggml_set_output(out);
+
+        ggml_cgraph* gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+
+        if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+            !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+            throw std::runtime_error("execute_moe_layer(ffn): ggml_gallocr_alloc_graph failed");
+        }
+
+        ggml_backend_tensor_set(h_t, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        ggml_backend_tensor_set(ffn_in_t, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute failed");
+        }
+        ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+    }
+    const auto gpu_moe_t1 = Clock::now();
+    telemetry.gpu_compute_ms += elapsed_ms(gpu_moe_t0, gpu_moe_t1);
+
+    moe_vram_buf_.record_compute_done(0, compute_backend_.get());
+    vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
+
+    telemetry.experts_loaded  += sel.expert_ids.size();
+    telemetry.experts_skipped += static_cast<size_t>(plan.moe.n_experts) - sel.expert_ids.size();
+}
+
+void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
+                                            std::vector<float>& out_logits) {
+    ggml_tensor* out_norm = find_resident(resident_tensors_, "output_norm.weight");
+    ggml_tensor* w_out    = find_resident_or_null(resident_tensors_, "output.weight");
+    if (!w_out) {
+        // Weight-tied models (e.g., Qwen2.5-3B) reuse token_embd.weight as the LM head
+        w_out = find_resident(resident_tensors_, "token_embd.weight");
+    }
+
+    const int64_t n_embd  = index_.hparams().n_embd;
+    const int64_t n_vocab = w_out->ne[1];
+    out_logits.resize(static_cast<size_t>(n_vocab));
+
+    const size_t ctx_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+    ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+    if (!ctx) {
+        throw std::runtime_error("compute_logits: ggml_init failed");
+    }
+
+    ggml_tensor* x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+    ggml_set_input(x);
+
+    ggml_tensor* cur = ggml_rms_norm(ctx.get(), x, index_.hparams().rms_norm_eps);
+    cur = ggml_mul(ctx.get(), cur, out_norm);
+    ggml_tensor* logits = ggml_mul_mat(ctx.get(), w_out, cur);
+    ggml_set_output(logits);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, logits);
+
+    if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+        !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+        throw std::runtime_error("compute_logits: ggml_gallocr_alloc_graph failed");
+    }
+
+    ggml_backend_tensor_set(x, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+    if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("compute_logits: ggml_backend_graph_compute failed");
+    }
+    ggml_backend_tensor_get(logits, out_logits.data(), 0, static_cast<size_t>(n_vocab) * sizeof(float));
+}
+
+void DoubleBufferedPipeline::run_token_step(int32_t token_id,
+                                            int32_t pos,
+                                            std::vector<float>& out_logits,
+                                            TelemetryReport& telemetry) {
+    (void)pos;
+    telemetry = TelemetryReport{};
+    const auto wall_start = Clock::now();
+
+    host_pool_.reset_all();
+    std::vector<float> hidden;
+    embed_token(token_id, hidden);
+
+    const int n_layers = static_cast<int>(index_.layers().size());
+    if (n_layers > 0) {
+        enqueue_prefetch(0, 0);
+    }
+
+    for (int L = 0; L < n_layers; ++L) {
+        const size_t cur_slot = static_cast<size_t>(L % 2);
+        if (L + 1 < n_layers) {
+            enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));
+        }
+
+        PinnedHostPool::SlotMetadata meta;
+        if (!host_pool_.acquire_for_dma(cur_slot, meta)) {
+            std::lock_guard<std::mutex> lock(io_mtx_);
+            if (io_error_) {
+                std::rethrow_exception(io_error_);
+            }
+            throw std::runtime_error("DoubleBufferedPipeline: aborted while waiting for host slot");
+        }
+
+        telemetry.nvme_read_ms += meta.nvme_read_ms;
+        telemetry.bytes_read_nvme += meta.bytes_read;
+
+        vram_ring_.wait_compute_done(cur_slot);
+        const LayerPlan& plan = index_.layers().at(static_cast<size_t>(L));
+        vram_ring_.bind_layer(cur_slot, plan);
+
+        const auto dma_t0 = Clock::now();
+        ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+        vram_ring_.upload_slot_async(cur_slot, xfer, plan, host_pool_.slot_data(cur_slot), meta.tensor_host_offsets);
+        const auto dma_t1 = Clock::now();
+
+        telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+        telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+
+        host_pool_.release_slot(cur_slot);
+        vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
+
+        if (plan.moe.is_moe) {
+            execute_moe_layer(L, cur_slot, hidden, telemetry);
+        } else {
+            const auto gpu_t0 = Clock::now();
+            execute_dense_layer(L, cur_slot, hidden);
+            const auto gpu_t1 = Clock::now();
+            telemetry.gpu_compute_ms += elapsed_ms(gpu_t0, gpu_t1);
+        }
+        ++telemetry.layers_executed;
+    }
+
+    compute_logits(hidden, out_logits);
+    const auto wall_end = Clock::now();
+
+    telemetry.wall_token_ms = elapsed_ms(wall_start, wall_end);
+    telemetry.effective_tokens_per_sec =
+        telemetry.wall_token_ms > 0.0 ? (1000.0 / telemetry.wall_token_ms) : 0.0;
+
+    const double sum_stages = telemetry.nvme_read_ms + telemetry.pcie_transfer_ms + telemetry.gpu_compute_ms;
+    if (sum_stages > 0.0) {
+        const double saved = std::max(0.0, sum_stages - telemetry.wall_token_ms);
+        telemetry.overlap_efficiency_pct = (saved / sum_stages) * 100.0;
+    }
+
+    const size_t total_exps = telemetry.experts_loaded + telemetry.experts_skipped;
+    if (total_exps > 0) {
+        telemetry.moe_io_savings_pct =
+            (static_cast<double>(telemetry.experts_skipped) / static_cast<double>(total_exps)) * 100.0;
+    }
+}
+
+}  // namespace gguf_stream

@@ -1,0 +1,121 @@
+#pragma once
+
+#include "gguf_stream/gguf_parser.hpp"
+#include "gguf_stream/io_uring_reader.hpp"
+#include "gguf_stream/memory_pool.hpp"
+#include "gguf_stream/vram_ring_buffer.hpp"
+
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace gguf_stream {
+
+struct TelemetryReport {
+    double nvme_read_ms = 0.0;
+    double pcie_transfer_ms = 0.0;
+    double gpu_compute_ms = 0.0;
+    double wall_token_ms = 0.0;
+    double effective_tokens_per_sec = 0.0;
+    double overlap_efficiency_pct = 0.0;
+    size_t layers_executed = 0;
+    size_t bytes_read_nvme = 0;
+    size_t bytes_transferred_pcie = 0;
+
+    // Phase 3: MoE sparse streaming metrics
+    size_t experts_loaded = 0;
+    size_t experts_skipped = 0;
+    double moe_io_savings_pct = 0.0;
+};
+
+struct PipelineConfig {
+    std::string model_path;
+    size_t vram_budget_mb = 3500;
+    bool use_gpu = true;
+    int gpu_device = 0;
+};
+
+/**
+ * Asynchronous Double-Buffered Inference Pipeline (Dense + MoE Sparse Expert Streaming).
+ * Overlaps NVMe io_uring reads + PCIe DMA uploads for Layer[i+1]
+ * with ggml compute graph execution for Layer[i], and streams only top-k
+ * active experts per MoE layer after evaluating the resident router.
+ */
+class DoubleBufferedPipeline {
+public:
+    explicit DoubleBufferedPipeline(const PipelineConfig& config);
+    ~DoubleBufferedPipeline();
+
+    DoubleBufferedPipeline(const DoubleBufferedPipeline&) = delete;
+    DoubleBufferedPipeline& operator=(const DoubleBufferedPipeline&) = delete;
+
+    void run_token_step(int32_t token_id,
+                        int32_t pos,
+                        std::vector<float>& out_logits,
+                        TelemetryReport& telemetry);
+
+    [[nodiscard]] const GgufIndex& index() const noexcept { return index_; }
+    [[nodiscard]] const char* backend_name() const noexcept {
+        return ggml_backend_name(compute_backend_.get());
+    }
+    [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
+    [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
+    [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
+
+private:
+    struct IoTask {
+        int layer_idx = -1;
+        size_t host_slot = 0;
+    };
+
+    static ggml_backend_ptr create_backend(const PipelineConfig& config);
+    void load_resident_tensors();
+    void enqueue_prefetch(int layer_idx, size_t host_slot);
+    void io_worker_loop(std::stop_token stoken);
+
+    void embed_token(int32_t token_id, std::vector<float>& out_hidden);
+    void execute_dense_layer(int layer_idx, size_t vram_slot, std::vector<float>& hidden);
+    void execute_moe_layer(int layer_idx,
+                           size_t vram_slot,
+                           std::vector<float>& hidden,
+                           TelemetryReport& telemetry);
+    void compute_logits(const std::vector<float>& hidden, std::vector<float>& out_logits);
+
+    ggml_backend_ptr compute_backend_;
+    ggml_backend_ptr transfer_backend_;
+    GgufIndex index_;
+    IoUringReader reader_;
+    PinnedHostPool host_pool_;
+    VramRingBuffer vram_ring_;
+
+    // Phase 3: Dedicated MoE active-expert staging (allocated only if model has MoE layers)
+    AlignedHostBuffer moe_host_buf_;
+    VramRingBuffer moe_vram_buf_;
+    size_t total_vram_bytes_ = 0;
+
+    ggml_context_ptr resident_meta_ctx_;
+    ggml_backend_buffer_ptr resident_buf_;
+    std::unordered_map<std::string, ggml_tensor*> resident_tensors_;
+
+    ggml_gallocr_ptr graph_allocr_;
+
+    std::mutex io_mtx_;
+    std::condition_variable io_cv_;
+    std::queue<IoTask> io_queue_;
+    bool io_stop_ = false;
+    std::exception_ptr io_error_;
+    std::jthread io_thread_;
+};
+
+}  // namespace gguf_stream
