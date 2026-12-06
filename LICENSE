@@ -1,0 +1,60 @@
+================================================================================
+SECTION 1 — onion-gguf ORIGINAL CODE LICENSE
+================================================================================
+
+            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+                    Version 2, December 2004
+
+ Copyright (C) 2026 JavierC <franckey@javierc.online>
+
+ Everyone is permitted to copy and distribute verbatim or modified
+ copies of this license document, and changing it is allowed as long
+ as the name is changed.
+
+            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
+
+  0. You just DO WHAT THE FUCK YOU WANT TO.
+
+
+================================================================================
+SECTION 2 — THIRD-PARTY & UPSTREAM NOTICES
+================================================================================
+
+1. ggml / llama.cpp (MIT License)
+--------------------------------------------------------------------------------
+onion-gguf links against ggml from llama.cpp (located in ../llama.cpp/ggml)
+for tensor compute graphs, quantized kernels, GGUF metadata parsing, and
+Vulkan/CUDA/CPU backend execution.
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+2. AirLLM (Apache License 2.0 — Architectural Inspiration)
+--------------------------------------------------------------------------------
+onion-gguf was inspired by AirLLM (https://github.com/lyogavin/airllm),
+which popularized layer-by-layer LLM inference on VRAM-constrained GPUs.
+onion-gguf contains zero Python code and zero AirLLM source code; it is a
+clean-room C++20 re-architecture using single-file .gguf streaming, Linux
+io_uring (O_DIRECT), double-buffered PCIe DMA, and sparse MoE expert loading.
+AirLLM is licensed under the Apache License, Version 2.0.
