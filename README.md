@@ -1,5 +1,7 @@
 # onion-gguf
 
+> **[github.com/javiercplus/onion-gguf](https://github.com/javiercplus/onion-gguf)**
+
 High-performance C++20 LLM inference and layer-streaming engine for Linux (`io_uring` + `O_DIRECT`, PCIe double buffering, Vulkan/CUDA via `ggml`), designed to run large dense and MoE GGUF models on low-VRAM GPUs (4 GB–8 GB) by peeling and streaming layers like an onion.
 
 ## Key Capabilities
@@ -49,4 +51,12 @@ Low-VRAM `Q8_0` KV cache + NVMe offload mode:
 | `Qwen2.5-Coder-3B-Q4_K_M` (`--kv-type q8_0 --kv-offload-nvme`) | `36 / 36` | `2.12 MiB` (staging) | `1931.03 MiB` | Clean ChatML / `Count from 1 to 10` |
 | Synthetic Qwen MoE (`8 experts`, `top-k=2`, `Vulkan0`) | `0 / 4` (streamed) | `4.54 MiB` | `4.54 MiB` | `75.0%` MoE I/O skipped (`8/32` experts) |
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full Mermaid component, synchronization, MoE, and RAII ownership diagrams.
+## Benchmarks
+
+| Escenario (Qwen2.5-Coder-3B-Q4_K_M, RX 580) | Capas en VRAM | Lectura Disco / tok | PCIe DMA / tok | Cómputo GPU / tok | Wall Time / tok | Rendimiento |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 100% VRAM Pinning (`--vram-budget 6500`) | 36 / 36 | 0.000 ms | 0.000 ms | 29.721 ms | 31.963 ms | 31.286 tok/s |
+| Híbrido SSD SATA (`--vram-budget 1100`) | 10 / 36 | 4,522.07 ms | 778.65 ms | 100.59 ms | 4,568.96 ms | 0.219 tok/s |
+| Híbrido HDD Mecánico (`--vram-budget 1100`) | 10 / 36 | 15,373.46 ms | 797.47 ms | 94.94 ms | 15,418.84 ms | 0.065 tok/s |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for Mermaid component, synchronization, MoE, and RAII ownership diagrams, and [docs/GRAPH_REPORT.md](docs/GRAPH_REPORT.md) for the `graphify` architectural knowledge graph report.
