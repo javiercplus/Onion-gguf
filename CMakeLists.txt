@@ -15,8 +15,16 @@ else()
 endif()
 
 option(ONION_GGUF_SANITIZERS "Enable AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer" OFF)
-option(ONION_GGUF_CUDA "Enable GGML CUDA backend" OFF)
+option(ONION_GGUF_CUDA "Enable NVIDIA CUDA backend via ggml-cuda" OFF)
 option(ONION_GGUF_VULKAN "Enable GGML Vulkan backend" ${ONION_GGUF_VULKAN_DEFAULT})
+
+if(ONION_GGUF_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set(CMAKE_CUDA_ARCHITECTURES "75" CACHE STRING "Target CUDA architectures (default: Turing sm_75)" FORCE)
+    endif()
+    find_package(CUDAToolkit REQUIRED)
+    message(STATUS "onion-gguf: CUDA architectures = ${CMAKE_CUDA_ARCHITECTURES}")
+endif()
 
 # Configure ggml options before add_subdirectory
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build ggml as static library" FORCE)
@@ -29,7 +37,14 @@ if(ONION_GGUF_SANITIZERS)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/ggml ${CMAKE_BINARY_DIR}/ggml)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/CMakeLists.txt")
+    set(ONION_GGUF_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/ggml/CMakeLists.txt")
+    set(ONION_GGUF_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/ggml")
+else()
+    message(FATAL_ERROR "ggml not found in third_party/ggml or ../llama.cpp/ggml")
+endif()
+add_subdirectory(${ONION_GGUF_GGML_DIR} ${CMAKE_BINARY_DIR}/ggml)
 
 find_path(LIBURING_INCLUDE_DIR liburing.h)
 find_library(LIBURING_LIBRARY uring)
@@ -50,7 +65,7 @@ add_library(onion_gguf STATIC
 target_include_directories(onion_gguf
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/ggml/include
+        ${ONION_GGUF_GGML_DIR}/include
 )
 
 target_link_libraries(onion_gguf
@@ -70,11 +85,22 @@ else()
 endif()
 
 if(ONION_GGUF_CUDA)
-    target_compile_definitions(onion_gguf PUBLIC ONION_GGUF_USE_CUDA=1)
+    target_compile_definitions(onion_gguf PUBLIC
+        ONION_GGUF_HAS_CUDA=1
+        ONION_GGUF_USE_CUDA=1
+    )
+    if(TARGET ggml-cuda)
+        target_link_libraries(onion_gguf PUBLIC ggml-cuda)
+    endif()
+    target_link_libraries(onion_gguf PUBLIC CUDA::cudart)
+    message(STATUS "onion-gguf: CUDA backend ENABLED (arch=${CMAKE_CUDA_ARCHITECTURES})")
 endif()
 
 if(ONION_GGUF_VULKAN)
-    target_compile_definitions(onion_gguf PUBLIC ONION_GGUF_USE_VULKAN=1)
+    target_compile_definitions(onion_gguf PUBLIC
+        ONION_GGUF_HAS_VULKAN=1
+        ONION_GGUF_USE_VULKAN=1
+    )
     message(STATUS "onion-gguf: Vulkan backend ENABLED")
 endif()
 
