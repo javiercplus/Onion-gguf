@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
             const double avg_wall = sum_wall / steps_run;
             std::cout << "\n=== Benchmark Summary (" << steps_run << " token steps) ===\n"
                       << std::fixed << std::setprecision(3)
-                      << "  Avg NVMe Read   : " << (sum_nvme / steps_run) << " ms/tok\n"
+                      << "  Avg Disk Read   : " << (sum_nvme / steps_run) << " ms/tok\n"
                       << "  Avg PCIe DMA    : " << (sum_pcie / steps_run) << " ms/tok\n"
                       << "  Avg GPU Compute : " << (sum_gpu / steps_run) << " ms/tok\n"
                       << "  Avg Wall Time   : " << avg_wall << " ms/tok\n"
