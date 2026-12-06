@@ -1,9 +1,47 @@
 #include "gguf_stream/kv_cache.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace gguf_stream {
+
+namespace {
+
+void pread_all(int fd, void* dst, size_t len, uint64_t offset) {
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, out + done, len - done, static_cast<off_t>(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("KvCache pread failed: ") + std::strerror(errno));
+        }
+        if (n == 0) {
+            throw std::runtime_error("KvCache pread: unexpected EOF");
+        }
+        done += static_cast<size_t>(n);
+    }
+}
+
+void pwrite_all(int fd, const void* src, size_t len, uint64_t offset) {
+    const uint8_t* in = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pwrite(fd, in + done, len - done, static_cast<off_t>(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("KvCache pwrite failed: ") + std::strerror(errno));
+        }
+        done += static_cast<size_t>(n);
+    }
+}
+
+}  // namespace
 
 size_t KvCache::estimate_vram_bytes(ggml_backend_t backend,
                                     int n_layers,
@@ -42,6 +80,7 @@ KvCache::KvCache(ggml_backend_t backend,
     const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), 32);
     row_bytes_ = ggml_row_size(kv_type_, kv_dim_);
     layer_tensor_bytes_ = row_bytes_ * ctx_size_;
+    layer_aligned_bytes_ = align_up_size(layer_tensor_bytes_, kDirectIoBlockSize);
     const size_t alloc_per_tensor = align_up_size(layer_tensor_bytes_, align);
     const size_t num_pairs = offload_nvme_ ? 1ULL : static_cast<size_t>(n_layers_);
 
@@ -86,6 +125,29 @@ KvCache::KvCache(ggml_backend_t backend,
         k_caches_[i] = alloc_kv_tensor("kv.k." + std::to_string(i));
         v_caches_[i] = alloc_kv_tensor("kv.v." + std::to_string(i));
     }
+
+    if (offload_nvme_) {
+        char tmpl[] = "/tmp/gguf_stream_kv_XXXXXX";
+        const int fd = ::mkostemp(tmpl, O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error(std::string("KvCache: mkostemp failed: ") + std::strerror(errno));
+        }
+        spill_fd_.reset(fd);
+        ::unlink(tmpl);  // Auto-reclaimed by kernel on close/exit
+
+        const int flags = ::fcntl(spill_fd_.get(), F_GETFL, 0);
+        if (flags >= 0 && ::fcntl(spill_fd_.get(), F_SETFL, flags | O_DIRECT) == 0) {
+            spill_o_direct_ = true;
+        }
+
+        const off_t total_spill = static_cast<off_t>(static_cast<size_t>(n_layers_) * 2ULL * layer_aligned_bytes_);
+        if (::ftruncate(spill_fd_.get(), total_spill) != 0) {
+            throw std::runtime_error(std::string("KvCache: ftruncate failed: ") + std::strerror(errno));
+        }
+
+        bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, false);
+        std::memset(bounce_buf_.data(), 0, bounce_buf_.capacity());
+    }
 }
 
 void KvCache::clear() {
@@ -95,13 +157,47 @@ void KvCache::clear() {
 }
 
 void KvCache::prepare_layer_kv(int layer_idx, int32_t pos) {
-    (void)layer_idx;
-    (void)pos;
+    if (!offload_nvme_ || pos <= 0) {
+        return;
+    }
+    const size_t used_bytes = static_cast<size_t>(pos) * row_bytes_;
+    const size_t aligned_read = align_up_size(used_bytes, kDirectIoBlockSize);
+
+    const uint64_t k_off = static_cast<uint64_t>(layer_idx * 2) * layer_aligned_bytes_;
+    const uint64_t v_off = static_cast<uint64_t>(layer_idx * 2 + 1) * layer_aligned_bytes_;
+
+    pread_all(spill_fd_.get(), bounce_buf_.data(), aligned_read, k_off);
+    ggml_backend_tensor_set(k_caches_[0], bounce_buf_.data(), 0, used_bytes);
+
+    pread_all(spill_fd_.get(), bounce_buf_.data(), aligned_read, v_off);
+    ggml_backend_tensor_set(v_caches_[0], bounce_buf_.data(), 0, used_bytes);
 }
 
 void KvCache::commit_layer_kv(int layer_idx, int32_t pos) {
-    (void)layer_idx;
-    (void)pos;
+    if (!offload_nvme_ || pos < 0) {
+        return;
+    }
+    const size_t row_off = static_cast<size_t>(pos) * row_bytes_;
+    const uint64_t blk_start = align_down(row_off, kDirectIoBlockSize);
+    const size_t blk_end = align_up_size(row_off + row_bytes_, kDirectIoBlockSize);
+    const size_t blk_len = blk_end - static_cast<size_t>(blk_start);
+    const size_t in_blk_off = row_off - static_cast<size_t>(blk_start);
+
+    const uint64_t k_off = static_cast<uint64_t>(layer_idx * 2) * layer_aligned_bytes_ + blk_start;
+    const uint64_t v_off = static_cast<uint64_t>(layer_idx * 2 + 1) * layer_aligned_bytes_ + blk_start;
+
+    auto flush_tensor = [&](ggml_tensor* t, uint64_t disk_off) {
+        if (in_blk_off > 0) {
+            pread_all(spill_fd_.get(), bounce_buf_.data(), blk_len, disk_off);
+        } else {
+            std::memset(bounce_buf_.data(), 0, blk_len);
+        }
+        ggml_backend_tensor_get(t, bounce_buf_.data() + in_blk_off, row_off, row_bytes_);
+        pwrite_all(spill_fd_.get(), bounce_buf_.data(), blk_len, disk_off);
+    };
+
+    flush_tensor(k_caches_[0], k_off);
+    flush_tensor(v_caches_[0], v_off);
 }
 
 ggml_tensor* KvCache::k_tensor(int layer_idx) const {
