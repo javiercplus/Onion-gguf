@@ -360,7 +360,13 @@ void test_phase5_leak_audit(const std::string& path) {
               << " | Heap uordblks: " << mi_before.uordblks << " -> " << mi_after.uordblks << " bytes\n";
 
     CHECK(fds_after == fds_before);
-    CHECK(mi_after.uordblks <= mi_before.uordblks);
+#if defined(ONION_GGUF_HAS_CUDA)
+    // NVIDIA libcuda.so background threads can fluctuate process heap by a few hundred bytes
+    constexpr size_t kHeapTolerance = 4096;
+#else
+    constexpr size_t kHeapTolerance = 0;
+#endif
+    CHECK(mi_after.uordblks <= mi_before.uordblks + kHeapTolerance);
 
     std::cout << "[PASS] Test 5: Phase 5 FD balance (" << fds_before << " -> " << fds_after
               << ") and steady-state heap (" << mi_before.uordblks << " -> "

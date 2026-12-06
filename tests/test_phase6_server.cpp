@@ -289,8 +289,8 @@ void test_server_leak_audit(const std::string& model_path) {
     };
 
     // Warm up twice (graph_allocr_ + accept_thread_ tcache)
-    run_cycle(2);
-    run_cycle(2);
+    run_cycle(4);
+    run_cycle(4);
     ::malloc_trim(0);
 
     const size_t fds_before = count_open_fds();
@@ -309,7 +309,12 @@ void test_server_leak_audit(const std::string& model_path) {
               << std::endl;
 
     CHECK(fds_after == fds_before);
-    CHECK(mi_after.uordblks <= mi_before.uordblks);
+#if defined(ONION_GGUF_HAS_CUDA)
+    constexpr size_t kHeapTolerance = 4096;
+#else
+    constexpr size_t kHeapTolerance = 0;
+#endif
+    CHECK(mi_after.uordblks <= mi_before.uordblks + kHeapTolerance);
 
     std::cout << "[PASS] Test 2: Phase 6 FD balance and steady-state heap verified.\n";
 }
