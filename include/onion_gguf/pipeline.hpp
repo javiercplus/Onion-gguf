@@ -47,6 +47,7 @@ struct PipelineConfig {
     size_t ctx_size = 4096;
     ggml_type kv_type = GGML_TYPE_F16;
     bool kv_offload_nvme = false;
+    std::string kv_offload_dir = "/tmp";
     bool use_gpu = true;
     int gpu_device = 0;
 };

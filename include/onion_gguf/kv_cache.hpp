@@ -25,7 +25,8 @@ public:
             int64_t kv_dim,
             size_t ctx_size,
             ggml_type kv_type,
-            bool offload_nvme = false);
+            bool offload_nvme = false,
+            std::string offload_dir = "/tmp");
     ~KvCache() = default;
 
     KvCache(const KvCache&) = delete;

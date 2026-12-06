@@ -64,7 +64,8 @@ KvCache::KvCache(ggml_backend_t backend,
                  int64_t kv_dim,
                  size_t ctx_size,
                  ggml_type kv_type,
-                 bool offload_nvme)
+                 bool offload_nvme,
+                 std::string offload_dir)
     : n_layers_(n_layers)
     , kv_dim_(kv_dim)
     , ctx_size_(ctx_size)
@@ -127,13 +128,21 @@ KvCache::KvCache(ggml_backend_t backend,
     }
 
     if (offload_nvme_) {
-        char tmpl[] = "/tmp/onion_gguf_kv_XXXXXX";
-        const int fd = ::mkostemp(tmpl, O_CLOEXEC);
+        if (offload_dir.empty()) {
+            offload_dir = "/tmp";
+        }
+        while (offload_dir.size() > 1 && offload_dir.back() == '/') {
+            offload_dir.pop_back();
+        }
+        std::string tmpl_str = offload_dir + "/onion_gguf_kv_XXXXXX";
+        std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
+        tmpl.push_back('\0');
+        const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
         if (fd < 0) {
-            throw std::runtime_error(std::string("KvCache: mkostemp failed: ") + std::strerror(errno));
+            throw std::runtime_error(std::string("KvCache: mkostemp failed in ") + offload_dir + ": " + std::strerror(errno));
         }
         spill_fd_.reset(fd);
-        ::unlink(tmpl);  // Auto-reclaimed by kernel on close/exit
+        ::unlink(tmpl.data());  // Auto-reclaimed by kernel on close/exit
 
         const int flags = ::fcntl(spill_fd_.get(), F_GETFL, 0);
         if (flags >= 0 && ::fcntl(spill_fd_.get(), F_SETFL, flags | O_DIRECT) == 0) {

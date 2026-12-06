@@ -157,7 +157,8 @@ void print_usage(const char* argv0) {
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
-              << "  --kv-offload-nvme        Offload KV cache blocks to NVMe via O_DIRECT\n"
+              << "  --kv-offload-disk        Offload KV cache blocks to disk via O_DIRECT\n"
+              << "  --kv-offload-dir <path>  Directory for disk KV offload (default: /tmp)\n"
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
@@ -231,8 +232,10 @@ int main(int argc, char** argv) {
                 if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
                 else if (kv == "q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
                 else throw std::invalid_argument("Unsupported --kv-type: " + kv);
-            } else if (arg == "--kv-offload-nvme") {
+            } else if (arg == "--kv-offload-disk" || arg == "--kv-offload-nvme") {
                 cfg.kv_offload_nvme = true;
+            } else if (arg == "--kv-offload-dir") {
+                cfg.kv_offload_dir = next_arg("--kv-offload-dir");
             } else if (arg == "-n" || arg == "--n-predict") {
                 n_predict = std::stoi(next_arg("-n"));
             } else if (arg == "--temp") {
@@ -295,7 +298,7 @@ int main(int argc, char** argv) {
                   << "Pinned     : " << pipeline.pinned_layers() << " / " << hp.n_layers << " layers in VRAM\n"
                   << "KV Cache   : ctx=" << pipeline.ctx_size()
                   << ", type=" << ggml_type_name(cfg.kv_type)
-                  << ", offload=" << (cfg.kv_offload_nvme ? "NVMe" : "VRAM")
+                  << ", offload=" << (cfg.kv_offload_nvme ? "Disk" : "VRAM")
                   << " (" << std::fixed << std::setprecision(2)
                   << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB)\n"
                   << "VRAM Usage : "

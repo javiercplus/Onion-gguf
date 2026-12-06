@@ -217,7 +217,8 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                 infer_kv_dim(index_),
                 config.ctx_size,
                 config.kv_type,
-                config.kv_offload_nvme)
+                config.kv_offload_nvme,
+                config.kv_offload_dir)
     , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
                         ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), config.use_gpu)
                         : AlignedHostBuffer())
