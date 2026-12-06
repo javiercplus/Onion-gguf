@@ -1,5 +1,5 @@
-#include "gguf_stream/pipeline.hpp"
-#include "gguf_stream/tokenizer.hpp"
+#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"
@@ -118,24 +118,24 @@ size_t count_open_fds() {
 }
 
 void test_vram_pinning_parity(const std::string& path, int n_layers) {
-    gguf_stream::PipelineConfig full_pin;
+    onion_gguf::PipelineConfig full_pin;
     full_pin.model_path = path;
     full_pin.vram_budget_mb = 3500;
     full_pin.ctx_size = 32;
 
-    gguf_stream::PipelineConfig no_pin;
+    onion_gguf::PipelineConfig no_pin;
     no_pin.model_path = path;
     no_pin.vram_budget_mb = 0;  // 0 disables pin budget headroom -> streams all layers
     no_pin.ctx_size = 32;
 
-    gguf_stream::DoubleBufferedPipeline p_pinned(full_pin);
-    gguf_stream::DoubleBufferedPipeline p_stream(no_pin);
+    onion_gguf::DoubleBufferedPipeline p_pinned(full_pin);
+    onion_gguf::DoubleBufferedPipeline p_stream(no_pin);
 
     CHECK(p_pinned.pinned_layers() == static_cast<size_t>(n_layers));
     CHECK(p_stream.pinned_layers() == 0);
 
     std::vector<float> l1, l2;
-    gguf_stream::TelemetryReport r1, r2;
+    onion_gguf::TelemetryReport r1, r2;
     p_pinned.run_token_step(2, 0, l1, r1);
     p_stream.run_token_step(2, 0, l2, r2);
 
@@ -151,16 +151,16 @@ void test_vram_pinning_parity(const std::string& path, int n_layers) {
 }
 
 void test_kv_rope_autoregressive(const std::string& path) {
-    gguf_stream::PipelineConfig cfg;
+    onion_gguf::PipelineConfig cfg;
     cfg.model_path = path;
     cfg.vram_budget_mb = 3500;
     cfg.ctx_size = 32;
 
-    gguf_stream::DoubleBufferedPipeline pipeline(cfg);
+    onion_gguf::DoubleBufferedPipeline pipeline(cfg);
 
     std::vector<std::vector<float>> run_a(4);
     for (int pos = 0; pos < 4; ++pos) {
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         pipeline.run_token_step(pos + 1, pos, run_a[static_cast<size_t>(pos)], rep);
         for (float v : run_a[static_cast<size_t>(pos)]) {
             CHECK(std::isfinite(v));
@@ -170,7 +170,7 @@ void test_kv_rope_autoregressive(const std::string& path) {
     pipeline.reset_kv_cache();
     for (int pos = 0; pos < 4; ++pos) {
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         pipeline.run_token_step(pos + 1, pos, logits, rep);
         for (size_t i = 0; i < logits.size(); ++i) {
             CHECK(std::fabs(logits[i] - run_a[static_cast<size_t>(pos)][i]) < 1e-5f);
@@ -180,22 +180,22 @@ void test_kv_rope_autoregressive(const std::string& path) {
 }
 
 void test_nvme_kv_offload(const std::string& path) {
-    gguf_stream::PipelineConfig cfg_vram;
+    onion_gguf::PipelineConfig cfg_vram;
     cfg_vram.model_path = path;
     cfg_vram.ctx_size = 32;
     cfg_vram.kv_offload_nvme = false;
 
-    gguf_stream::PipelineConfig cfg_nvme = cfg_vram;
+    onion_gguf::PipelineConfig cfg_nvme = cfg_vram;
     cfg_nvme.kv_offload_nvme = true;
 
-    gguf_stream::DoubleBufferedPipeline p_vram(cfg_vram);
-    gguf_stream::DoubleBufferedPipeline p_nvme(cfg_nvme);
+    onion_gguf::DoubleBufferedPipeline p_vram(cfg_vram);
+    onion_gguf::DoubleBufferedPipeline p_nvme(cfg_nvme);
 
     CHECK(p_nvme.kv_cache_vram_bytes() < p_vram.kv_cache_vram_bytes());
 
     for (int pos = 0; pos < 3; ++pos) {
         std::vector<float> lv, ln;
-        gguf_stream::TelemetryReport rv, rn;
+        onion_gguf::TelemetryReport rv, rn;
         p_vram.run_token_step(pos + 1, pos, lv, rv);
         p_nvme.run_token_step(pos + 1, pos, ln, rn);
         CHECK(lv.size() == ln.size());
@@ -207,23 +207,23 @@ void test_nvme_kv_offload(const std::string& path) {
 }
 
 void test_q8_0_kv_and_nvme_offload(const std::string& path) {
-    gguf_stream::PipelineConfig cfg_f16;
+    onion_gguf::PipelineConfig cfg_f16;
     cfg_f16.model_path = path;
     cfg_f16.ctx_size = 32;
     cfg_f16.kv_type = GGML_TYPE_F16;
     cfg_f16.kv_offload_nvme = false;
     cfg_f16.use_gpu = true;
 
-    gguf_stream::PipelineConfig cfg_q8 = cfg_f16;
+    onion_gguf::PipelineConfig cfg_q8 = cfg_f16;
     cfg_q8.kv_type = GGML_TYPE_Q8_0;
     cfg_q8.kv_offload_nvme = true;
 
-    gguf_stream::DoubleBufferedPipeline p_f16(cfg_f16);
-    gguf_stream::DoubleBufferedPipeline p_q8(cfg_q8);
+    onion_gguf::DoubleBufferedPipeline p_f16(cfg_f16);
+    onion_gguf::DoubleBufferedPipeline p_q8(cfg_q8);
 
     for (int pos = 0; pos < 3; ++pos) {
         std::vector<float> lf16, lq8;
-        gguf_stream::TelemetryReport rf16, rq8;
+        onion_gguf::TelemetryReport rf16, rq8;
         p_f16.run_token_step(pos + 1, pos, lf16, rf16);
         p_q8.run_token_step(pos + 1, pos, lq8, rq8);
         CHECK(lf16.size() == lq8.size());
@@ -236,7 +236,7 @@ void test_q8_0_kv_and_nvme_offload(const std::string& path) {
 }
 
 void test_tokenizer_and_sampler(const std::string& path) {
-    const auto tok = gguf_stream::GgufTokenizer::load_from_gguf(path);
+    const auto tok = onion_gguf::GgufTokenizer::load_from_gguf(path);
     CHECK(tok.vocab_size() == 8);
     CHECK(tok.eos_id() == 0);
 
@@ -244,16 +244,16 @@ void test_tokenizer_and_sampler(const std::string& path) {
     CHECK(!ids.empty());
     CHECK(tok.decode(ids) == "Hello");
 
-    gguf_stream::SamplingConfig greedy_cfg;
+    onion_gguf::SamplingConfig greedy_cfg;
     greedy_cfg.greedy = true;
-    gguf_stream::Sampler greedy(greedy_cfg);
+    onion_gguf::Sampler greedy(greedy_cfg);
     CHECK(greedy.sample({0.1f, 0.9f, 0.2f}) == 1);
 
-    gguf_stream::SamplingConfig top_p_cfg;
+    onion_gguf::SamplingConfig top_p_cfg;
     top_p_cfg.temp = 0.8f;
     top_p_cfg.top_k = 2;
     top_p_cfg.top_p = 0.9f;
-    gguf_stream::Sampler top_p(top_p_cfg);
+    onion_gguf::Sampler top_p(top_p_cfg);
     const int32_t s = top_p.sample({-100.0f, 5.0f, 4.9f, -100.0f});
     CHECK(s == 1 || s == 2);
 
@@ -263,14 +263,14 @@ void test_tokenizer_and_sampler(const std::string& path) {
 void test_phase5_leak_audit(const std::string& path) {
     // Warm up CPU backend once
     {
-        gguf_stream::PipelineConfig cfg;
+        onion_gguf::PipelineConfig cfg;
         cfg.model_path = path;
         cfg.ctx_size = 32;
         cfg.kv_offload_nvme = true;
         cfg.use_gpu = false;
-        gguf_stream::DoubleBufferedPipeline p(cfg);
+        onion_gguf::DoubleBufferedPipeline p(cfg);
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         p.run_token_step(1, 0, logits, rep);
         p.run_token_step(2, 1, logits, rep);
     }
@@ -279,14 +279,14 @@ void test_phase5_leak_audit(const std::string& path) {
     const size_t fds_before = count_open_fds();
 
     for (int i = 0; i < 4; ++i) {
-        gguf_stream::PipelineConfig cfg;
+        onion_gguf::PipelineConfig cfg;
         cfg.model_path = path;
         cfg.ctx_size = 32;
         cfg.kv_offload_nvme = (i % 2 == 0);
         cfg.use_gpu = false;
-        gguf_stream::DoubleBufferedPipeline p(cfg);
+        onion_gguf::DoubleBufferedPipeline p(cfg);
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         p.run_token_step(1, 0, logits, rep);
         p.run_token_step(2, 1, logits, rep);
     }
@@ -305,7 +305,7 @@ void test_phase5_leak_audit(const std::string& path) {
 }  // namespace
 
 int main() {
-    const std::string tmp_path = "/tmp/gguf_stream_synth_phase5.gguf";
+    const std::string tmp_path = "/tmp/onion_gguf_synth_phase5.gguf";
     TempFileGuard guard{tmp_path};
 
     constexpr int kLayers = 4;

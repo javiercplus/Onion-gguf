@@ -1,11 +1,11 @@
 #pragma once
 
-#include "gguf_stream/gguf_parser.hpp"
-#include "gguf_stream/io_uring_reader.hpp"
-#include "gguf_stream/kv_cache.hpp"
-#include "gguf_stream/memory_pool.hpp"
-#include "gguf_stream/vram_layer_cache.hpp"
-#include "gguf_stream/vram_ring_buffer.hpp"
+#include "onion_gguf/gguf_parser.hpp"
+#include "onion_gguf/io_uring_reader.hpp"
+#include "onion_gguf/kv_cache.hpp"
+#include "onion_gguf/memory_pool.hpp"
+#include "onion_gguf/vram_layer_cache.hpp"
+#include "onion_gguf/vram_ring_buffer.hpp"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 struct TelemetryReport {
     double nvme_read_ms = 0.0;
@@ -132,4 +132,4 @@ private:
     std::jthread io_thread_;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

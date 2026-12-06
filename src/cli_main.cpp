@@ -1,5 +1,5 @@
-#include "gguf_stream/pipeline.hpp"
-#include "gguf_stream/tokenizer.hpp"
+#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"
@@ -137,7 +137,7 @@ void generate_synthetic_model(const std::string& path, bool moe) {
 void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << "  -m, --model <path>       Path to .gguf model file\n"
-              << "  -p, --prompt <text>      Input prompt (default: \"Hello gguf-stream\")\n"
+              << "  -p, --prompt <text>      Input prompt (default: \"Hello onion-gguf\")\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
@@ -161,9 +161,9 @@ void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     try {
-        gguf_stream::PipelineConfig cfg;
-        gguf_stream::SamplingConfig samp_cfg;
-        std::string prompt = "Hello gguf-stream";
+        onion_gguf::PipelineConfig cfg;
+        onion_gguf::SamplingConfig samp_cfg;
+        std::string prompt = "Hello onion-gguf";
         int n_predict = 64;
         bool benchmark = false;
         bool synth_moe = false;
@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
 
         TempFileGuard synth_guard;
         if (synth_moe || synth_dense) {
-            cfg.model_path = synth_moe ? "/tmp/gguf_stream_cli_moe.gguf" : "/tmp/gguf_stream_cli_dense.gguf";
+            cfg.model_path = synth_moe ? "/tmp/onion_gguf_cli_moe.gguf" : "/tmp/onion_gguf_cli_dense.gguf";
             synth_guard.path = cfg.model_path;
             synth_guard.active = true;
             generate_synthetic_model(cfg.model_path, synth_moe);
@@ -240,13 +240,13 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        gguf_stream::DoubleBufferedPipeline pipeline(cfg);
-        gguf_stream::GgufTokenizer tokenizer = gguf_stream::GgufTokenizer::load_from_gguf(cfg.model_path);
-        gguf_stream::Sampler sampler(samp_cfg);
+        onion_gguf::DoubleBufferedPipeline pipeline(cfg);
+        onion_gguf::GgufTokenizer tokenizer = onion_gguf::GgufTokenizer::load_from_gguf(cfg.model_path);
+        onion_gguf::Sampler sampler(samp_cfg);
 
         const auto& hp = pipeline.index().hparams();
 
-        std::cout << "=== gguf-stream-cli ===\n"
+        std::cout << "=== onion-gguf-cli ===\n"
                   << "Model      : " << cfg.model_path << "\n"
                   << "Arch       : " << hp.arch << " (layers=" << hp.n_layers
                   << ", embd=" << hp.n_embd << ", ff=" << hp.n_ff
@@ -284,7 +284,7 @@ int main(int argc, char** argv) {
             std::cout << "[Prefill " << prompt_ids.size() << " prompt tokens"
                       << (use_chat ? ", ChatML=ON" : "") << "]\n";
             for (size_t i = 0; i < prompt_ids.size(); ++i) {
-                gguf_stream::TelemetryReport rep;
+                onion_gguf::TelemetryReport rep;
                 pipeline.run_token_step(prompt_ids[i], pos++, logits, rep);
                 sum_nvme += rep.nvme_read_ms;
                 sum_pcie += rep.pcie_transfer_ms;
@@ -306,7 +306,7 @@ int main(int argc, char** argv) {
                 if (step + 1 >= n_predict || static_cast<size_t>(pos) >= pipeline.ctx_size()) {
                     break;
                 }
-                gguf_stream::TelemetryReport rep;
+                onion_gguf::TelemetryReport rep;
                 pipeline.run_token_step(next_tok, pos++, logits, rep);
                 sum_nvme += rep.nvme_read_ms;
                 sum_pcie += rep.pcie_transfer_ms;
@@ -322,7 +322,7 @@ int main(int argc, char** argv) {
             // Synthetic model without GGUF vocabulary
             int32_t cur_tok = static_cast<int32_t>(prompt.empty() ? 0 : static_cast<unsigned char>(prompt[0]) % std::max(1, hp.n_vocab));
             for (int step = 0; step < n_predict; ++step) {
-                gguf_stream::TelemetryReport rep;
+                onion_gguf::TelemetryReport rep;
                 pipeline.run_token_step(cur_tok, pos++, logits, rep);
                 cur_tok = sampler.sample(logits);
                 sum_nvme += rep.nvme_read_ms;

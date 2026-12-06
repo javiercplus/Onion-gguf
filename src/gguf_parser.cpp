@@ -1,5 +1,5 @@
-#include "gguf_stream/gguf_parser.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/gguf_parser.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 namespace {
 
@@ -250,4 +250,4 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     return index;
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

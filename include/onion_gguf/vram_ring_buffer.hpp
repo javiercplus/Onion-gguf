@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gguf_stream/gguf_parser.hpp"
+#include "onion_gguf/gguf_parser.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 /**
  * 2-slot circular VRAM buffer for overlapped Compute (Layer N) + DMA Transfer (Layer N+1).
@@ -61,4 +61,4 @@ private:
     std::vector<Slot> slots_;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

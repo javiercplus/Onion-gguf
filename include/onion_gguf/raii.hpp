@@ -6,7 +6,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 constexpr size_t kDirectIoBlockSize = 4096;
 
@@ -109,4 +109,4 @@ private:
     size_t length_ = 0;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 struct TensorLocation {
     std::string name;
@@ -94,4 +94,4 @@ private:
     size_t max_moe_active_vram_bytes_ = 0;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

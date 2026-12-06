@@ -1,9 +1,9 @@
-#include "gguf_stream/vram_ring_buffer.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/vram_ring_buffer.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include <stdexcept>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 VramRingBuffer::VramRingBuffer(ggml_backend_t backend, size_t num_slots, size_t slot_vram_bytes)
     : alignment_(std::max<size_t>(ggml_backend_get_alignment(backend), 32))
@@ -138,4 +138,4 @@ ggml_tensor* VramRingBuffer::try_get_tensor(size_t slot_idx, const std::string& 
     return (it == slot.tensors.end()) ? nullptr : it->second;
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

@@ -1,4 +1,4 @@
-#include "gguf_stream/tokenizer.hpp"
+#include "onion_gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 namespace {
 
@@ -347,4 +347,4 @@ std::string GgufTokenizer::decode(const std::vector<int32_t>& ids, bool skip_spe
     return out;
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

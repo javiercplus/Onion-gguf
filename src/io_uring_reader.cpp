@@ -1,4 +1,4 @@
-#include "gguf_stream/io_uring_reader.hpp"
+#include "onion_gguf/io_uring_reader.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,13 +13,13 @@
 #include <unistd.h>
 #include <vector>
 
-#if GGUF_STREAM_HAVE_LIBURING
+#if ONION_GGUF_HAVE_LIBURING
 #include <liburing.h>
 #else
 #include <linux/io_uring.h>
 #endif
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 namespace {
 
@@ -88,7 +88,7 @@ void validate_request(const ReadRequest& req) {
     }
 }
 
-#if !GGUF_STREAM_HAVE_LIBURING
+#if !ONION_GGUF_HAVE_LIBURING
 int sys_io_uring_setup(unsigned entries, io_uring_params* params) {
     return static_cast<int>(::syscall(__NR_io_uring_setup, entries, params));
 }
@@ -100,7 +100,7 @@ int sys_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsign
 
 }  // namespace
 
-#if GGUF_STREAM_HAVE_LIBURING
+#if ONION_GGUF_HAVE_LIBURING
 
 struct IoUringReader::RingImpl {
     io_uring ring{};
@@ -494,4 +494,4 @@ void IoUringReader::readv_batch(std::span<const ReadvRequest> requests) {
     }
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

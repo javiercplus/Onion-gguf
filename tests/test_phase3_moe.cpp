@@ -1,6 +1,6 @@
-#include "gguf_stream/gguf_parser.hpp"
-#include "gguf_stream/pipeline.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/gguf_parser.hpp"
+#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"
@@ -138,7 +138,7 @@ size_t count_open_fds() {
 }
 
 void test_moe_index(const std::string& path, int n_layers, int n_experts, int top_k) {
-    const auto idx = gguf_stream::GgufIndex::load(path, 32);
+    const auto idx = onion_gguf::GgufIndex::load(path, 32);
     assert(idx.hparams().arch == "qwen2moe");
     assert(idx.hparams().n_experts == n_experts);
     assert(idx.hparams().n_experts_used == top_k);
@@ -155,8 +155,8 @@ void test_moe_index(const std::string& path, int n_layers, int n_experts, int to
 
         for (int e = 0; e < n_experts; ++e) {
             const auto s = layer.moe.slice_for_expert(layer.moe.gate_exps, e, "test");
-            assert((s.aligned_offset % gguf_stream::kDirectIoBlockSize) == 0);
-            assert((s.aligned_size % gguf_stream::kDirectIoBlockSize) == 0);
+            assert((s.aligned_offset % onion_gguf::kDirectIoBlockSize) == 0);
+            assert((s.aligned_size % onion_gguf::kDirectIoBlockSize) == 0);
             assert(s.head_pad + s.raw_size <= s.aligned_size);
         }
     }
@@ -164,19 +164,19 @@ void test_moe_index(const std::string& path, int n_layers, int n_experts, int to
 }
 
 void test_moe_streaming_pipeline(const std::string& path, int n_layers, int n_experts, int top_k) {
-    gguf_stream::PipelineConfig cfg;
+    onion_gguf::PipelineConfig cfg;
     cfg.model_path = path;
     cfg.vram_budget_mb = 3500;
     cfg.use_gpu = true;
 
-    gguf_stream::DoubleBufferedPipeline pipeline(cfg);
+    onion_gguf::DoubleBufferedPipeline pipeline(cfg);
     std::cout << "[INFO] MoE Pipeline backend: " << pipeline.backend_name()
               << " | VRAM footprint: " << (pipeline.vram_usage_bytes() / 1024) << " KiB\n";
 
     std::vector<float> first_logits;
     for (int step = 0; step < 3; ++step) {
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         pipeline.run_token_step(step % 8, step, logits, rep);
 
         assert(logits.size() == 32);
@@ -203,7 +203,7 @@ void test_moe_streaming_pipeline(const std::string& path, int n_layers, int n_ex
 
     // Verify determinism on token 0
     std::vector<float> repeat_logits;
-    gguf_stream::TelemetryReport repeat_rep;
+    onion_gguf::TelemetryReport repeat_rep;
     pipeline.run_token_step(0, 0, repeat_logits, repeat_rep);
     for (size_t i = 0; i < first_logits.size(); ++i) {
         assert(std::fabs(repeat_logits[i] - first_logits[i]) < 1e-5f);
@@ -217,12 +217,12 @@ void test_moe_leak_audit(const std::string& path) {
     {
         const size_t fds_gpu_before = count_open_fds();
         {
-            gguf_stream::PipelineConfig cfg;
+            onion_gguf::PipelineConfig cfg;
             cfg.model_path = path;
             cfg.use_gpu = true;
-            gguf_stream::DoubleBufferedPipeline p(cfg);
+            onion_gguf::DoubleBufferedPipeline p(cfg);
             std::vector<float> logits;
-            gguf_stream::TelemetryReport rep;
+            onion_gguf::TelemetryReport rep;
             p.run_token_step(1, 0, logits, rep);
         }
         const size_t fds_gpu_after = count_open_fds();
@@ -231,12 +231,12 @@ void test_moe_leak_audit(const std::string& path) {
 
     // Warm up CPU path then verify steady-state FD & heap balance
     {
-        gguf_stream::PipelineConfig cfg;
+        onion_gguf::PipelineConfig cfg;
         cfg.model_path = path;
         cfg.use_gpu = false;
-        gguf_stream::DoubleBufferedPipeline p(cfg);
+        onion_gguf::DoubleBufferedPipeline p(cfg);
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         p.run_token_step(1, 0, logits, rep);
     }
 
@@ -244,12 +244,12 @@ void test_moe_leak_audit(const std::string& path) {
     const size_t fds_before = count_open_fds();
 
     for (int i = 0; i < 4; ++i) {
-        gguf_stream::PipelineConfig cfg;
+        onion_gguf::PipelineConfig cfg;
         cfg.model_path = path;
         cfg.use_gpu = false;
-        gguf_stream::DoubleBufferedPipeline p(cfg);
+        onion_gguf::DoubleBufferedPipeline p(cfg);
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         p.run_token_step(i % 4, i, logits, rep);
     }
 
@@ -267,7 +267,7 @@ void test_moe_leak_audit(const std::string& path) {
 }  // namespace
 
 int main() {
-    const std::string tmp_path = "/tmp/gguf_stream_synth_qwen_moe.gguf";
+    const std::string tmp_path = "/tmp/onion_gguf_synth_qwen_moe.gguf";
     TempFileGuard guard{tmp_path};
 
     constexpr int kLayers = 4;

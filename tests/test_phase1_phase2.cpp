@@ -1,8 +1,8 @@
-#include "gguf_stream/gguf_parser.hpp"
-#include "gguf_stream/io_uring_reader.hpp"
-#include "gguf_stream/memory_pool.hpp"
-#include "gguf_stream/pipeline.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/gguf_parser.hpp"
+#include "onion_gguf/io_uring_reader.hpp"
+#include "onion_gguf/memory_pool.hpp"
+#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"
@@ -104,7 +104,7 @@ void write_synthetic_gguf(const std::string& path, int n_layers, int n_embd, int
 }
 
 void test_gguf_parser(const std::string& path, int n_layers) {
-    const auto idx = gguf_stream::GgufIndex::load(path, 32);
+    const auto idx = onion_gguf::GgufIndex::load(path, 32);
     assert(idx.hparams().n_layers == n_layers);
     assert(idx.hparams().n_embd == 64);
     assert(idx.hparams().n_ff == 128);
@@ -113,15 +113,15 @@ void test_gguf_parser(const std::string& path, int n_layers) {
     assert(idx.layers().size() == static_cast<size_t>(n_layers));
 
     for (const auto& t : idx.resident_tensors()) {
-        assert((t.aligned_offset % gguf_stream::kDirectIoBlockSize) == 0);
-        assert((t.aligned_size % gguf_stream::kDirectIoBlockSize) == 0);
+        assert((t.aligned_offset % onion_gguf::kDirectIoBlockSize) == 0);
+        assert((t.aligned_size % onion_gguf::kDirectIoBlockSize) == 0);
         assert(t.head_pad + t.raw_size <= t.aligned_size);
     }
     for (const auto& layer : idx.layers()) {
         assert(layer.tensors.size() == 9);
         for (const auto& t : layer.tensors) {
-            assert((t.aligned_offset % gguf_stream::kDirectIoBlockSize) == 0);
-            assert((t.aligned_size % gguf_stream::kDirectIoBlockSize) == 0);
+            assert((t.aligned_offset % onion_gguf::kDirectIoBlockSize) == 0);
+            assert((t.aligned_size % onion_gguf::kDirectIoBlockSize) == 0);
             assert(t.head_pad + t.raw_size <= t.aligned_size);
         }
     }
@@ -129,15 +129,15 @@ void test_gguf_parser(const std::string& path, int n_layers) {
 }
 
 void test_io_uring_and_pool(const std::string& path) {
-    const auto idx = gguf_stream::GgufIndex::load(path, 32);
-    gguf_stream::IoUringReader reader(path, 32);
-    gguf_stream::PinnedHostPool pool(2, idx.max_layer_io_bytes(), false);
+    const auto idx = onion_gguf::GgufIndex::load(path, 32);
+    onion_gguf::IoUringReader reader(path, 32);
+    onion_gguf::PinnedHostPool pool(2, idx.max_layer_io_bytes(), false);
 
     assert(pool.acquire_for_read(0));
     uint8_t* dst = pool.slot_data(0);
     const auto& layer0 = idx.layers().at(0);
 
-    std::vector<gguf_stream::ReadRequest> reqs;
+    std::vector<onion_gguf::ReadRequest> reqs;
     std::vector<size_t> offsets;
     size_t cursor = 0;
     for (const auto& t : layer0.tensors) {
@@ -159,8 +159,8 @@ void test_io_uring_and_pool(const std::string& path) {
         }
     }
 
-    pool.mark_ready_for_dma(0, gguf_stream::PinnedHostPool::SlotMetadata{0, std::move(offsets), 0.0, cursor});
-    gguf_stream::PinnedHostPool::SlotMetadata out_meta;
+    pool.mark_ready_for_dma(0, onion_gguf::PinnedHostPool::SlotMetadata{0, std::move(offsets), 0.0, cursor});
+    onion_gguf::PinnedHostPool::SlotMetadata out_meta;
     assert(pool.acquire_for_dma(0, out_meta));
     pool.release_slot(0);
 
@@ -170,18 +170,18 @@ void test_io_uring_and_pool(const std::string& path) {
 }
 
 void test_double_buffered_pipeline(const std::string& path) {
-    gguf_stream::PipelineConfig cfg;
+    onion_gguf::PipelineConfig cfg;
     cfg.model_path = path;
     cfg.vram_budget_mb = 3500;
     cfg.use_gpu = true;
 
-    gguf_stream::DoubleBufferedPipeline pipeline(cfg);
+    onion_gguf::DoubleBufferedPipeline pipeline(cfg);
     std::cout << "[INFO] Pipeline backend: " << pipeline.backend_name() << "\n";
 
     std::vector<float> first_logits;
     for (int step = 0; step < 3; ++step) {
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         pipeline.run_token_step(step % 8, step, logits, rep);
 
         assert(logits.size() == 32);
@@ -203,7 +203,7 @@ void test_double_buffered_pipeline(const std::string& path) {
 
     // Verify determinism for token 0
     std::vector<float> repeat_logits;
-    gguf_stream::TelemetryReport repeat_rep;
+    onion_gguf::TelemetryReport repeat_rep;
     pipeline.run_token_step(0, 0, repeat_logits, repeat_rep);
     assert(repeat_logits.size() == first_logits.size());
     for (size_t i = 0; i < first_logits.size(); ++i) {
@@ -227,7 +227,7 @@ void test_error_paths_and_raii(const std::string& path) {
 
     bool threw = false;
     try {
-        gguf_stream::IoUringReader bad("/nonexistent/path/to/model.gguf", 16);
+        onion_gguf::IoUringReader bad("/nonexistent/path/to/model.gguf", 16);
     } catch (const std::runtime_error&) {
         threw = true;
     }
@@ -237,12 +237,12 @@ void test_error_paths_and_raii(const std::string& path) {
     // Warm up one cycle so one-time static/glibc/ggml global caches settle,
     // then verify steady-state heap & FD balance across repeated construct/destroy cycles.
     {
-        gguf_stream::PipelineConfig cfg;
+        onion_gguf::PipelineConfig cfg;
         cfg.model_path = path;
         cfg.use_gpu = false;
-        gguf_stream::DoubleBufferedPipeline p(cfg);
+        onion_gguf::DoubleBufferedPipeline p(cfg);
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         p.run_token_step(1, 0, logits, rep);
     }
 
@@ -250,12 +250,12 @@ void test_error_paths_and_raii(const std::string& path) {
     const size_t fds_steady_before = count_open_fds();
 
     for (int i = 0; i < 4; ++i) {
-        gguf_stream::PipelineConfig cfg;
+        onion_gguf::PipelineConfig cfg;
         cfg.model_path = path;
         cfg.use_gpu = false;
-        gguf_stream::DoubleBufferedPipeline p(cfg);
+        onion_gguf::DoubleBufferedPipeline p(cfg);
         std::vector<float> logits;
-        gguf_stream::TelemetryReport rep;
+        onion_gguf::TelemetryReport rep;
         p.run_token_step(i % 4, i, logits, rep);
     }
 
@@ -271,7 +271,7 @@ void test_error_paths_and_raii(const std::string& path) {
 }
 
 void test_gqa_and_weight_tied() {
-    const std::string gqa_path = "/tmp/gguf_stream_synth_gqa_tied.gguf";
+    const std::string gqa_path = "/tmp/onion_gguf_synth_gqa_tied.gguf";
     TempFileGuard guard{gqa_path};
 
     constexpr int n_layers = 2;
@@ -325,13 +325,13 @@ void test_gqa_and_weight_tied() {
     const bool ok = gguf_write_to_file(gctx.get(), gqa_path.c_str(), false);
     assert(ok);
 
-    gguf_stream::PipelineConfig cfg;
+    onion_gguf::PipelineConfig cfg;
     cfg.model_path = gqa_path;
     cfg.use_gpu = true;
-    gguf_stream::DoubleBufferedPipeline pipeline(cfg);
+    onion_gguf::DoubleBufferedPipeline pipeline(cfg);
 
     std::vector<float> logits;
-    gguf_stream::TelemetryReport rep;
+    onion_gguf::TelemetryReport rep;
     pipeline.run_token_step(3, 0, logits, rep);
     assert(logits.size() == n_vocab);
     for (float v : logits) {
@@ -344,7 +344,7 @@ void test_gqa_and_weight_tied() {
 }  // namespace
 
 int main() {
-    const std::string tmp_path = "/tmp/gguf_stream_synth_phase1_2.gguf";
+    const std::string tmp_path = "/tmp/onion_gguf_synth_phase1_2.gguf";
     TempFileGuard guard{tmp_path};
 
     constexpr int kLayers = 4;

@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 struct SamplingConfig {
     float temp = 0.7f;
@@ -68,4 +68,4 @@ private:
     bool has_chat_template_ = false;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

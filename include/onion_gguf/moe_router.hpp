@@ -6,7 +6,7 @@
 
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 struct ExpertSelection {
     std::vector<int> expert_ids;  // Selected top-k expert indices (descending score)
@@ -24,4 +24,4 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
                                     const std::vector<float>& ffn_in,
                                     int top_k);
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

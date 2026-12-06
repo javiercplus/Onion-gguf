@@ -1,7 +1,7 @@
 #pragma once
 
-#include "gguf_stream/gguf_parser.hpp"
-#include "gguf_stream/io_uring_reader.hpp"
+#include "onion_gguf/gguf_parser.hpp"
+#include "onion_gguf/io_uring_reader.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 /**
  * Static VRAM Layer Cache for Phase 5.1.
@@ -53,4 +53,4 @@ private:
     std::vector<std::unordered_map<std::string, ggml_tensor*>> layer_tensors_;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

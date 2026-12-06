@@ -1,7 +1,7 @@
 #pragma once
 
-#include "gguf_stream/memory_pool.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/memory_pool.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 /**
  * Persistent per-layer KV cache (F16 or Q8_0) for autoregressive decoding.
@@ -77,4 +77,4 @@ private:
     AlignedHostBuffer bounce_buf_;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

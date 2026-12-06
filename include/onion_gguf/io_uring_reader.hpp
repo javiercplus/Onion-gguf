@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +11,7 @@
 
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 struct ReadRequest {
     uint64_t aligned_offset = 0;  // Must be multiple of 4096
@@ -59,4 +59,4 @@ private:
     std::unique_ptr<RingImpl> ring_;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include <condition_variable>
 #include <cstddef>
@@ -8,7 +8,7 @@
 #include <mutex>
 #include <vector>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 enum class SlotState {
     FREE = 0,
@@ -101,4 +101,4 @@ private:
     bool stopping_ = false;
 };
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

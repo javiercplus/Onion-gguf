@@ -1,4 +1,4 @@
-#include "gguf_stream/kv_cache.hpp"
+#include "onion_gguf/kv_cache.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <unistd.h>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 namespace {
 
@@ -127,7 +127,7 @@ KvCache::KvCache(ggml_backend_t backend,
     }
 
     if (offload_nvme_) {
-        char tmpl[] = "/tmp/gguf_stream_kv_XXXXXX";
+        char tmpl[] = "/tmp/onion_gguf_kv_XXXXXX";
         const int fd = ::mkostemp(tmpl, O_CLOEXEC);
         if (fd < 0) {
             throw std::runtime_error(std::string("KvCache: mkostemp failed: ") + std::strerror(errno));
@@ -216,4 +216,4 @@ ggml_tensor* KvCache::v_tensor(int layer_idx) const {
     return v_caches_.at(idx);
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

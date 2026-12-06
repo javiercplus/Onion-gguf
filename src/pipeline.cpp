@@ -1,12 +1,12 @@
-#include "gguf_stream/pipeline.hpp"
-#include "gguf_stream/moe_router.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/moe_router.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include "ggml-cpu.h"
-#if defined(GGUF_STREAM_USE_CUDA)
+#if defined(ONION_GGUF_USE_CUDA)
 #include "ggml-cuda.h"
 #endif
-#if defined(GGUF_STREAM_USE_VULKAN)
+#if defined(ONION_GGUF_USE_VULKAN)
 #include "ggml-vulkan.h"
 #endif
 
@@ -16,7 +16,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 namespace {
 
@@ -181,7 +181,7 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
 
 ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& config) {
     if (config.use_gpu) {
-#if defined(GGUF_STREAM_USE_CUDA)
+#if defined(ONION_GGUF_USE_CUDA)
         if (ggml_backend_cuda_get_device_count() > 0) {
             ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
             if (ptr) {
@@ -189,7 +189,7 @@ ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& co
             }
         }
 #endif
-#if defined(GGUF_STREAM_USE_VULKAN)
+#if defined(ONION_GGUF_USE_VULKAN)
         if (ggml_backend_vk_get_device_count() > 0) {
             ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
             if (ptr) {
@@ -815,4 +815,4 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
     }
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

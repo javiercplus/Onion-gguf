@@ -1,4 +1,4 @@
-#include "gguf_stream/moe_router.hpp"
+#include "onion_gguf/moe_router.hpp"
 
 #include "ggml-cpp.h"
 
@@ -7,7 +7,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 ExpertSelection evaluate_moe_router(ggml_backend_t backend,
                                     ggml_gallocr_t allocr,
@@ -92,4 +92,4 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
     return sel;
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

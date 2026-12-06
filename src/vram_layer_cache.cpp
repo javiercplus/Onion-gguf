@@ -1,11 +1,11 @@
-#include "gguf_stream/vram_layer_cache.hpp"
-#include "gguf_stream/memory_pool.hpp"
-#include "gguf_stream/raii.hpp"
+#include "onion_gguf/vram_layer_cache.hpp"
+#include "onion_gguf/memory_pool.hpp"
+#include "onion_gguf/raii.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 VramLayerCache::VramLayerCache(ggml_backend_t backend,
                                const GgufIndex& index,
@@ -111,4 +111,4 @@ ggml_tensor* VramLayerCache::try_get_tensor(int layer_idx, const std::string& na
     return (it == tmap.end()) ? nullptr : it->second;
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf

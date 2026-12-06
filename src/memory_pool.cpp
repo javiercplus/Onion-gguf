@@ -1,6 +1,6 @@
-#include "gguf_stream/memory_pool.hpp"
+#include "onion_gguf/memory_pool.hpp"
 
-#if defined(GGUF_STREAM_USE_CUDA)
+#if defined(ONION_GGUF_USE_CUDA)
 #include "ggml-cuda.h"
 #endif
 
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace gguf_stream {
+namespace onion_gguf {
 
 AlignedHostBuffer::AlignedHostBuffer(size_t capacity_bytes, bool register_cuda) {
     const size_t aligned_cap = align_up_size(std::max<size_t>(capacity_bytes, kDirectIoBlockSize), kDirectIoBlockSize);
@@ -21,7 +21,7 @@ AlignedHostBuffer::AlignedHostBuffer(size_t capacity_bytes, bool register_cuda) 
     capacity_ = aligned_cap;
 
     if (register_cuda) {
-#if defined(GGUF_STREAM_USE_CUDA)
+#if defined(ONION_GGUF_USE_CUDA)
         cuda_registered_ = ggml_backend_cuda_register_host_buffer(ptr_, capacity_);
 #else
         (void)register_cuda;
@@ -51,7 +51,7 @@ AlignedHostBuffer& AlignedHostBuffer::operator=(AlignedHostBuffer&& other) noexc
 void AlignedHostBuffer::release() noexcept {
     if (ptr_ != nullptr) {
         if (cuda_registered_) {
-#if defined(GGUF_STREAM_USE_CUDA)
+#if defined(ONION_GGUF_USE_CUDA)
             ggml_backend_cuda_unregister_host_buffer(ptr_);
 #endif
             cuda_registered_ = false;
@@ -130,4 +130,4 @@ void PinnedHostPool::reset_all() {
     }
 }
 
-}  // namespace gguf_stream
+}  // namespace onion_gguf
