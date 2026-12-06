@@ -260,39 +260,104 @@ void test_tokenizer_and_sampler(const std::string& path) {
     std::cout << "[PASS] Test 4: GGUF BPE tokenizer round-trip & sampler verified.\n";
 }
 
+void test_cuda_backend_and_q8_fast_path() {
+    const std::string fa_path = "/tmp/onion_gguf_synth_phase8_hd64.gguf";
+    TempFileGuard fa_guard{fa_path};
+    // n_embd=256, n_head=4 -> head_dim=64 (exercises CUDA FlashAttention Q8_0/F16 fast-path)
+    write_test_qwen2_gguf(fa_path, 2, 256, 512, 8);
+
+    onion_gguf::PipelineConfig cfg_cpu;
+    cfg_cpu.model_path = fa_path;
+    cfg_cpu.ctx_size = 32;
+    cfg_cpu.kv_type = GGML_TYPE_F16;
+    cfg_cpu.backend = onion_gguf::BackendPreference::Cpu;
+
+    onion_gguf::PipelineConfig cfg_auto_q8;
+    cfg_auto_q8.model_path = fa_path;
+    cfg_auto_q8.ctx_size = 32;
+    cfg_auto_q8.kv_type = GGML_TYPE_Q8_0;
+    cfg_auto_q8.backend = onion_gguf::BackendPreference::Auto;
+
+    onion_gguf::DoubleBufferedPipeline p_cpu(cfg_cpu);
+    onion_gguf::DoubleBufferedPipeline p_auto(cfg_auto_q8);
+
+    CHECK(!p_cpu.is_cuda_backend());
+    CHECK(!p_cpu.is_host_dma_pinned());
+    CHECK(std::string(p_cpu.backend_name()) == "CPU");
+
+#if defined(ONION_GGUF_HAS_CUDA)
+    if (p_auto.is_cuda_backend()) {
+        CHECK(p_auto.is_q8_kv_fast_path());
+        CHECK(p_auto.backend_device_info().find("CUDA") != std::string::npos);
+    }
+#else
+    CHECK(!p_auto.is_cuda_backend());
+    CHECK(!p_auto.is_q8_kv_fast_path());
+    bool cuda_rejected = false;
+    try {
+        onion_gguf::PipelineConfig cfg_cuda = cfg_auto_q8;
+        cfg_cuda.backend = onion_gguf::BackendPreference::Cuda;
+        onion_gguf::DoubleBufferedPipeline p_cuda(cfg_cuda);
+    } catch (const std::runtime_error&) {
+        cuda_rejected = true;
+    }
+    CHECK(cuda_rejected);
+#endif
+
+    for (int pos = 0; pos < 4; ++pos) {
+        std::vector<float> l_cpu, l_auto;
+        onion_gguf::TelemetryReport r_cpu, r_auto;
+        p_cpu.run_token_step(pos + 1, pos, l_cpu, r_cpu);
+        p_auto.run_token_step(pos + 1, pos, l_auto, r_auto);
+        CHECK(l_cpu.size() == l_auto.size());
+        for (size_t i = 0; i < l_cpu.size(); ++i) {
+            CHECK(std::isfinite(l_auto[i]));
+            CHECK(std::fabs(l_cpu[i] - l_auto[i]) < 5e-2f);
+        }
+    }
+
+    std::cout << "[PASS] Test 4b: Backend selection & head_dim=64 Q8_0 KV parity ("
+              << p_auto.backend_device_info()
+              << ", PinnedDMA=" << (p_auto.is_host_dma_pinned() ? "ON" : "OFF")
+              << ", Q8FastPath=" << (p_auto.is_q8_kv_fast_path() ? "ON" : "OFF")
+              << ") verified.\n";
+}
+
 void test_phase5_leak_audit(const std::string& path) {
-    // Warm up CPU backend once
-    {
-        onion_gguf::PipelineConfig cfg;
-        cfg.model_path = path;
-        cfg.ctx_size = 32;
-        cfg.kv_offload_nvme = true;
-        cfg.use_gpu = false;
-        onion_gguf::DoubleBufferedPipeline p(cfg);
-        std::vector<float> logits;
-        onion_gguf::TelemetryReport rep;
-        p.run_token_step(1, 0, logits, rep);
-        p.run_token_step(2, 1, logits, rep);
-    }
+    auto run_pair = [&]() {
+        for (int m = 0; m < 2; ++m) {
+            onion_gguf::PipelineConfig cfg;
+            cfg.model_path = path;
+            cfg.ctx_size = 32;
+            cfg.kv_offload_nvme = (m == 0);
+            cfg.use_gpu = false;
+            onion_gguf::DoubleBufferedPipeline p(cfg);
+            std::vector<float> logits;
+            onion_gguf::TelemetryReport rep;
+            p.run_token_step(1, 0, logits, rep);
+            p.run_token_step(2, 1, logits, rep);
+        }
+    };
 
-    const struct mallinfo2 mi_before = ::mallinfo2();
+    // Warm up allocator/arenas across both KV modes
+    run_pair();
+    run_pair();
+    ::malloc_trim(0);
+
     const size_t fds_before = count_open_fds();
+    ::malloc_trim(0);
+    const struct mallinfo2 mi_before = ::mallinfo2();
 
-    for (int i = 0; i < 4; ++i) {
-        onion_gguf::PipelineConfig cfg;
-        cfg.model_path = path;
-        cfg.ctx_size = 32;
-        cfg.kv_offload_nvme = (i % 2 == 0);
-        cfg.use_gpu = false;
-        onion_gguf::DoubleBufferedPipeline p(cfg);
-        std::vector<float> logits;
-        onion_gguf::TelemetryReport rep;
-        p.run_token_step(1, 0, logits, rep);
-        p.run_token_step(2, 1, logits, rep);
+    for (int i = 0; i < 2; ++i) {
+        run_pair();
     }
+    ::malloc_trim(0);
 
-    const size_t fds_after = count_open_fds();
     const struct mallinfo2 mi_after = ::mallinfo2();
+    const size_t fds_after = count_open_fds();
+
+    std::cout << "[INFO] Phase 5 FD balance: " << fds_before << " -> " << fds_after
+              << " | Heap uordblks: " << mi_before.uordblks << " -> " << mi_after.uordblks << " bytes\n";
 
     CHECK(fds_after == fds_before);
     CHECK(mi_after.uordblks <= mi_before.uordblks);
@@ -320,6 +385,7 @@ int main() {
     test_nvme_kv_offload(tmp_path);
     test_q8_0_kv_and_nvme_offload(tmp_path);
     test_tokenizer_and_sampler(tmp_path);
+    test_cuda_backend_and_q8_fast_path();
     test_phase5_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 5 TESTS PASSED.\n";
