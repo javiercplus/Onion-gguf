@@ -155,7 +155,10 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
 
     ggml_tensor* q_perm = ggml_permute(ctx, q_rope, 0, 2, 1, 3);  // [head_dim, 1, n_head]
     ggml_tensor* k_view = ggml_view_3d(ctx, k_cache, head_dim, n_head_kv, n_kv, head_bytes, k_cache->nb[1], 0);
-    ggml_tensor* k_perm = ggml_permute(ctx, k_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
+    ggml_tensor* k_cast = (k_view->type == GGML_TYPE_F32 || k_view->type == GGML_TYPE_F16)
+                              ? k_view
+                              : ggml_cast(ctx, k_view, GGML_TYPE_F32);
+    ggml_tensor* k_perm = ggml_permute(ctx, k_cast, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
 
     ggml_tensor* kq_raw = ggml_mul_mat(ctx, k_perm, q_perm);      // [n_kv, 1, n_head]
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));

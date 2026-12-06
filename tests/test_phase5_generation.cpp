@@ -206,6 +206,35 @@ void test_nvme_kv_offload(const std::string& path) {
     std::cout << "[PASS] Test 3: NVMe KV cache offload round-trip parity verified.\n";
 }
 
+void test_q8_0_kv_and_nvme_offload(const std::string& path) {
+    gguf_stream::PipelineConfig cfg_f16;
+    cfg_f16.model_path = path;
+    cfg_f16.ctx_size = 32;
+    cfg_f16.kv_type = GGML_TYPE_F16;
+    cfg_f16.kv_offload_nvme = false;
+    cfg_f16.use_gpu = true;
+
+    gguf_stream::PipelineConfig cfg_q8 = cfg_f16;
+    cfg_q8.kv_type = GGML_TYPE_Q8_0;
+    cfg_q8.kv_offload_nvme = true;
+
+    gguf_stream::DoubleBufferedPipeline p_f16(cfg_f16);
+    gguf_stream::DoubleBufferedPipeline p_q8(cfg_q8);
+
+    for (int pos = 0; pos < 3; ++pos) {
+        std::vector<float> lf16, lq8;
+        gguf_stream::TelemetryReport rf16, rq8;
+        p_f16.run_token_step(pos + 1, pos, lf16, rf16);
+        p_q8.run_token_step(pos + 1, pos, lq8, rq8);
+        CHECK(lf16.size() == lq8.size());
+        for (size_t i = 0; i < lf16.size(); ++i) {
+            CHECK(std::isfinite(lq8[i]));
+            CHECK(std::fabs(lf16[i] - lq8[i]) < 5e-2f);
+        }
+    }
+    std::cout << "[PASS] Test 3b: Q8_0 KV cache + NVMe offload on " << p_q8.backend_name() << " verified.\n";
+}
+
 void test_tokenizer_and_sampler(const std::string& path) {
     const auto tok = gguf_stream::GgufTokenizer::load_from_gguf(path);
     CHECK(tok.vocab_size() == 8);
@@ -280,8 +309,8 @@ int main() {
     TempFileGuard guard{tmp_path};
 
     constexpr int kLayers = 4;
-    constexpr int kEmbd = 64;
-    constexpr int kFf = 128;
+    constexpr int kEmbd = 128;
+    constexpr int kFf = 256;
     constexpr int kVocab = 8;
 
     write_test_qwen2_gguf(tmp_path, kLayers, kEmbd, kFf, kVocab);
@@ -289,6 +318,7 @@ int main() {
     test_vram_pinning_parity(tmp_path, kLayers);
     test_kv_rope_autoregressive(tmp_path);
     test_nvme_kv_offload(tmp_path);
+    test_q8_0_kv_and_nvme_offload(tmp_path);
     test_tokenizer_and_sampler(tmp_path);
     test_phase5_leak_audit(tmp_path);
 
