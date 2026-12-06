@@ -44,6 +44,7 @@ add_library(onion_gguf STATIC
     src/moe_router.cpp
     src/tokenizer.cpp
     src/pipeline.cpp
+    src/http_server.cpp
 )
 
 target_include_directories(onion_gguf
