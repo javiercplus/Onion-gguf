@@ -361,17 +361,58 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
         throw std::runtime_error("DoubleBufferedPipeline: ggml_gallocr_new failed");
     }
 
+    const size_t align = std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32);
+    size_t embd_vram_bytes = 0;
+    size_t output_vram_bytes = 0;
+    for (const auto& t : index_.resident_tensors()) {
+        const size_t sz = align_up_size(t.raw_size, align);
+        if (t.name == "token_embd.weight") {
+            embd_vram_bytes += sz;
+        } else if (t.name == "output.weight") {
+            output_vram_bytes += sz;
+        }
+    }
+
     const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
-    const size_t base_vram = index_.resident_vram_bytes() +
-                             2 * vram_ring_.slot_bytes() +
-                             kv_cache_.vram_bytes() +
-                             (moe_vram_buf_.num_slots() > 0 ? moe_vram_buf_.slot_bytes() : 0);
+    size_t gpu_resident_bytes = index_.resident_vram_bytes();
+    const size_t non_resident_base =
+        2 * vram_ring_.slot_bytes() +
+        kv_cache_.vram_bytes() +
+        (moe_vram_buf_.num_slots() > 0 ? moe_vram_buf_.slot_bytes() : 0);
+
+    size_t base_vram = gpu_resident_bytes + non_resident_base;
+    if (budget_bytes > 0 && base_vram > budget_bytes && embd_vram_bytes > 0) {
+        embed_on_cpu_ = true;
+        gpu_resident_bytes = (gpu_resident_bytes >= embd_vram_bytes)
+                                 ? (gpu_resident_bytes - embd_vram_bytes)
+                                 : 0;
+        base_vram = gpu_resident_bytes + non_resident_base;
+    }
+    if (budget_bytes > 0 && base_vram > budget_bytes && output_vram_bytes > 0) {
+        output_on_cpu_ = true;
+        gpu_resident_bytes = (gpu_resident_bytes >= output_vram_bytes)
+                                 ? (gpu_resident_bytes - output_vram_bytes)
+                                 : 0;
+        base_vram = gpu_resident_bytes + non_resident_base;
+    }
 
     if (budget_bytes > 0 && base_vram > budget_bytes) {
         throw std::runtime_error("DoubleBufferedPipeline: required base VRAM (" +
                                  std::to_string(base_vram / (1024 * 1024)) +
                                  " MiB) exceeds --vram-budget (" +
                                  std::to_string(config.vram_budget_mb) + " MiB)");
+    }
+
+    if ((embed_on_cpu_ || output_on_cpu_) && !ggml_backend_is_cpu(compute_backend_.get())) {
+        cpu_fallback_backend_.reset(ggml_backend_cpu_init());
+        if (!cpu_fallback_backend_) {
+            throw std::runtime_error("DoubleBufferedPipeline: failed to initialize CPU fallback backend");
+        }
+        cpu_graph_allocr_.reset(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu_fallback_backend_.get())));
+        if (!cpu_graph_allocr_) {
+            throw std::runtime_error("DoubleBufferedPipeline: failed to create CPU fallback gallocr");
+        }
     }
 
     // Reserve ~256 MiB (or remaining headroom) for ggml_gallocr scratch
@@ -411,21 +452,29 @@ void DoubleBufferedPipeline::load_resident_tensors() {
         return;
     }
 
-    const size_t align = std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32);
-    const size_t total_vram = align_up_size(std::max<size_t>(index_.resident_vram_bytes(), 4096), align);
-    resident_buf_.reset(ggml_backend_alloc_buffer(compute_backend_.get(), total_vram));
-    if (!resident_buf_) {
-        throw std::runtime_error("DoubleBufferedPipeline: failed to allocate resident VRAM buffer");
+    bool has_explicit_output_weight = false;
+    for (const auto& t : residents) {
+        if (t.name == "output.weight") {
+            has_explicit_output_weight = true;
+            break;
+        }
     }
+    const bool logits_on_cpu = output_on_cpu_ || (embed_on_cpu_ && !has_explicit_output_weight);
 
-    ggml_init_params params{
-        /*.mem_size   =*/ ggml_tensor_overhead() * (residents.size() + 8),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    resident_meta_ctx_.reset(ggml_init(params));
-    if (!resident_meta_ctx_) {
-        throw std::runtime_error("DoubleBufferedPipeline: ggml_init failed for resident tensors");
+    std::vector<const TensorLocation*> gpu_list;
+    std::vector<const TensorLocation*> cpu_list;
+    gpu_list.reserve(residents.size());
+    for (const auto& t : residents) {
+        const bool is_embd = (t.name == "token_embd.weight");
+        const bool is_out  = (t.name == "output.weight");
+        const bool is_out_norm = (t.name == "output_norm.weight");
+        if ((is_embd && embed_on_cpu_) || (is_out && output_on_cpu_)) {
+            cpu_list.push_back(&t);
+        } else if (is_out_norm && logits_on_cpu) {
+            cpu_list.push_back(&t);
+        } else {
+            gpu_list.push_back(&t);
+        }
     }
 
     size_t max_io = kDirectIoBlockSize;
@@ -434,33 +483,67 @@ void DoubleBufferedPipeline::load_resident_tensors() {
     }
     AlignedHostBuffer staging(max_io, false);
 
-    uint8_t* base_ptr = static_cast<uint8_t*>(ggml_backend_buffer_get_base(resident_buf_.get()));
-    size_t cursor = 0;
-
-    for (const auto& tloc : residents) {
-        ggml_tensor* tensor = ggml_new_tensor(resident_meta_ctx_.get(), tloc.type, tloc.n_dims, tloc.ne.data());
-        if (!tensor) {
-            throw std::runtime_error("DoubleBufferedPipeline: ggml_new_tensor failed for " + tloc.name);
+    auto load_group = [&](ggml_backend_t target_backend,
+                          const std::vector<const TensorLocation*>& group,
+                          ggml_backend_buffer_ptr& out_buf,
+                          ggml_context_ptr& out_ctx,
+                          std::unordered_map<std::string, ggml_tensor*>& out_map) {
+        if (group.empty()) {
+            return;
         }
-        ggml_set_name(tensor, tloc.name.c_str());
-
-        const size_t alloc_sz = ggml_backend_buffer_get_alloc_size(resident_buf_.get(), tensor);
-        if (cursor + alloc_sz > total_vram) {
-            throw std::runtime_error("DoubleBufferedPipeline: resident VRAM buffer overflow");
+        const size_t align = std::max<size_t>(ggml_backend_get_alignment(target_backend), 32);
+        size_t total_bytes = 0;
+        for (const TensorLocation* t : group) {
+            total_bytes += align_up_size(t->raw_size, align);
         }
-        tensor->buffer = resident_buf_.get();
-        tensor->data   = base_ptr + cursor;
-        if (ggml_backend_buffer_init_tensor(resident_buf_.get(), tensor) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("DoubleBufferedPipeline: init_tensor failed for " + tloc.name);
+        total_bytes = align_up_size(std::max<size_t>(total_bytes, 4096), align);
+        out_buf.reset(ggml_backend_alloc_buffer(target_backend, total_bytes));
+        if (!out_buf) {
+            throw std::runtime_error("DoubleBufferedPipeline: failed to allocate resident buffer");
         }
 
-        const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
-        reader_.read_batch(std::span<const ReadRequest>(&req, 1));
-        ggml_backend_tensor_set(tensor, staging.data() + tloc.head_pad, 0, tloc.raw_size);
+        ggml_init_params params{
+            /*.mem_size   =*/ ggml_tensor_overhead() * (group.size() + 8),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        out_ctx.reset(ggml_init(params));
+        if (!out_ctx) {
+            throw std::runtime_error("DoubleBufferedPipeline: ggml_init failed for resident tensors");
+        }
 
-        resident_tensors_.emplace(tloc.name, tensor);
-        cursor = align_up_size(cursor + alloc_sz, align);
-    }
+        uint8_t* base_ptr = static_cast<uint8_t*>(ggml_backend_buffer_get_base(out_buf.get()));
+        size_t cursor = 0;
+
+        for (const TensorLocation* tloc : group) {
+            ggml_tensor* tensor = ggml_new_tensor(out_ctx.get(), tloc->type, tloc->n_dims, tloc->ne.data());
+            if (!tensor) {
+                throw std::runtime_error("DoubleBufferedPipeline: ggml_new_tensor failed for " + tloc->name);
+            }
+            ggml_set_name(tensor, tloc->name.c_str());
+
+            const size_t alloc_sz = ggml_backend_buffer_get_alloc_size(out_buf.get(), tensor);
+            if (cursor + alloc_sz > total_bytes) {
+                throw std::runtime_error("DoubleBufferedPipeline: resident buffer overflow");
+            }
+            tensor->buffer = out_buf.get();
+            tensor->data   = base_ptr + cursor;
+            if (ggml_backend_buffer_init_tensor(out_buf.get(), tensor) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("DoubleBufferedPipeline: init_tensor failed for " + tloc->name);
+            }
+
+            const ReadRequest req{tloc->aligned_offset, staging.data(), tloc->aligned_size};
+            reader_.read_batch(std::span<const ReadRequest>(&req, 1));
+            ggml_backend_tensor_set(tensor, staging.data() + tloc->head_pad, 0, tloc->raw_size);
+
+            out_map.emplace(tloc->name, tensor);
+            cursor = align_up_size(cursor + alloc_sz, align);
+        }
+    };
+
+    load_group(compute_backend_.get(), gpu_list, resident_buf_, resident_meta_ctx_, resident_tensors_);
+    ggml_backend_t cpu_be = cpu_fallback_backend_ ? cpu_fallback_backend_.get() : compute_backend_.get();
+    load_group(cpu_be, cpu_list, cpu_resident_buf_, cpu_resident_meta_ctx_, cpu_resident_tensors_);
 }
 
 void DoubleBufferedPipeline::enqueue_prefetch(int layer_idx, size_t host_slot) {
@@ -530,7 +613,11 @@ void DoubleBufferedPipeline::io_worker_loop(std::stop_token stoken) {
 }
 
 void DoubleBufferedPipeline::embed_token(int32_t token_id, std::vector<float>& out_hidden) {
-    ggml_tensor* embd = find_resident(resident_tensors_, "token_embd.weight");
+    const auto& map = embed_on_cpu_ ? cpu_resident_tensors_ : resident_tensors_;
+    ggml_backend_t be = (embed_on_cpu_ && cpu_fallback_backend_) ? cpu_fallback_backend_.get() : compute_backend_.get();
+    ggml_gallocr_t allocr = (embed_on_cpu_ && cpu_graph_allocr_) ? cpu_graph_allocr_.get() : graph_allocr_.get();
+
+    ggml_tensor* embd = find_resident(map, "token_embd.weight");
     const size_t n_embd = static_cast<size_t>(index_.hparams().n_embd);
     out_hidden.resize(n_embd);
 
@@ -550,13 +637,13 @@ void DoubleBufferedPipeline::embed_token(int32_t token_id, std::vector<float>& o
     ggml_cgraph* gf = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(gf, row);
 
-    if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
-        !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+    if (!ggml_gallocr_reserve(allocr, gf) ||
+        !ggml_gallocr_alloc_graph(allocr, gf)) {
         throw std::runtime_error("embed_token: ggml_gallocr_alloc_graph failed");
     }
 
     ggml_backend_tensor_set(idx, &token_id, 0, sizeof(token_id));
-    if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("embed_token: ggml_backend_graph_compute failed");
     }
     ggml_backend_tensor_get(row, out_hidden.data(), 0, n_embd * sizeof(float));
@@ -819,11 +906,17 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
 
 void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
                                             std::vector<float>& out_logits) {
-    ggml_tensor* out_norm = find_resident(resident_tensors_, "output_norm.weight");
-    ggml_tensor* w_out    = find_resident_or_null(resident_tensors_, "output.weight");
+    const bool use_cpu = output_on_cpu_ ||
+                         (embed_on_cpu_ && find_resident_or_null(resident_tensors_, "output.weight") == nullptr);
+    const auto& map = use_cpu ? cpu_resident_tensors_ : resident_tensors_;
+    ggml_backend_t be = (use_cpu && cpu_fallback_backend_) ? cpu_fallback_backend_.get() : compute_backend_.get();
+    ggml_gallocr_t allocr = (use_cpu && cpu_graph_allocr_) ? cpu_graph_allocr_.get() : graph_allocr_.get();
+
+    ggml_tensor* out_norm = find_resident(map, "output_norm.weight");
+    ggml_tensor* w_out    = find_resident_or_null(map, "output.weight");
     if (!w_out) {
         // Weight-tied models (e.g., Qwen2.5-3B) reuse token_embd.weight as the LM head
-        w_out = find_resident(resident_tensors_, "token_embd.weight");
+        w_out = find_resident(map, "token_embd.weight");
     }
 
     const int64_t n_embd  = index_.hparams().n_embd;
@@ -847,13 +940,13 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
     ggml_cgraph* gf = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(gf, logits);
 
-    if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
-        !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+    if (!ggml_gallocr_reserve(allocr, gf) ||
+        !ggml_gallocr_alloc_graph(allocr, gf)) {
         throw std::runtime_error("compute_logits: ggml_gallocr_alloc_graph failed");
     }
 
     ggml_backend_tensor_set(x, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-    if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("compute_logits: ggml_backend_graph_compute failed");
     }
     ggml_backend_tensor_get(logits, out_logits.data(), 0, static_cast<size_t>(n_vocab) * sizeof(float));

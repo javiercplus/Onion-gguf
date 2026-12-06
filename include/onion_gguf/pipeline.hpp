@@ -105,6 +105,8 @@ public:
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
     [[nodiscard]] size_t kv_cache_vram_bytes() const noexcept { return kv_cache_.vram_bytes(); }
     [[nodiscard]] size_t ctx_size() const noexcept { return kv_cache_.ctx_size(); }
+    [[nodiscard]] bool is_embed_on_cpu() const noexcept { return embed_on_cpu_; }
+    [[nodiscard]] bool is_output_on_cpu() const noexcept { return output_on_cpu_; }
 
 private:
     struct IoTask {
@@ -146,6 +148,15 @@ private:
     ggml_context_ptr resident_meta_ctx_;
     ggml_backend_buffer_ptr resident_buf_;
     std::unordered_map<std::string, ggml_tensor*> resident_tensors_;
+
+    // Optional host/CPU fallback for large embedding / lm_head tensors under tight --vram-budget
+    bool embed_on_cpu_ = false;
+    bool output_on_cpu_ = false;
+    ggml_backend_ptr cpu_fallback_backend_;
+    ggml_gallocr_ptr cpu_graph_allocr_;
+    ggml_context_ptr cpu_resident_meta_ctx_;
+    ggml_backend_buffer_ptr cpu_resident_buf_;
+    std::unordered_map<std::string, ggml_tensor*> cpu_resident_tensors_;
 
     ggml_gallocr_ptr graph_allocr_;
 

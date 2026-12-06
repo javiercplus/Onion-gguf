@@ -327,7 +327,14 @@ int main(int argc, char** argv) {
                   << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB)\n"
                   << "VRAM Usage : "
                   << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
-                  << " MiB / " << cfg.vram_budget_mb << " MiB budget\n";
+                  << " MiB / " << cfg.vram_budget_mb << " MiB budget"
+                  << ((pipeline.is_embed_on_cpu() || pipeline.is_output_on_cpu())
+                          ? std::string(" [CPU fallback: ") +
+                                (pipeline.is_embed_on_cpu() ? "token_embd" : "") +
+                                ((pipeline.is_embed_on_cpu() && pipeline.is_output_on_cpu()) ? ", " : "") +
+                                (pipeline.is_output_on_cpu() ? "output" : "") + "]"
+                          : std::string(""))
+                  << "\n";
 
         if (serve_mode) {
             srv_cfg.model_id = std::filesystem::path(cfg.model_path).filename().string();
