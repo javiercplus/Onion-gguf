@@ -58,6 +58,9 @@ struct ModelHyperparams {
     int n_experts = 0;
     int n_experts_used = 0;
     float rms_norm_eps = 1e-5f;
+    float rope_freq_base = 10000.0f;
+    int rope_dimension_count = 0;
+    int context_length = 4096;
     size_t alignment = 32;
 };
 

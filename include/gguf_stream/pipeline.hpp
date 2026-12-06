@@ -2,6 +2,7 @@
 
 #include "gguf_stream/gguf_parser.hpp"
 #include "gguf_stream/io_uring_reader.hpp"
+#include "gguf_stream/kv_cache.hpp"
 #include "gguf_stream/memory_pool.hpp"
 #include "gguf_stream/vram_layer_cache.hpp"
 #include "gguf_stream/vram_ring_buffer.hpp"
@@ -43,6 +44,9 @@ struct TelemetryReport {
 struct PipelineConfig {
     std::string model_path;
     size_t vram_budget_mb = 3500;
+    size_t ctx_size = 4096;
+    ggml_type kv_type = GGML_TYPE_F16;
+    bool kv_offload_nvme = false;
     bool use_gpu = true;
     int gpu_device = 0;
 };
@@ -66,6 +70,8 @@ public:
                         std::vector<float>& out_logits,
                         TelemetryReport& telemetry);
 
+    void reset_kv_cache() { kv_cache_.clear(); }
+
     [[nodiscard]] const GgufIndex& index() const noexcept { return index_; }
     [[nodiscard]] const char* backend_name() const noexcept {
         return ggml_backend_name(compute_backend_.get());
@@ -74,6 +80,8 @@ public:
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
+    [[nodiscard]] size_t kv_cache_vram_bytes() const noexcept { return kv_cache_.vram_bytes(); }
+    [[nodiscard]] size_t ctx_size() const noexcept { return kv_cache_.ctx_size(); }
 
 private:
     struct IoTask {
@@ -87,8 +95,9 @@ private:
     void io_worker_loop(std::stop_token stoken);
 
     void embed_token(int32_t token_id, std::vector<float>& out_hidden);
-    void execute_dense_layer(int layer_idx, size_t vram_slot, bool pinned, std::vector<float>& hidden);
+    void execute_dense_layer(int layer_idx, int32_t pos, size_t vram_slot, bool pinned, std::vector<float>& hidden);
     void execute_moe_layer(int layer_idx,
+                           int32_t pos,
                            size_t vram_slot,
                            bool pinned,
                            std::vector<float>& hidden,
@@ -101,6 +110,7 @@ private:
     IoUringReader reader_;
     PinnedHostPool host_pool_;
     VramRingBuffer vram_ring_;
+    KvCache kv_cache_;
     VramLayerCache vram_cache_;
 
     // Phase 3: Dedicated MoE active-expert staging (allocated only if model has MoE layers)

@@ -126,6 +126,9 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     index.hparams_.n_experts      = get_int_kv(ctx.get(), arch + ".expert_count", 0);
     index.hparams_.n_experts_used = get_int_kv(ctx.get(), arch + ".expert_used_count", 0);
     index.hparams_.rms_norm_eps   = get_float_kv(ctx.get(), arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
+    index.hparams_.rope_freq_base = get_float_kv(ctx.get(), arch + ".rope.freq_base", 10000.0f);
+    index.hparams_.rope_dimension_count = get_int_kv(ctx.get(), arch + ".rope.dimension_count", 0);
+    index.hparams_.context_length = get_int_kv(ctx.get(), arch + ".context_length", 4096);
 
     if (const int64_t tok_id = gguf_find_key(ctx.get(), "tokenizer.ggml.tokens");
         tok_id >= 0 && gguf_get_kv_type(ctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
