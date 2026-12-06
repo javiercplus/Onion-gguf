@@ -19,6 +19,7 @@ struct ServerConfig {
     uint16_t port = 8080;
     std::string api_key;
     std::string model_id = "onion-gguf";
+    std::string cors_origin = "*";
     int backlog = 16;
 };
 
@@ -60,9 +61,10 @@ private:
     void handle_models(int fd);
     void handle_chat_completions(int fd, const HttpRequest& req);
 
+    [[nodiscard]] std::string cors_headers() const;
     static bool send_all(int fd, std::string_view data) noexcept;
-    static void send_json_response(int fd, int status_code, std::string_view status_text, std::string_view json_body);
-    static void send_error(int fd, int status_code, std::string_view status_text, std::string_view message);
+    void send_json_response(int fd, int status_code, std::string_view status_text, std::string_view json_body) const;
+    void send_error(int fd, int status_code, std::string_view status_text, std::string_view message) const;
 
     ServerConfig cfg_;
     DoubleBufferedPipeline& pipeline_;

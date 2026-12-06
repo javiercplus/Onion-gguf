@@ -557,10 +557,8 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
 
     if (req.method == "OPTIONS") {
         const std::string resp =
-            "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "HTTP/1.1 204 No Content\r\n" +
+            cors_headers() +
             "Connection: close\r\n"
             "Content-Length: 0\r\n\r\n";
         send_all(client_fd.get(), resp);
@@ -732,8 +730,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         const std::string sse_hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
+            "Cache-Control: no-cache\r\n" +
+            cors_headers() +
             "Connection: close\r\n\r\n";
         client_alive = send_all(fd, sse_hdr) && emit_sse_chunk("{\"role\":\"assistant\"}", nullptr);
     }
@@ -843,18 +841,31 @@ bool HttpServer::send_all(int fd, std::string_view data) noexcept {
     return true;
 }
 
-void HttpServer::send_json_response(int fd, int status_code, std::string_view status_text, std::string_view json_body) {
+std::string HttpServer::cors_headers() const {
+    return "Access-Control-Allow-Origin: " + cfg_.cors_origin + "\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+           "Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Cache-Control\r\n"
+           "Access-Control-Max-Age: 86400\r\n";
+}
+
+void HttpServer::send_json_response(int fd,
+                                    int status_code,
+                                    std::string_view status_text,
+                                    std::string_view json_body) const {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
+        << cors_headers()
         << "Connection: close\r\n"
         << "Content-Length: " << json_body.size() << "\r\n\r\n"
         << json_body;
     send_all(fd, oss.str());
 }
 
-void HttpServer::send_error(int fd, int status_code, std::string_view status_text, std::string_view message) {
+void HttpServer::send_error(int fd,
+                            int status_code,
+                            std::string_view status_text,
+                            std::string_view message) const {
     const std::string body =
         std::string("{\"error\":{\"message\":\"") + json_escape(message) +
         "\",\"type\":\"invalid_request_error\"}}";

@@ -314,6 +314,93 @@ void test_server_leak_audit(const std::string& model_path) {
     std::cout << "[PASS] Test 2: Phase 6 FD balance and steady-state heap verified.\n";
 }
 
+void verify_cors_headers(const std::string& resp, const std::string& expected_origin) {
+    CHECK(resp.find("Access-Control-Allow-Origin: " + expected_origin + "\r\n") != std::string::npos);
+    CHECK(resp.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+    CHECK(resp.find("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Cache-Control\r\n") !=
+          std::string::npos);
+    CHECK(resp.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos);
+}
+
+void test_cors_preflight_and_headers(const std::string& model_path) {
+    onion_gguf::PipelineConfig pcfg;
+    pcfg.model_path = model_path;
+    pcfg.ctx_size = 128;
+    pcfg.use_gpu = false;
+    onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+    onion_gguf::GgufTokenizer tokenizer;
+
+    onion_gguf::ServerConfig scfg;
+    scfg.port = 0;
+    scfg.api_key = "secret-key";
+    scfg.cors_origin = "http://localhost:5173";
+
+    onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+    server.start();
+    const uint16_t port = server.bound_port();
+
+    // 1. OPTIONS preflight on all routes without Authorization header must return 204
+    for (const char* path : {"/v1/chat/completions", "/v1/models", "/health"}) {
+        const std::string req =
+            std::string("OPTIONS ") + path +
+            " HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Origin: http://localhost:5173\r\n"
+            "Access-Control-Request-Method: POST\r\n"
+            "Access-Control-Request-Headers: Content-Type, Authorization, X-Requested-With\r\n\r\n";
+        const std::string r = http_exchange(port, req);
+        CHECK(r.find("204 No Content") != std::string::npos);
+        verify_cors_headers(r, scfg.cors_origin);
+    }
+
+    // 2. 401 Unauthorized includes CORS headers
+    {
+        const std::string r = http_exchange(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("401 Unauthorized") != std::string::npos);
+        verify_cors_headers(r, scfg.cors_origin);
+    }
+
+    // 3. 404 Not Found includes CORS headers
+    {
+        const std::string r = http_exchange(
+            port,
+            "GET /v1/unknown HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-key\r\n\r\n");
+        CHECK(r.find("404 Not Found") != std::string::npos);
+        verify_cors_headers(r, scfg.cors_origin);
+    }
+
+    // 4. 200 OK JSON (/health) includes CORS headers
+    {
+        const std::string r = http_exchange(
+            port,
+            "GET /health HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-key\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+        verify_cors_headers(r, scfg.cors_origin);
+    }
+
+    // 5. SSE streaming response includes CORS headers
+    {
+        const std::string body =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true,\"max_tokens\":2,\"temperature\":0.0}";
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-key\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        const std::string r = http_exchange(port, req);
+        CHECK(r.find("text/event-stream") != std::string::npos);
+        verify_cors_headers(r, scfg.cors_origin);
+    }
+
+    server.stop();
+    std::cout << "[PASS] Test 3: Full CORS preflight (OPTIONS -> 204) and --cors-origin headers verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -323,6 +410,7 @@ int main() {
 
     test_endpoints_and_streaming(tmp_path);
     test_server_leak_audit(tmp_path);
+    test_cors_preflight_and_headers(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
     return 0;
