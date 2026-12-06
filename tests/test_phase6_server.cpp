@@ -1,0 +1,329 @@
+#include "onion_gguf/http_server.hpp"
+#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/raii.hpp"
+#include "onion_gguf/tokenizer.hpp"
+
+#include "ggml-cpp.h"
+#include "ggml.h"
+#include "gguf.h"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <dirent.h>
+#include <filesystem>
+#include <iostream>
+#include <malloc.h>
+#include <netinet/in.h>
+#include <stdexcept>
+#include <string>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            throw std::runtime_error(std::string("CHECK failed at line ") +                 \
+                                     std::to_string(__LINE__) + ": " + #cond);              \
+        }                                                                                   \
+    } while (0)
+
+struct TempFileGuard {
+    std::string path;
+    ~TempFileGuard() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+size_t count_open_fds() {
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (!dir) {
+        throw std::runtime_error("opendir(/proc/self/fd) failed");
+    }
+    size_t count = 0;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] != '.') {
+            ++count;
+        }
+    }
+    ::closedir(dir);
+    return count;
+}
+
+float det_w(int seed, size_t idx) {
+    const uint32_t h = static_cast<uint32_t>(seed) * 2654435761U + static_cast<uint32_t>(idx) * 2246822519U;
+    return (static_cast<float>(h % 2000U) - 1000.0f) * 1e-4f;
+}
+
+void add_f32(ggml_context* ctx,
+             gguf_context* gctx,
+             const std::string& name,
+             int64_t ne0,
+             int64_t ne1,
+             int seed,
+             bool norm = false) {
+    ggml_tensor* t = (ne1 > 1)
+                         ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1)
+                         : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
+    ggml_set_name(t, name.c_str());
+    float* d = ggml_get_data_f32(t);
+    for (int64_t i = 0; i < ne0 * ne1; ++i) {
+        d[i] = norm ? 1.0f : det_w(seed, static_cast<size_t>(i));
+    }
+    gguf_add_tensor(gctx, t);
+}
+
+void write_test_gguf(const std::string& path) {
+    constexpr int kLayers = 2;
+    constexpr int kEmbd = 64;
+    constexpr int kFf = 128;
+    constexpr int kVocab = 16;
+
+    const size_t n_tensors = 3 + static_cast<size_t>(kLayers) * 9;
+    const size_t per_layer = 2 * kEmbd + 4 * kEmbd * kEmbd + 3 * kEmbd * kFf;
+    const size_t data_bytes = (kVocab * kEmbd * 2 + kEmbd + kLayers * per_layer) * sizeof(float);
+
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * (n_tensors + 16) + data_bytes + 8192, nullptr, false}));
+    gguf_context_ptr gctx(gguf_init_empty());
+    CHECK(ctx && gctx);
+
+    gguf_set_val_str(gctx.get(), "general.architecture", "qwen2");
+    gguf_set_val_u32(gctx.get(), "qwen2.block_count", kLayers);
+    gguf_set_val_u32(gctx.get(), "qwen2.embedding_length", kEmbd);
+    gguf_set_val_u32(gctx.get(), "qwen2.feed_forward_length", kFf);
+    gguf_set_val_u32(gctx.get(), "qwen2.attention.head_count", 4);
+    gguf_set_val_u32(gctx.get(), "qwen2.attention.head_count_kv", 2);
+    gguf_set_val_f32(gctx.get(), "qwen2.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(gctx.get(), "qwen2.rope.freq_base", 10000.0f);
+
+    add_f32(ctx.get(), gctx.get(), "token_embd.weight", kEmbd, kVocab, 1);
+    add_f32(ctx.get(), gctx.get(), "output_norm.weight", kEmbd, 1, 2, true);
+    add_f32(ctx.get(), gctx.get(), "output.weight", kEmbd, kVocab, 3);
+
+    int seed = 100;
+    for (int l = 0; l < kLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(ctx.get(), gctx.get(), p + "attn_norm.weight", kEmbd, 1, seed++, true);
+        add_f32(ctx.get(), gctx.get(), p + "attn_q.weight", kEmbd, kEmbd, seed++);
+        add_f32(ctx.get(), gctx.get(), p + "attn_k.weight", kEmbd, kEmbd / 2, seed++);
+        add_f32(ctx.get(), gctx.get(), p + "attn_v.weight", kEmbd, kEmbd / 2, seed++);
+        add_f32(ctx.get(), gctx.get(), p + "attn_output.weight", kEmbd, kEmbd, seed++);
+        add_f32(ctx.get(), gctx.get(), p + "ffn_norm.weight", kEmbd, 1, seed++, true);
+        add_f32(ctx.get(), gctx.get(), p + "ffn_gate.weight", kEmbd, kFf, seed++);
+        add_f32(ctx.get(), gctx.get(), p + "ffn_up.weight", kEmbd, kFf, seed++);
+        add_f32(ctx.get(), gctx.get(), p + "ffn_down.weight", kFf, kEmbd, seed++);
+    }
+
+    CHECK(gguf_write_to_file(gctx.get(), path.c_str(), false));
+}
+
+onion_gguf::UniqueFd connect_localhost(uint16_t port) {
+    onion_gguf::UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    CHECK(fd.valid());
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    CHECK(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    CHECK(::connect(fd.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    return fd;
+}
+
+std::string http_exchange(uint16_t port, const std::string& raw_req) {
+    onion_gguf::UniqueFd fd = connect_localhost(port);
+    size_t sent = 0;
+    while (sent < raw_req.size()) {
+        const ssize_t n = ::send(fd.get(), raw_req.data() + sent, raw_req.size() - sent, MSG_NOSIGNAL);
+        CHECK(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(fd.get(), buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    return resp;
+}
+
+void test_endpoints_and_streaming(const std::string& model_path) {
+    onion_gguf::PipelineConfig pcfg;
+    pcfg.model_path = model_path;
+    pcfg.ctx_size = 256;
+    pcfg.vram_budget_mb = 512;
+    pcfg.use_gpu = false;
+
+    onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+    onion_gguf::GgufTokenizer tokenizer = onion_gguf::GgufTokenizer::load_from_gguf(model_path);
+
+    onion_gguf::ServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.model_id = "test-qwen2.gguf";
+    scfg.api_key = "secret123";
+
+    onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+    server.start();
+    const uint16_t port = server.bound_port();
+    CHECK(port > 0);
+
+    // 1. /health (no auth required)
+    {
+        const std::string r = http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(r.find("\"status\":\"ok\"") != std::string::npos);
+        CHECK(r.find("\"total_layers\":2") != std::string::npos);
+    }
+
+    // 2. /v1/models auth check
+    {
+        const std::string r_unauth = http_exchange(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r_unauth.find("401 Unauthorized") != std::string::npos);
+
+        const std::string r_ok = http_exchange(
+            port,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n\r\n");
+        CHECK(r_ok.find("200 OK") != std::string::npos);
+        CHECK(r_ok.find("\"id\":\"test-qwen2.gguf\"") != std::string::npos);
+    }
+
+    // 3. Consecutive non-streaming /v1/chat/completions requests
+    for (int iter = 0; iter < 2; ++iter) {
+        const std::string body =
+            "{\"model\":\"test-qwen2.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+            "\"max_tokens\":4,\"temperature\":0.0,\"stream\":false}";
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        const std::string r = http_exchange(port, req);
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(r.find("\"object\":\"chat.completion\"") != std::string::npos);
+        CHECK(r.find("\"completion_tokens\":4") != std::string::npos);
+    }
+
+    // 4. Streaming SSE /v1/chat/completions
+    {
+        const std::string body =
+            "{\"model\":\"test-qwen2.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+            "\"max_tokens\":4,\"temperature\":0.0,\"stream\":true}";
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        const std::string r = http_exchange(port, req);
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(r.find("Content-Type: text/event-stream") != std::string::npos);
+        CHECK(r.find("chat.completion.chunk") != std::string::npos);
+        CHECK(r.find("data: [DONE]") != std::string::npos);
+    }
+
+    // 5. Early client disconnect during SSE streaming
+    {
+        onion_gguf::UniqueFd fd = connect_localhost(port);
+        const std::string body =
+            "{\"model\":\"test-qwen2.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"Abort\"}],"
+            "\"max_tokens\":32,\"temperature\":0.0,\"stream\":true}";
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        const ssize_t n = ::send(fd.get(), req.data(), req.size(), MSG_NOSIGNAL);
+        CHECK(n == static_cast<ssize_t>(req.size()));
+        char buf[128];
+        const ssize_t r = ::recv(fd.get(), buf, sizeof(buf), 0);
+        CHECK(r > 0);
+        fd.reset();  // Close abruptly before stream finishes
+    }
+
+    // Verify server remains healthy after early disconnect
+    {
+        const std::string r = http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+    }
+
+    server.stop();
+    std::cout << "[PASS] Test 1: /health, /v1/models, auth, SSE streaming, and early disconnect verified.\n";
+}
+
+void test_server_leak_audit(const std::string& model_path) {
+    onion_gguf::PipelineConfig pcfg;
+    pcfg.model_path = model_path;
+    pcfg.ctx_size = 128;
+    pcfg.use_gpu = false;
+    onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+    onion_gguf::GgufTokenizer tokenizer;
+    onion_gguf::ServerConfig scfg;
+    scfg.port = 0;
+    auto run_cycle = [&](int n_iters) {
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+        for (int i = 0; i < n_iters; ++i) {
+            const std::string h = http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(h.find("200 OK") != std::string::npos);
+
+            const std::string body =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"temperature\":0.0}";
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            const std::string r = http_exchange(port, req);
+            CHECK(r.find("200 OK") != std::string::npos);
+        }
+        server.stop();
+    };
+
+    // Warm up twice (graph_allocr_ + accept_thread_ tcache)
+    run_cycle(2);
+    run_cycle(2);
+    ::malloc_trim(0);
+
+    const size_t fds_before = count_open_fds();
+    const struct mallinfo2 mi_before = ::mallinfo2();
+
+    for (int k = 0; k < 3; ++k) {
+        run_cycle(4);
+    }
+    ::malloc_trim(0);
+
+    const struct mallinfo2 mi_after = ::mallinfo2();
+    const size_t fds_after = count_open_fds();
+
+    std::cout << "[INFO] Phase 6 FD balance: " << fds_before << " -> " << fds_after
+              << " | Heap uordblks: " << mi_before.uordblks << " -> " << mi_after.uordblks << " bytes"
+              << std::endl;
+
+    CHECK(fds_after == fds_before);
+    CHECK(mi_after.uordblks <= mi_before.uordblks);
+
+    std::cout << "[PASS] Test 2: Phase 6 FD balance and steady-state heap verified.\n";
+}
+
+}  // namespace
+
+int main() {
+    const std::string tmp_path = "/tmp/onion_gguf_synth_phase6.gguf";
+    TempFileGuard guard{tmp_path};
+    write_test_gguf(tmp_path);
+
+    test_endpoints_and_streaming(tmp_path);
+    test_server_leak_audit(tmp_path);
+
+    std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
+    return 0;
+}

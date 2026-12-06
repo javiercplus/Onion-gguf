@@ -97,6 +97,11 @@ target_link_libraries(test_phase5_generation PRIVATE onion_gguf)
 target_compile_options(test_phase5_generation PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase5_generation COMMAND test_phase5_generation)
 
+add_executable(test_phase6_server tests/test_phase6_server.cpp)
+target_link_libraries(test_phase6_server PRIVATE onion_gguf)
+target_compile_options(test_phase6_server PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase6_server COMMAND test_phase6_server)
+
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)
