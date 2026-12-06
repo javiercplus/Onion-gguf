@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace onion_gguf {
@@ -36,6 +38,10 @@ public:
     KvCache& operator=(KvCache&&) noexcept = default;
 
     void clear();
+    [[nodiscard]] size_t match_prefix(std::span<const int32_t> prompt_tokens) const noexcept;
+    void truncate_to(size_t new_pos);
+    void record_token(int32_t token_id, int32_t pos);
+    [[nodiscard]] const std::vector<int32_t>& cached_tokens() const noexcept { return cached_tokens_; }
 
     void prepare_layer_kv(int layer_idx, int32_t pos);
     void commit_layer_kv(int layer_idx, int32_t pos);
@@ -76,6 +82,9 @@ private:
     UniqueFd spill_fd_;
     bool spill_o_direct_ = false;
     AlignedHostBuffer bounce_buf_;
+
+    // Phase 7: Longest-common-prefix tracking for prompt KV cache reuse
+    std::vector<int32_t> cached_tokens_;
 };
 
 }  // namespace onion_gguf

@@ -163,6 +163,46 @@ void KvCache::clear() {
     if (vram_buffer_) {
         ggml_backend_buffer_clear(vram_buffer_.get(), 0);
     }
+    cached_tokens_.clear();
+}
+
+size_t KvCache::match_prefix(std::span<const int32_t> prompt_tokens) const noexcept {
+    if (prompt_tokens.empty()) {
+        return 0;
+    }
+    const size_t limit = std::min(cached_tokens_.size(), prompt_tokens.size());
+    size_t p = 0;
+    while (p < limit && cached_tokens_[p] == prompt_tokens[p]) {
+        ++p;
+    }
+    // Always evaluate at least 1 token in prefill so fresh logits are produced.
+    if (p >= prompt_tokens.size()) {
+        p = prompt_tokens.size() - 1;
+    }
+    return p;
+}
+
+void KvCache::truncate_to(size_t new_pos) {
+    if (new_pos == 0) {
+        clear();
+        return;
+    }
+    if (new_pos < cached_tokens_.size()) {
+        cached_tokens_.resize(new_pos);
+    }
+}
+
+void KvCache::record_token(int32_t token_id, int32_t pos) {
+    if (pos < 0) {
+        return;
+    }
+    const size_t upos = static_cast<size_t>(pos);
+    if (upos == cached_tokens_.size()) {
+        cached_tokens_.push_back(token_id);
+    } else if (upos < cached_tokens_.size()) {
+        cached_tokens_[upos] = token_id;
+        cached_tokens_.resize(upos + 1);
+    }
 }
 
 void KvCache::prepare_layer_kv(int layer_idx, int32_t pos) {

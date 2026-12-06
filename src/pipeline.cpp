@@ -797,6 +797,7 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
     }
 
     compute_logits(hidden, out_logits);
+    kv_cache_.record_token(token_id, pos);
     const auto wall_end = Clock::now();
 
     telemetry.wall_token_ms = elapsed_ms(wall_start, wall_end);

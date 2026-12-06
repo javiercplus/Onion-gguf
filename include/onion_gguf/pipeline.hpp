@@ -17,6 +17,7 @@
 #include <exception>
 #include <mutex>
 #include <queue>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -72,6 +73,13 @@ public:
                         TelemetryReport& telemetry);
 
     void reset_kv_cache() { kv_cache_.clear(); }
+    [[nodiscard]] size_t match_kv_prefix(std::span<const int32_t> prompt_tokens) const noexcept {
+        return kv_cache_.match_prefix(prompt_tokens);
+    }
+    void truncate_kv_cache(size_t new_pos) { kv_cache_.truncate_to(new_pos); }
+    [[nodiscard]] size_t kv_cached_token_count() const noexcept {
+        return kv_cache_.cached_tokens().size();
+    }
 
     [[nodiscard]] const GgufIndex& index() const noexcept { return index_; }
     [[nodiscard]] const char* backend_name() const noexcept {
