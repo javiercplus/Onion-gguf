@@ -1,3 +1,4 @@
+#include "onion_gguf/http_server.hpp"
 #include "onion_gguf/pipeline.hpp"
 #include "onion_gguf/tokenizer.hpp"
 
@@ -6,6 +7,9 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +17,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -134,10 +139,20 @@ void generate_synthetic_model(const std::string& path, bool moe) {
     }
 }
 
+std::atomic<bool> g_shutdown_requested{false};
+
+void handle_signal(int /*sig*/) {
+    g_shutdown_requested.store(true, std::memory_order_release);
+}
+
 void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << "  -m, --model <path>       Path to .gguf model file\n"
               << "  -p, --prompt <text>      Input prompt (default: \"Hello onion-gguf\")\n"
+              << "  --serve                  Start OpenAI-compatible HTTP/1.1 + SSE server\n"
+              << "  --host <addr>            Server bind address (default: 127.0.0.1)\n"
+              << "  --port <port>            Server listen port (default: 8080)\n"
+              << "  --api-key <key>          Optional Bearer token required on /v1/*\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
@@ -163,8 +178,16 @@ int main(int argc, char** argv) {
     try {
         onion_gguf::PipelineConfig cfg;
         onion_gguf::SamplingConfig samp_cfg;
+        onion_gguf::ServerConfig srv_cfg;
         std::string prompt = "Hello onion-gguf";
         int n_predict = 64;
+        bool serve_mode = false;
+        if (argc > 0 && argv[0] != nullptr) {
+            const std::string prog = std::filesystem::path(argv[0]).filename().string();
+            if (prog == "onion-gguf-server") {
+                serve_mode = true;
+            }
+        }
         bool benchmark = false;
         bool synth_moe = false;
         bool synth_dense = false;
@@ -184,6 +207,18 @@ int main(int argc, char** argv) {
                 cfg.model_path = next_arg(arg.c_str());
             } else if (arg == "-p" || arg == "--prompt") {
                 prompt = next_arg(arg.c_str());
+            } else if (arg == "--serve") {
+                serve_mode = true;
+            } else if (arg == "--host") {
+                srv_cfg.host = next_arg("--host");
+            } else if (arg == "--port") {
+                const int p = std::stoi(next_arg("--port"));
+                if (p < 0 || p > 65535) {
+                    throw std::invalid_argument("Invalid --port value");
+                }
+                srv_cfg.port = static_cast<uint16_t>(p);
+            } else if (arg == "--api-key") {
+                srv_cfg.api_key = next_arg("--api-key");
             } else if (arg == "--vram-budget") {
                 cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
             } else if (arg == "--ctx-size") {
@@ -262,8 +297,30 @@ int main(int argc, char** argv) {
                   << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB)\n"
                   << "VRAM Usage : "
                   << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
-                  << " MiB / " << cfg.vram_budget_mb << " MiB budget\n"
-                  << "Prompt     : \"" << prompt << "\"\n\n";
+                  << " MiB / " << cfg.vram_budget_mb << " MiB budget\n";
+
+        if (serve_mode) {
+            srv_cfg.model_id = std::filesystem::path(cfg.model_path).filename().string();
+            g_shutdown_requested.store(false, std::memory_order_release);
+            std::signal(SIGINT, handle_signal);
+            std::signal(SIGTERM, handle_signal);
+
+            onion_gguf::HttpServer server(srv_cfg, pipeline, tokenizer);
+            server.start();
+            std::cout << "Server     : http://" << srv_cfg.host << ":" << server.bound_port()
+                      << " (model_id=" << srv_cfg.model_id << ")\n"
+                      << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions\n"
+                      << "Press Ctrl+C (SIGINT/SIGTERM) to stop.\n"
+                      << std::flush;
+            while (!g_shutdown_requested.load(std::memory_order_acquire) && server.is_running()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            std::cout << "\nShutting down onion-gguf server...\n";
+            server.stop();
+            return 0;
+        }
+
+        std::cout << "Prompt     : \"" << prompt << "\"\n\n";
 
         double sum_nvme = 0.0, sum_pcie = 0.0, sum_gpu = 0.0, sum_wall = 0.0;
         size_t sum_loaded = 0, sum_skipped = 0;

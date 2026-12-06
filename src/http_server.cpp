@@ -1,8 +1,10 @@
 #include "onion_gguf/http_server.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <netdb.h>
 #include <poll.h>
@@ -11,6 +13,8 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <variant>
+#include <vector>
 
 namespace onion_gguf {
 namespace {
@@ -62,6 +66,236 @@ std::string json_escape(std::string_view s) {
         }
     }
     return out;
+}
+
+struct JsonValue;
+using JsonArray = std::vector<JsonValue>;
+using JsonObject = std::unordered_map<std::string, JsonValue>;
+
+struct JsonValue {
+    std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject> data{nullptr};
+
+    bool is_null() const { return std::holds_alternative<std::nullptr_t>(data); }
+    bool is_bool() const { return std::holds_alternative<bool>(data); }
+    bool is_number() const { return std::holds_alternative<double>(data); }
+    bool is_string() const { return std::holds_alternative<std::string>(data); }
+    bool is_array() const { return std::holds_alternative<JsonArray>(data); }
+    bool is_object() const { return std::holds_alternative<JsonObject>(data); }
+
+    bool as_bool(bool def = false) const { return is_bool() ? std::get<bool>(data) : def; }
+    double as_number(double def = 0.0) const { return is_number() ? std::get<double>(data) : def; }
+    int as_int(int def = 0) const { return is_number() ? static_cast<int>(std::get<double>(data)) : def; }
+    const std::string& as_string() const { return std::get<std::string>(data); }
+    const JsonArray& as_array() const { return std::get<JsonArray>(data); }
+    const JsonObject& as_object() const { return std::get<JsonObject>(data); }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(std::string_view src) : s_(src) {}
+
+    JsonValue parse() {
+        skip_ws();
+        JsonValue v = parse_value();
+        skip_ws();
+        if (pos_ != s_.size()) {
+            throw std::runtime_error("Trailing characters in JSON");
+        }
+        return v;
+    }
+
+private:
+    void skip_ws() {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) {
+            ++pos_;
+        }
+    }
+
+    char peek() const {
+        if (pos_ >= s_.size()) {
+            throw std::runtime_error("Unexpected end of JSON");
+        }
+        return s_[pos_];
+    }
+
+    char get() {
+        char c = peek();
+        ++pos_;
+        return c;
+    }
+
+    JsonValue parse_value() {
+        skip_ws();
+        char c = peek();
+        if (c == '{') return parse_object();
+        if (c == '[') return parse_array();
+        if (c == '"') return JsonValue{parse_string()};
+        if (c == 't') {
+            expect("true");
+            return JsonValue{true};
+        }
+        if (c == 'f') {
+            expect("false");
+            return JsonValue{false};
+        }
+        if (c == 'n') {
+            expect("null");
+            return JsonValue{nullptr};
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            return parse_number();
+        }
+        throw std::runtime_error("Invalid JSON value");
+    }
+
+    void expect(std::string_view kw) {
+        if (s_.substr(pos_, kw.size()) != kw) {
+            throw std::runtime_error("Unexpected token in JSON");
+        }
+        pos_ += kw.size();
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7F) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    std::string parse_string() {
+        if (get() != '"') {
+            throw std::runtime_error("Expected '\"'");
+        }
+        std::string out;
+        while (pos_ < s_.size()) {
+            char c = get();
+            if (c == '"') {
+                return out;
+            }
+            if (c == '\\') {
+                char esc = get();
+                switch (esc) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > s_.size()) {
+                            throw std::runtime_error("Incomplete \\u escape");
+                        }
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char h = get();
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
+                            else throw std::runtime_error("Invalid hex in \\u escape");
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default:
+                        throw std::runtime_error("Invalid escape in JSON string");
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        throw std::runtime_error("Unterminated JSON string");
+    }
+
+    JsonValue parse_number() {
+        const size_t start = pos_;
+        if (s_[pos_] == '-') ++pos_;
+        while (pos_ < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
+                                    s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
+                                    s_[pos_] == '+' || s_[pos_] == '-')) {
+            ++pos_;
+        }
+        const std::string num_str(s_.substr(start, pos_ - start));
+        try {
+            size_t idx = 0;
+            double v = std::stod(num_str, &idx);
+            if (idx != num_str.size()) {
+                throw std::runtime_error("Invalid number");
+            }
+            return JsonValue{v};
+        } catch (...) {
+            throw std::runtime_error("Invalid number in JSON: " + num_str);
+        }
+    }
+
+    JsonValue parse_array() {
+        get();  // '['
+        JsonArray arr;
+        skip_ws();
+        if (peek() == ']') {
+            get();
+            return JsonValue{std::move(arr)};
+        }
+        while (true) {
+            arr.push_back(parse_value());
+            skip_ws();
+            char c = get();
+            if (c == ']') break;
+            if (c != ',') throw std::runtime_error("Expected ',' or ']' in JSON array");
+        }
+        return JsonValue{std::move(arr)};
+    }
+
+    JsonValue parse_object() {
+        get();  // '{'
+        JsonObject obj;
+        skip_ws();
+        if (peek() == '}') {
+            get();
+            return JsonValue{std::move(obj)};
+        }
+        while (true) {
+            skip_ws();
+            std::string key = parse_string();
+            skip_ws();
+            if (get() != ':') {
+                throw std::runtime_error("Expected ':' in JSON object");
+            }
+            obj[std::move(key)] = parse_value();
+            skip_ws();
+            char c = get();
+            if (c == '}') break;
+            if (c != ',') throw std::runtime_error("Expected ',' or '}' in JSON object");
+        }
+        return JsonValue{std::move(obj)};
+    }
+
+    std::string_view s_;
+    size_t pos_ = 0;
+};
+
+int64_t unix_timestamp_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string next_completion_id() {
+    static std::atomic<uint64_t> counter{1};
+    return "chatcmpl-onion-" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
 }
 
 }  // namespace
@@ -366,8 +600,229 @@ void HttpServer::handle_models(int fd) {
     send_json_response(fd, 200, "OK", json);
 }
 
-void HttpServer::handle_chat_completions(int fd, const HttpRequest& /*req*/) {
-    send_error(fd, 501, "Not Implemented", "/v1/chat/completions not yet implemented");
+void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
+    JsonValue root;
+    try {
+        root = JsonParser(req.body).parse();
+    } catch (const std::exception& ex) {
+        send_error(fd, 400, "Bad Request", std::string("Invalid JSON: ") + ex.what());
+        return;
+    }
+
+    if (!root.is_object()) {
+        send_error(fd, 400, "Bad Request", "Request body must be a JSON object");
+        return;
+    }
+    const auto& obj = root.as_object();
+
+    auto msg_it = obj.find("messages");
+    if (msg_it == obj.end() || !msg_it->second.is_array() || msg_it->second.as_array().empty()) {
+        send_error(fd, 400, "Bad Request", "Missing or empty 'messages' array");
+        return;
+    }
+
+    std::string formatted_prompt;
+    for (const auto& m : msg_it->second.as_array()) {
+        if (!m.is_object()) {
+            send_error(fd, 400, "Bad Request", "Each message must be an object");
+            return;
+        }
+        const auto& mobj = m.as_object();
+        auto r_it = mobj.find("role");
+        auto c_it = mobj.find("content");
+        if (r_it == mobj.end() || !r_it->second.is_string() ||
+            c_it == mobj.end() || !c_it->second.is_string()) {
+            send_error(fd, 400, "Bad Request", "Each message requires string 'role' and 'content'");
+            return;
+        }
+        formatted_prompt += "<|im_start|>";
+        formatted_prompt += r_it->second.as_string();
+        formatted_prompt += "\n";
+        formatted_prompt += c_it->second.as_string();
+        formatted_prompt += "<|im_end|>\n";
+    }
+    formatted_prompt += "<|im_start|>assistant\n";
+
+    SamplingConfig samp_cfg;
+    int max_tokens = 256;
+    bool stream = false;
+    std::vector<std::string> stop_seqs;
+
+    if (auto it = obj.find("max_tokens"); it != obj.end() && it->second.is_number()) {
+        max_tokens = std::max(1, it->second.as_int(256));
+    }
+    if (auto it = obj.find("temperature"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.temp = static_cast<float>(it->second.as_number(0.7));
+        if (samp_cfg.temp <= 0.0f) {
+            samp_cfg.greedy = true;
+        }
+    }
+    if (auto it = obj.find("top_k"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.top_k = std::max(1, it->second.as_int(40));
+    }
+    if (auto it = obj.find("top_p"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.top_p = static_cast<float>(it->second.as_number(0.9));
+    }
+    if (auto it = obj.find("seed"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.seed = static_cast<uint32_t>(std::max(0, it->second.as_int(42)));
+    }
+    if (auto it = obj.find("stream"); it != obj.end() && it->second.is_bool()) {
+        stream = it->second.as_bool(false);
+    }
+    if (auto it = obj.find("stop"); it != obj.end()) {
+        if (it->second.is_string() && !it->second.as_string().empty()) {
+            stop_seqs.push_back(it->second.as_string());
+        } else if (it->second.is_array()) {
+            for (const auto& s : it->second.as_array()) {
+                if (s.is_string() && !s.as_string().empty()) {
+                    stop_seqs.push_back(s.as_string());
+                }
+            }
+        }
+    }
+
+    std::vector<int32_t> prompt_ids;
+    if (!tokenizer_.empty()) {
+        prompt_ids = tokenizer_.encode(formatted_prompt, /*allow_special=*/true);
+        if (prompt_ids.empty()) {
+            prompt_ids.push_back(tokenizer_.bos_id() >= 0 ? tokenizer_.bos_id() : 0);
+        }
+    } else {
+        const size_t vocab_sz = std::max<size_t>(1, static_cast<size_t>(pipeline_.index().hparams().n_vocab));
+        for (unsigned char ch : formatted_prompt) {
+            prompt_ids.push_back(static_cast<int32_t>(ch % vocab_sz));
+        }
+        if (prompt_ids.empty()) {
+            prompt_ids.push_back(1);
+        }
+    }
+
+    if (prompt_ids.size() >= pipeline_.ctx_size()) {
+        send_error(fd, 400, "Bad Request", "Prompt exceeds model context window");
+        return;
+    }
+
+    const int remaining_ctx = static_cast<int>(pipeline_.ctx_size() - prompt_ids.size());
+    const int gen_limit = std::min(max_tokens, remaining_ctx);
+    const std::string cmpl_id = next_completion_id();
+    const int64_t created_ts = unix_timestamp_now();
+
+    std::lock_guard<std::mutex> lock(inference_mtx_);
+    pipeline_.reset_kv_cache();
+
+    auto emit_sse_chunk = [&](std::string_view delta_json, const char* finish_reason) -> bool {
+        std::string payload = "data: {\"id\":\"" + cmpl_id +
+                              "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                              std::to_string(created_ts) + ",\"model\":\"" +
+                              json_escape(cfg_.model_id) + "\",\"choices\":[{\"index\":0,\"delta\":" +
+                              std::string(delta_json) + ",\"finish_reason\":";
+        if (finish_reason != nullptr) {
+            payload += "\"";
+            payload += finish_reason;
+            payload += "\"";
+        } else {
+            payload += "null";
+        }
+        payload += "}]}\n\n";
+        return send_all(fd, payload);
+    };
+
+    bool client_alive = true;
+    if (stream) {
+        const std::string sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        client_alive = send_all(fd, sse_hdr) && emit_sse_chunk("{\"role\":\"assistant\"}", nullptr);
+    }
+
+    std::vector<float> logits;
+    TelemetryReport rep;
+    int32_t pos = 0;
+
+    for (size_t i = 0; i < prompt_ids.size() && client_alive; ++i) {
+        if (!running_.load(std::memory_order_acquire)) {
+            client_alive = false;
+            break;
+        }
+        pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+    }
+
+    Sampler sampler(samp_cfg);
+    std::string generated_text;
+    std::string finish_reason = "length";
+    int completion_tokens = 0;
+
+    for (int step = 0; step < gen_limit && client_alive; ++step) {
+        if (!running_.load(std::memory_order_acquire)) {
+            client_alive = false;
+            break;
+        }
+        const int32_t next_tok = sampler.sample(logits);
+        if (!tokenizer_.empty() && tokenizer_.is_stop_token(next_tok)) {
+            finish_reason = "stop";
+            break;
+        }
+
+        std::string piece;
+        if (!tokenizer_.empty()) {
+            piece = tokenizer_.decode_token(next_tok, /*skip_special=*/true);
+        } else {
+            piece = "<tok" + std::to_string(next_tok) + ">";
+        }
+
+        generated_text += piece;
+        ++completion_tokens;
+
+        bool hit_stop_seq = false;
+        for (const auto& s : stop_seqs) {
+            const size_t found = generated_text.find(s);
+            if (found != std::string::npos) {
+                generated_text.resize(found);
+                finish_reason = "stop";
+                hit_stop_seq = true;
+                break;
+            }
+        }
+        if (hit_stop_seq) {
+            break;
+        }
+
+        if (stream && !piece.empty()) {
+            client_alive = emit_sse_chunk("{\"content\":\"" + json_escape(piece) + "\"}", nullptr);
+            if (!client_alive) {
+                break;
+            }
+        }
+
+        if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
+            pipeline_.run_token_step(next_tok, pos++, logits, rep);
+        }
+    }
+
+    if (stream) {
+        if (client_alive) {
+            if (emit_sse_chunk("{}", finish_reason.c_str())) {
+                send_all(fd, "data: [DONE]\n\n");
+            }
+        }
+        return;
+    }
+
+    const int prompt_tokens = static_cast<int>(prompt_ids.size());
+    const int total_tokens = prompt_tokens + completion_tokens;
+    const std::string json =
+        "{\"id\":\"" + cmpl_id +
+        "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created_ts) +
+        ",\"model\":\"" + json_escape(cfg_.model_id) +
+        "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
+        json_escape(generated_text) + "\"},\"finish_reason\":\"" + finish_reason +
+        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+        ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+        ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";
+    send_json_response(fd, 200, "OK", json);
 }
 
 bool HttpServer::send_all(int fd, std::string_view data) noexcept {

@@ -100,3 +100,10 @@ add_test(NAME phase5_generation COMMAND test_phase5_generation)
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)
+
+add_custom_command(TARGET onion-gguf-cli POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink
+            $<TARGET_FILE_NAME:onion-gguf-cli>
+            $<TARGET_FILE_DIR:onion-gguf-cli>/onion-gguf-server
+    COMMENT "Creating onion-gguf-server symlink"
+)
