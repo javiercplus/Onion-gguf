@@ -1,4 +1,5 @@
 #include "gguf_stream/pipeline.hpp"
+#include "gguf_stream/tokenizer.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"
@@ -138,7 +139,14 @@ void print_usage(const char* argv0) {
               << "  -m, --model <path>       Path to .gguf model file\n"
               << "  -p, --prompt <text>      Input prompt (default: \"Hello gguf-stream\")\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
-              << "  -n, --n-predict <N>      Number of token steps to run (default: 8)\n"
+              << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
+              << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
+              << "  --kv-offload-nvme        Offload KV cache blocks to NVMe via O_DIRECT\n"
+              << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
+              << "  --temp <float>           Sampling temperature (default: 0.7)\n"
+              << "  --top-k <int>            Top-k sampling (default: 40)\n"
+              << "  --top-p <float>          Top-p nucleus sampling (default: 0.9)\n"
+              << "  --greedy                 Force greedy argmax decoding (temp=0)\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
               << "  --cpu                    Force CPU backend\n"
               << "  --benchmark              Print detailed benchmark summary\n"
@@ -152,8 +160,9 @@ void print_usage(const char* argv0) {
 int main(int argc, char** argv) {
     try {
         gguf_stream::PipelineConfig cfg;
+        gguf_stream::SamplingConfig samp_cfg;
         std::string prompt = "Hello gguf-stream";
-        int n_predict = 8;
+        int n_predict = 64;
         bool benchmark = false;
         bool synth_moe = false;
         bool synth_dense = false;
@@ -173,8 +182,25 @@ int main(int argc, char** argv) {
                 prompt = next_arg(arg.c_str());
             } else if (arg == "--vram-budget") {
                 cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
+            } else if (arg == "--ctx-size") {
+                cfg.ctx_size = std::stoull(next_arg("--ctx-size"));
+            } else if (arg == "--kv-type") {
+                const std::string kv = next_arg("--kv-type");
+                if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
+                else if (kv == "q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
+                else throw std::invalid_argument("Unsupported --kv-type: " + kv);
+            } else if (arg == "--kv-offload-nvme") {
+                cfg.kv_offload_nvme = true;
             } else if (arg == "-n" || arg == "--n-predict") {
                 n_predict = std::stoi(next_arg("-n"));
+            } else if (arg == "--temp") {
+                samp_cfg.temp = std::stof(next_arg("--temp"));
+            } else if (arg == "--top-k") {
+                samp_cfg.top_k = std::stoi(next_arg("--top-k"));
+            } else if (arg == "--top-p") {
+                samp_cfg.top_p = std::stof(next_arg("--top-p"));
+            } else if (arg == "--greedy") {
+                samp_cfg.greedy = true;
             } else if (arg == "--gpu-device") {
                 cfg.gpu_device = std::stoi(next_arg("--gpu-device"));
             } else if (arg == "--cpu") {
@@ -207,6 +233,9 @@ int main(int argc, char** argv) {
         }
 
         gguf_stream::DoubleBufferedPipeline pipeline(cfg);
+        gguf_stream::GgufTokenizer tokenizer = gguf_stream::GgufTokenizer::load_from_gguf(cfg.model_path);
+        gguf_stream::Sampler sampler(samp_cfg);
+
         const auto& hp = pipeline.index().hparams();
 
         std::cout << "=== gguf-stream-cli ===\n"
@@ -218,52 +247,95 @@ int main(int argc, char** argv) {
                   << "I/O Engine : " << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
                   << " (O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
                   << "Pinned     : " << pipeline.pinned_layers() << " / " << hp.n_layers << " layers in VRAM\n"
-                  << "VRAM Usage : " << std::fixed << std::setprecision(2)
+                  << "KV Cache   : ctx=" << pipeline.ctx_size()
+                  << ", type=" << ggml_type_name(cfg.kv_type)
+                  << ", offload=" << (cfg.kv_offload_nvme ? "NVMe" : "VRAM")
+                  << " (" << std::fixed << std::setprecision(2)
+                  << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB)\n"
+                  << "VRAM Usage : "
                   << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
                   << " MiB / " << cfg.vram_budget_mb << " MiB budget\n"
                   << "Prompt     : \"" << prompt << "\"\n\n";
 
         double sum_nvme = 0.0, sum_pcie = 0.0, sum_gpu = 0.0, sum_wall = 0.0;
         size_t sum_loaded = 0, sum_skipped = 0;
+        int steps_run = 0;
 
-        int32_t cur_tok = static_cast<int32_t>(prompt.empty() ? 0 : static_cast<unsigned char>(prompt[0]) % std::max(1, hp.n_vocab));
         std::vector<float> logits;
+        int32_t pos = 0;
+        int32_t next_tok = 0;
 
-        for (int step = 0; step < n_predict; ++step) {
-            gguf_stream::TelemetryReport rep;
-            pipeline.run_token_step(cur_tok, step, logits, rep);
-
-            const auto best_it = std::max_element(logits.begin(), logits.end());
-            cur_tok = static_cast<int32_t>(std::distance(logits.begin(), best_it));
-
-            sum_nvme += rep.nvme_read_ms;
-            sum_pcie += rep.pcie_transfer_ms;
-            sum_gpu  += rep.gpu_compute_ms;
-            sum_wall += rep.wall_token_ms;
-            sum_loaded  += rep.experts_loaded;
-            sum_skipped += rep.experts_skipped;
-
-            std::cout << std::fixed << std::setprecision(3)
-                      << "  [Token " << step << " -> id=" << cur_tok << "]"
-                      << " NVMe=" << rep.nvme_read_ms << "ms"
-                      << " PCIe=" << rep.pcie_transfer_ms << "ms"
-                      << " Compute=" << rep.gpu_compute_ms << "ms"
-                      << " Wall=" << rep.wall_token_ms << "ms"
-                      << " (" << rep.effective_tokens_per_sec << " tok/s)";
-            if (rep.experts_loaded + rep.experts_skipped > 0) {
-                std::cout << " MoE=" << rep.experts_loaded << "/" << (rep.experts_loaded + rep.experts_skipped)
-                          << " (" << rep.moe_io_savings_pct << "% skipped)";
+        if (!tokenizer.empty()) {
+            std::vector<int32_t> prompt_ids = tokenizer.encode(prompt);
+            if (prompt_ids.empty()) {
+                prompt_ids.push_back(tokenizer.bos_id() >= 0 ? tokenizer.bos_id() : 0);
+            }
+            std::cout << "[Prefill " << prompt_ids.size() << " prompt tokens]\n";
+            for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                gguf_stream::TelemetryReport rep;
+                pipeline.run_token_step(prompt_ids[i], pos++, logits, rep);
+                sum_nvme += rep.nvme_read_ms;
+                sum_pcie += rep.pcie_transfer_ms;
+                sum_gpu  += rep.gpu_compute_ms;
+                sum_wall += rep.wall_token_ms;
+                sum_loaded  += rep.experts_loaded;
+                sum_skipped += rep.experts_skipped;
+                ++steps_run;
+            }
+            next_tok = sampler.sample(logits);
+            std::cout << prompt;
+            for (int step = 0; step < n_predict; ++step) {
+                if (next_tok == tokenizer.eos_id()) {
+                    break;
+                }
+                std::cout << tokenizer.decode_token(next_tok, true) << std::flush;
+                if (step + 1 >= n_predict || static_cast<size_t>(pos) >= pipeline.ctx_size()) {
+                    break;
+                }
+                gguf_stream::TelemetryReport rep;
+                pipeline.run_token_step(next_tok, pos++, logits, rep);
+                sum_nvme += rep.nvme_read_ms;
+                sum_pcie += rep.pcie_transfer_ms;
+                sum_gpu  += rep.gpu_compute_ms;
+                sum_wall += rep.wall_token_ms;
+                sum_loaded  += rep.experts_loaded;
+                sum_skipped += rep.experts_skipped;
+                ++steps_run;
+                next_tok = sampler.sample(logits);
             }
             std::cout << "\n";
+        } else {
+            // Synthetic model without GGUF vocabulary
+            int32_t cur_tok = static_cast<int32_t>(prompt.empty() ? 0 : static_cast<unsigned char>(prompt[0]) % std::max(1, hp.n_vocab));
+            for (int step = 0; step < n_predict; ++step) {
+                gguf_stream::TelemetryReport rep;
+                pipeline.run_token_step(cur_tok, pos++, logits, rep);
+                cur_tok = sampler.sample(logits);
+                sum_nvme += rep.nvme_read_ms;
+                sum_pcie += rep.pcie_transfer_ms;
+                sum_gpu  += rep.gpu_compute_ms;
+                sum_wall += rep.wall_token_ms;
+                sum_loaded  += rep.experts_loaded;
+                sum_skipped += rep.experts_skipped;
+                ++steps_run;
+
+                std::cout << std::fixed << std::setprecision(3)
+                          << "  [Token " << step << " -> id=" << cur_tok << "]"
+                          << " NVMe=" << rep.nvme_read_ms << "ms"
+                          << " PCIe=" << rep.pcie_transfer_ms << "ms"
+                          << " Compute=" << rep.gpu_compute_ms << "ms"
+                          << " Wall=" << rep.wall_token_ms << "ms"
+                          << " (" << rep.effective_tokens_per_sec << " tok/s)\n";
+            }
         }
 
-        if (benchmark && n_predict > 0) {
-            const double avg_wall = sum_wall / n_predict;
-            std::cout << "\n=== Benchmark Summary (" << n_predict << " tokens) ===\n"
+        if (benchmark && steps_run > 0) {
+            const double avg_wall = sum_wall / steps_run;
+            std::cout << "\n=== Benchmark Summary (" << steps_run << " token steps) ===\n"
                       << std::fixed << std::setprecision(3)
-                      << "  Avg NVMe Read   : " << (sum_nvme / n_predict) << " ms/tok\n"
-                      << "  Avg PCIe DMA    : " << (sum_pcie / n_predict) << " ms/tok\n"
-                      << "  Avg GPU Compute : " << (sum_gpu / n_predict) << " ms/tok\n"
+                      << "  Avg NVMe Read   : " << (sum_nvme / steps_run) << " ms/tok\n"
+                      << "  Avg PCIe DMA    : " << (sum_pcie / steps_run) << " ms/tok\n"
+                      << "  Avg GPU Compute : " << (sum_gpu / steps_run) << " ms/tok\n"
                       << "  Avg Wall Time   : " << avg_wall << " ms/tok\n"
                       << "  Throughput      : " << (avg_wall > 0.0 ? 1000.0 / avg_wall : 0.0) << " tok/s\n";
             if (sum_loaded + sum_skipped > 0) {

@@ -42,6 +42,7 @@ add_library(gguf_stream STATIC
     src/vram_layer_cache.cpp
     src/kv_cache.cpp
     src/moe_router.cpp
+    src/tokenizer.cpp
     src/pipeline.cpp
 )
 
