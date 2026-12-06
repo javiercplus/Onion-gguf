@@ -264,6 +264,134 @@ void test_moe_leak_audit(const std::string& path) {
               << mi_after.uordblks << " bytes) verified.\n";
 }
 
+void test_qwen3_moe_and_low_vram_budget() {
+    const std::string q3_path = "/tmp/onion_gguf_synth_qwen3_moe_lowvram.gguf";
+    TempFileGuard guard{q3_path};
+
+    constexpr int n_layers = 2;
+    constexpr int n_embd = 64;
+    constexpr int n_head = 4;
+    constexpr int n_head_kv = 2;
+    constexpr int head_dim = n_embd / n_head;
+    constexpr int kv_dim = head_dim * n_head_kv;
+    constexpr int n_ff_exp = 64;
+    constexpr int n_experts = 16;
+    constexpr int top_k = 4;
+    // Large vocab so token_embd.weight (~2 MiB) + output.weight (~2 MiB) exceed a 2 MiB budget
+    constexpr int n_vocab = 8192;
+
+    const size_t n_tensors = 4 + static_cast<size_t>(n_layers) * 12;
+    const size_t per_layer_floats =
+        2 * n_embd + 2 * head_dim + 2 * n_embd * n_embd + 2 * n_embd * kv_dim +
+        n_embd * n_experts + 3ULL * static_cast<size_t>(n_embd) * n_ff_exp * n_experts;
+    const size_t aux_floats = 64ULL * 4096ULL;  // 1 MiB auxiliary per_layer_token_embd.weight
+    const size_t data_bytes =
+        (static_cast<size_t>(n_vocab) * n_embd * 2 + n_embd + aux_floats + n_layers * per_layer_floats) *
+        sizeof(float);
+
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * (n_tensors + 16) + data_bytes + 16384, nullptr, false}));
+    gguf_context_ptr gctx(gguf_init_empty());
+    if (!ctx || !gctx) {
+        throw std::runtime_error("test_qwen3_moe_and_low_vram_budget: init failed");
+    }
+
+    gguf_set_val_str(gctx.get(), "general.architecture", "qwen3moe");
+    gguf_set_val_u32(gctx.get(), "qwen3moe.block_count", n_layers);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.embedding_length", n_embd);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.attention.head_count", n_head);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.attention.head_count_kv", n_head_kv);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.attention.key_length", head_dim);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.attention.value_length", head_dim);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.expert_count", n_experts);
+    gguf_set_val_u32(gctx.get(), "qwen3moe.expert_used_count", top_k);
+    gguf_set_val_f32(gctx.get(), "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+
+    add_f32_tensor_2d(ctx.get(), gctx.get(), "token_embd.weight", n_embd, n_vocab, 1);
+    add_f32_tensor_2d(ctx.get(), gctx.get(), "output_norm.weight", n_embd, 1, 2, true);
+    add_f32_tensor_2d(ctx.get(), gctx.get(), "output.weight", n_embd, n_vocab, 3);
+    add_f32_tensor_2d(ctx.get(), gctx.get(), "per_layer_token_embd.weight", 64, 4096, 4);
+
+    int seed = 300;
+    for (int l = 0; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_norm.weight", n_embd, 1, seed++, true);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_q.weight", n_embd, n_embd, seed++);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_k.weight", n_embd, kv_dim, seed++);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_v.weight", n_embd, kv_dim, seed++);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_output.weight", n_embd, n_embd, seed++);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_q_norm.weight", head_dim, 1, seed++, true);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "attn_k_norm.weight", head_dim, 1, seed++, true);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "ffn_norm.weight", n_embd, 1, seed++, true);
+        add_f32_tensor_2d(ctx.get(), gctx.get(), p + "ffn_gate_inp.weight", n_embd, n_experts, seed++);
+        add_f32_tensor_3d(ctx.get(), gctx.get(), p + "ffn_gate_exps.weight", n_embd, n_ff_exp, n_experts, seed++);
+        add_f32_tensor_3d(ctx.get(), gctx.get(), p + "ffn_up_exps.weight",   n_embd, n_ff_exp, n_experts, seed++);
+        add_f32_tensor_3d(ctx.get(), gctx.get(), p + "ffn_down_exps.weight", n_ff_exp, n_embd, n_experts, seed++);
+    }
+
+    if (!gguf_write_to_file(gctx.get(), q3_path.c_str(), false)) {
+        throw std::runtime_error("test_qwen3_moe_and_low_vram_budget: gguf_write_to_file failed");
+    }
+
+    const auto idx = onion_gguf::GgufIndex::load(q3_path, 256);
+    if (idx.hparams().n_experts != n_experts || idx.hparams().n_experts_used != top_k ||
+        idx.hparams().n_ff_exp != n_ff_exp) {
+        throw std::runtime_error("Qwen3-MoE hyperparams mismatch");
+    }
+    if (idx.auxiliary_tensors().size() != 1 ||
+        idx.auxiliary_tensors()[0].name != "per_layer_token_embd.weight") {
+        throw std::runtime_error("per_layer_token_embd.weight was not isolated into auxiliary_tensors");
+    }
+    // Packed expert total per layer = 3 * 64 * 64 * 16 * 4 = 786432 bytes; top_k=4 staging must be ~1/4 of that
+    const size_t packed_total = idx.layers()[0].moe.gate_exps.raw_size +
+                                idx.layers()[0].moe.up_exps.raw_size +
+                                idx.layers()[0].moe.down_exps.raw_size;
+    if (idx.max_moe_active_vram_bytes() >= packed_total / 2) {
+        throw std::runtime_error("MoE active VRAM staging is not sized to top_k");
+    }
+
+    // Run full budget vs tight 2 MiB budget (forces token_embd + output CPU fallback)
+    onion_gguf::PipelineConfig cfg_full;
+    cfg_full.model_path = q3_path;
+    cfg_full.ctx_size = 32;
+    cfg_full.vram_budget_mb = 512;
+    cfg_full.use_gpu = true;
+
+    onion_gguf::PipelineConfig cfg_tight = cfg_full;
+    cfg_tight.vram_budget_mb = 2;  // < token_embd(2 MiB) + output(2 MiB)
+
+    onion_gguf::DoubleBufferedPipeline p_full(cfg_full);
+    onion_gguf::DoubleBufferedPipeline p_tight(cfg_tight);
+
+    if (!p_tight.is_embed_on_cpu() || !p_tight.is_output_on_cpu()) {
+        throw std::runtime_error("Tight VRAM budget did not trigger token_embd/output CPU fallback");
+    }
+    if (p_tight.vram_usage_bytes() > cfg_tight.vram_budget_mb * 1024ULL * 1024ULL) {
+        throw std::runtime_error("Tight VRAM budget exceeded after CPU fallback");
+    }
+
+    std::vector<float> l_full, l_tight;
+    onion_gguf::TelemetryReport r_full, r_tight;
+    p_full.run_token_step(5, 0, l_full, r_full);
+    p_tight.run_token_step(5, 0, l_tight, r_tight);
+
+    if (l_full.size() != l_tight.size()) {
+        throw std::runtime_error("Logit size mismatch");
+    }
+    for (size_t i = 0; i < l_full.size(); ++i) {
+        if (!std::isfinite(l_tight[i]) || std::fabs(l_full[i] - l_tight[i]) > 1e-4f) {
+            throw std::runtime_error("CPU fallback logit parity mismatch");
+        }
+    }
+    if (r_tight.experts_loaded != static_cast<size_t>(n_layers * top_k) ||
+        r_tight.experts_skipped != static_cast<size_t>(n_layers * (n_experts - top_k))) {
+        throw std::runtime_error("Qwen3-MoE top-k expert slicing count mismatch");
+    }
+
+    std::cout << "[PASS] Test 4: Qwen3/Qwen4 packed-expert sizing (top_k=" << top_k << "/" << n_experts
+              << ", aux isolated) + tight VRAM CPU fallback parity verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +410,7 @@ int main() {
     test_moe_index(tmp_path, kLayers, kExperts, kTopK);
     test_moe_streaming_pipeline(tmp_path, kLayers, kExperts, kTopK);
     test_moe_leak_audit(tmp_path);
+    test_qwen3_moe_and_low_vram_budget();
 
     std::cout << "ALL PHASE 3 MOE TESTS PASSED.\n";
     return 0;
