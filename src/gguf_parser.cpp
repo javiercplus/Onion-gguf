@@ -1,0 +1,250 @@
+#include "gguf_stream/gguf_parser.hpp"
+#include "gguf_stream/raii.hpp"
+
+#include "ggml-cpp.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <charconv>
+#include <stdexcept>
+#include <string_view>
+
+namespace gguf_stream {
+
+namespace {
+
+int get_int_kv(const gguf_context* ctx, const std::string& key, int fallback) {
+    const int64_t idx = gguf_find_key(ctx, key.c_str());
+    if (idx < 0) {
+        return fallback;
+    }
+    switch (gguf_get_kv_type(ctx, idx)) {
+        case GGUF_TYPE_UINT32: return static_cast<int>(gguf_get_val_u32(ctx, idx));
+        case GGUF_TYPE_INT32:  return gguf_get_val_i32(ctx, idx);
+        case GGUF_TYPE_UINT64: return static_cast<int>(gguf_get_val_u64(ctx, idx));
+        case GGUF_TYPE_INT64:  return static_cast<int>(gguf_get_val_i64(ctx, idx));
+        case GGUF_TYPE_UINT16: return static_cast<int>(gguf_get_val_u16(ctx, idx));
+        case GGUF_TYPE_INT16:  return static_cast<int>(gguf_get_val_i16(ctx, idx));
+        default:               return fallback;
+    }
+}
+
+float get_float_kv(const gguf_context* ctx, const std::string& key, float fallback) {
+    const int64_t idx = gguf_find_key(ctx, key.c_str());
+    if (idx < 0) {
+        return fallback;
+    }
+    switch (gguf_get_kv_type(ctx, idx)) {
+        case GGUF_TYPE_FLOAT32: return gguf_get_val_f32(ctx, idx);
+        case GGUF_TYPE_FLOAT64: return static_cast<float>(gguf_get_val_f64(ctx, idx));
+        default:                return fallback;
+    }
+}
+
+int parse_block_index(std::string_view name) noexcept {
+    constexpr std::string_view prefix = "blk.";
+    if (!name.starts_with(prefix)) {
+        return -1;
+    }
+    name.remove_prefix(prefix.size());
+    const size_t dot_pos = name.find('.');
+    if (dot_pos == std::string_view::npos || dot_pos == 0) {
+        return -1;
+    }
+    int layer_idx = -1;
+    const auto [ptr, ec] = std::from_chars(name.data(), name.data() + dot_pos, layer_idx);
+    if (ec != std::errc{} || ptr != name.data() + dot_pos || layer_idx < 0) {
+        return -1;
+    }
+    return layer_idx;
+}
+
+bool is_resident_layer_tensor(std::string_view name) noexcept {
+    // MoE routers and optional shared experts are small and kept resident.
+    return name.find("ffn_gate_inp") != std::string_view::npos ||
+           name.find("shexp") != std::string_view::npos;
+}
+
+bool is_moe_packed_expert_tensor(std::string_view name) noexcept {
+    return name.ends_with("ffn_gate_exps.weight") ||
+           name.ends_with("ffn_up_exps.weight") ||
+           name.ends_with("ffn_down_exps.weight");
+}
+
+}  // namespace
+
+TensorLocation MoeExpertTable::slice_for_expert(const TensorLocation& packed,
+                                                int expert_id,
+                                                const std::string& slice_name) const {
+    if (n_experts <= 0 || expert_id < 0 || expert_id >= n_experts) {
+        throw std::out_of_range("MoeExpertTable::slice_for_expert: invalid expert_id");
+    }
+    const size_t slice_bytes = packed.raw_size / static_cast<size_t>(n_experts);
+    TensorLocation slice;
+    slice.name            = slice_name;
+    slice.type            = packed.type;
+    slice.ne              = {packed.ne[0], packed.ne[1], 1, 1};
+    slice.n_dims          = 2;
+    slice.raw_file_offset = packed.raw_file_offset + static_cast<uint64_t>(expert_id) * slice_bytes;
+    slice.raw_size        = slice_bytes;
+    slice.aligned_offset  = align_down(slice.raw_file_offset, kDirectIoBlockSize);
+    slice.head_pad        = static_cast<size_t>(slice.raw_file_offset - slice.aligned_offset);
+    slice.aligned_size    = align_up_size(slice.head_pad + slice.raw_size, kDirectIoBlockSize);
+    return slice;
+}
+
+GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
+    if (vram_alignment == 0) {
+        vram_alignment = 1;
+    }
+
+    gguf_init_params params{
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    gguf_context_ptr ctx(gguf_init_from_file(path.c_str(), params));
+    if (!ctx) {
+        throw std::runtime_error("GgufIndex::load: failed to open GGUF file: " + path);
+    }
+
+    GgufIndex index;
+    index.file_path_ = path;
+    index.data_offset_ = static_cast<uint64_t>(gguf_get_data_offset(ctx.get()));
+    index.hparams_.alignment = gguf_get_alignment(ctx.get());
+
+    if (const int64_t arch_id = gguf_find_key(ctx.get(), "general.architecture");
+        arch_id >= 0 && gguf_get_kv_type(ctx.get(), arch_id) == GGUF_TYPE_STRING) {
+        index.hparams_.arch = gguf_get_val_str(ctx.get(), arch_id);
+    }
+    const std::string& arch = index.hparams_.arch;
+
+    index.hparams_.n_layers       = get_int_kv(ctx.get(), arch + ".block_count", 0);
+    index.hparams_.n_embd         = get_int_kv(ctx.get(), arch + ".embedding_length", 0);
+    index.hparams_.n_ff           = get_int_kv(ctx.get(), arch + ".feed_forward_length", 0);
+    index.hparams_.n_head         = get_int_kv(ctx.get(), arch + ".attention.head_count", 0);
+    index.hparams_.n_head_kv      = get_int_kv(ctx.get(), arch + ".attention.head_count_kv", index.hparams_.n_head);
+    index.hparams_.n_experts      = get_int_kv(ctx.get(), arch + ".expert_count", 0);
+    index.hparams_.n_experts_used = get_int_kv(ctx.get(), arch + ".expert_used_count", 0);
+    index.hparams_.rms_norm_eps   = get_float_kv(ctx.get(), arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
+
+    if (const int64_t tok_id = gguf_find_key(ctx.get(), "tokenizer.ggml.tokens");
+        tok_id >= 0 && gguf_get_kv_type(ctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
+        index.hparams_.n_vocab = static_cast<int>(gguf_get_arr_n(ctx.get(), tok_id));
+    }
+
+    const int64_t n_tensors = gguf_get_n_tensors(ctx.get());
+
+    int max_layer_seen = index.hparams_.n_layers - 1;
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char* tname = gguf_get_tensor_name(ctx.get(), i);
+        const int blk = parse_block_index(tname);
+        if (blk > max_layer_seen) {
+            max_layer_seen = blk;
+        }
+    }
+    if (max_layer_seen >= 0) {
+        if (index.hparams_.n_layers == 0) {
+            index.hparams_.n_layers = max_layer_seen + 1;
+        }
+        index.layers_.resize(static_cast<size_t>(max_layer_seen + 1));
+        for (size_t l = 0; l < index.layers_.size(); ++l) {
+            index.layers_[l].layer_idx = static_cast<int>(l);
+        }
+    }
+
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        TensorLocation loc;
+        loc.name = gguf_get_tensor_name(ctx.get(), i);
+        loc.type = gguf_get_tensor_type(ctx.get(), i);
+
+        const int64_t* ne = gguf_get_tensor_ne(ctx.get(), i);
+        loc.n_dims = 1;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            loc.ne[static_cast<size_t>(d)] = ne[d];
+            if (ne[d] > 1) {
+                loc.n_dims = d + 1;
+            }
+        }
+
+        const uint64_t rel_offset = static_cast<uint64_t>(gguf_get_tensor_offset(ctx.get(), i));
+        loc.raw_file_offset = index.data_offset_ + rel_offset;
+        loc.raw_size        = gguf_get_tensor_size(ctx.get(), i);
+
+        loc.aligned_offset  = align_down(loc.raw_file_offset, kDirectIoBlockSize);
+        loc.head_pad        = static_cast<size_t>(loc.raw_file_offset - loc.aligned_offset);
+        loc.aligned_size    = align_up_size(loc.head_pad + loc.raw_size, kDirectIoBlockSize);
+
+        if (loc.name == "token_embd.weight") {
+            if (index.hparams_.n_embd == 0) {
+                index.hparams_.n_embd = static_cast<int>(loc.ne[0]);
+            }
+            if (index.hparams_.n_vocab == 0) {
+                index.hparams_.n_vocab = static_cast<int>(loc.ne[1]);
+            }
+        }
+
+        const int blk = parse_block_index(loc.name);
+        if (blk < 0 || is_resident_layer_tensor(loc.name)) {
+            index.resident_vram_bytes_ += align_up_size(loc.raw_size, vram_alignment);
+            index.resident_tensors_.push_back(std::move(loc));
+        } else if (is_moe_packed_expert_tensor(loc.name)) {
+            auto& layer = index.layers_[static_cast<size_t>(blk)];
+            layer.moe.is_moe = true;
+            layer.moe.n_experts = index.hparams_.n_experts > 0
+                                      ? index.hparams_.n_experts
+                                      : static_cast<int>(loc.ne[2]);
+            layer.moe.n_experts_used = index.hparams_.n_experts_used > 0
+                                           ? index.hparams_.n_experts_used
+                                           : 2;
+            if (loc.name.ends_with("ffn_gate_exps.weight")) {
+                layer.moe.gate_exps = std::move(loc);
+            } else if (loc.name.ends_with("ffn_up_exps.weight")) {
+                layer.moe.up_exps = std::move(loc);
+            } else if (loc.name.ends_with("ffn_down_exps.weight")) {
+                layer.moe.down_exps = std::move(loc);
+            }
+        } else {
+            auto& layer = index.layers_[static_cast<size_t>(blk)];
+            layer.total_aligned_io_bytes += loc.aligned_size;
+            layer.total_vram_bytes += align_up_size(loc.raw_size, vram_alignment);
+            layer.tensors.push_back(std::move(loc));
+        }
+    }
+
+    auto by_offset = [](const TensorLocation& a, const TensorLocation& b) {
+        return a.aligned_offset < b.aligned_offset;
+    };
+    std::sort(index.resident_tensors_.begin(), index.resident_tensors_.end(), by_offset);
+
+    for (auto& layer : index.layers_) {
+        std::sort(layer.tensors.begin(), layer.tensors.end(), by_offset);
+        index.max_layer_io_bytes_   = std::max(index.max_layer_io_bytes_, layer.total_aligned_io_bytes);
+        index.max_layer_vram_bytes_ = std::max(index.max_layer_vram_bytes_, layer.total_vram_bytes);
+
+        if (layer.moe.is_moe && layer.moe.n_experts > 0) {
+            const int k = layer.moe.n_experts_used;
+            // Worst-case 4096B aligned I/O per expert slice = raw_slice + 2 * 4096
+            const size_t gate_slice = layer.moe.gate_exps.raw_size / static_cast<size_t>(layer.moe.n_experts);
+            const size_t up_slice   = layer.moe.up_exps.raw_size / static_cast<size_t>(layer.moe.n_experts);
+            const size_t down_slice = layer.moe.down_exps.raw_size / static_cast<size_t>(layer.moe.n_experts);
+
+            const size_t io_per_exp =
+                align_up_size(gate_slice + kDirectIoBlockSize, kDirectIoBlockSize) +
+                align_up_size(up_slice + kDirectIoBlockSize, kDirectIoBlockSize) +
+                align_up_size(down_slice + kDirectIoBlockSize, kDirectIoBlockSize);
+            const size_t vram_per_exp =
+                align_up_size(gate_slice, vram_alignment) +
+                align_up_size(up_slice, vram_alignment) +
+                align_up_size(down_slice, vram_alignment);
+
+            index.max_moe_active_io_bytes_ =
+                std::max(index.max_moe_active_io_bytes_, static_cast<size_t>(k) * io_per_exp);
+            index.max_moe_active_vram_bytes_ =
+                std::max(index.max_moe_active_vram_bytes_, static_cast<size_t>(k) * vram_per_exp);
+        }
+    }
+
+    return index;
+}
+
+}  // namespace gguf_stream

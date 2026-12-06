@@ -1,0 +1,94 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gguf_stream {
+
+struct TensorLocation {
+    std::string name;
+    ggml_type type = GGML_TYPE_F32;
+    std::array<int64_t, GGML_MAX_DIMS> ne{1, 1, 1, 1};
+    int n_dims = 1;
+
+    uint64_t raw_file_offset = 0;  // Exact byte offset in .gguf file
+    size_t raw_size = 0;           // Exact byte size of tensor payload
+
+    // 4096-byte block-aligned parameters for O_DIRECT + io_uring
+    uint64_t aligned_offset = 0;   // align_down(raw_file_offset, 4096)
+    size_t head_pad = 0;           // raw_file_offset - aligned_offset
+    size_t aligned_size = 0;       // align_up(head_pad + raw_size, 4096)
+};
+
+struct MoeExpertTable {
+    bool is_moe = false;
+    int n_experts = 0;
+    int n_experts_used = 0;
+
+    TensorLocation gate_exps;  // blk.%d.ffn_gate_exps.weight [n_embd, n_ff_exp, n_experts]
+    TensorLocation up_exps;    // blk.%d.ffn_up_exps.weight   [n_embd, n_ff_exp, n_experts]
+    TensorLocation down_exps;  // blk.%d.ffn_down_exps.weight [n_ff_exp, n_embd, n_experts]
+
+    [[nodiscard]] TensorLocation slice_for_expert(const TensorLocation& packed,
+                                                  int expert_id,
+                                                  const std::string& slice_name) const;
+};
+
+struct LayerPlan {
+    int layer_idx = -1;
+    std::vector<TensorLocation> tensors;  // Dense/attention tensors sorted by aligned_offset
+    MoeExpertTable moe;
+    size_t total_aligned_io_bytes = 0;    // Sum of aligned_size across non-expert tensors
+    size_t total_vram_bytes = 0;          // Sum of backend-aligned non-expert tensor sizes
+};
+
+struct ModelHyperparams {
+    std::string arch = "llama";
+    int n_layers = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_head = 0;
+    int n_head_kv = 0;
+    int n_vocab = 0;
+    int n_experts = 0;
+    int n_experts_used = 0;
+    float rms_norm_eps = 1e-5f;
+    size_t alignment = 32;
+};
+
+class GgufIndex {
+public:
+    static GgufIndex load(const std::string& path, size_t vram_alignment);
+
+    [[nodiscard]] const std::string& file_path() const noexcept { return file_path_; }
+    [[nodiscard]] const ModelHyperparams& hparams() const noexcept { return hparams_; }
+    [[nodiscard]] uint64_t data_offset() const noexcept { return data_offset_; }
+    [[nodiscard]] const std::vector<TensorLocation>& resident_tensors() const noexcept {
+        return resident_tensors_;
+    }
+    [[nodiscard]] const std::vector<LayerPlan>& layers() const noexcept { return layers_; }
+    [[nodiscard]] size_t max_layer_io_bytes() const noexcept { return max_layer_io_bytes_; }
+    [[nodiscard]] size_t max_layer_vram_bytes() const noexcept { return max_layer_vram_bytes_; }
+    [[nodiscard]] size_t resident_vram_bytes() const noexcept { return resident_vram_bytes_; }
+    [[nodiscard]] size_t max_moe_active_io_bytes() const noexcept { return max_moe_active_io_bytes_; }
+    [[nodiscard]] size_t max_moe_active_vram_bytes() const noexcept { return max_moe_active_vram_bytes_; }
+
+private:
+    std::string file_path_;
+    ModelHyperparams hparams_;
+    uint64_t data_offset_ = 0;
+    std::vector<TensorLocation> resident_tensors_;
+    std::vector<LayerPlan> layers_;
+    size_t max_layer_io_bytes_ = 0;
+    size_t max_layer_vram_bytes_ = 0;
+    size_t resident_vram_bytes_ = 0;
+    size_t max_moe_active_io_bytes_ = 0;
+    size_t max_moe_active_vram_bytes_ = 0;
+};
+
+}  // namespace gguf_stream
