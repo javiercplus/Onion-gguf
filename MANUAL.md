@@ -1,0 +1,162 @@
+# onion-gguf User & API Manual
+
+Complete reference for building, running, tuning, and serving **onion-gguf**.  
+Español: [MANUAL_ES.md](MANUAL_ES.md) · Overview: [README.md](README.md) · Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · License: [LICENSE](LICENSE)
+
+---
+
+## 1. Building from Source
+
+**Requirements:**
+- Linux kernel >= 6.1 (for native `io_uring` + `O_DIRECT`; automatic `pread`/`preadv` fallback if `io_uring` is restricted)
+- C++20 compiler (`g++` >= 11 or `clang++` >= 14)
+- `cmake` >= 3.20 and `ninja`
+- `Vulkan` SDK + `glslc` (auto-detected) and/or CUDA Toolkit
+- Optional: `liburing-dev` (if absent, `onion-gguf` uses raw `<linux/io_uring.h>` syscalls directly)
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_VULKAN=ON
+cmake --build build -j
+```
+
+### CMake Options
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `ONION_GGUF_VULKAN` | `ON` (if Vulkan + `glslc` found) | Enable `ggml` Vulkan GPU backend |
+| `ONION_GGUF_CUDA` | `OFF` | Enable `ggml` CUDA backend + `cudaHostRegister` pinned memory |
+| `ONION_GGUF_SANITIZERS` | `OFF` | Enable `-fsanitize=address,undefined` for host leak/UB checks |
+
+---
+
+## 2. CLI Reference (`onion-gguf-cli`)
+
+`onion-gguf-server` is installed as a symlink to `onion-gguf-cli` and defaults to `--serve` mode.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-m, --model <path>` | *(required)* | Path to `.gguf` model file |
+| `-p, --prompt <text>` | `"Hello onion-gguf"` | Input prompt for CLI generation |
+| `-n, --n-predict <N>` | `64` | Maximum tokens to generate |
+| `--vram-budget <MB>` | `3500` | Maximum VRAM budget in MiB; pins layers `0..K-1` and streams `K..N-1` |
+| `--ctx-size <N>` | `4096` | KV cache context window length (tested up to `32768+`) |
+| `--kv-type <f16\|q8_0>` | `f16` | KV cache storage format (`q8_0` halves KV size; cast to `F32` on Vulkan attention) |
+| `--kv-offload-disk` | `off` | Spill per-layer KV cache to an unlinked `O_DIRECT` disk file (`--kv-offload-nvme` accepted as alias) |
+| `--kv-offload-dir <path>` | `/tmp` | Mount directory for disk KV offload (e.g., `/mnt/nvme/tmp`) |
+| `--temp <float>` | `0.7` | Sampling temperature |
+| `--top-k <int>` | `40` | Top-k sampling cutoff |
+| `--top-p <float>` | `0.9` | Top-p nucleus sampling threshold |
+| `--greedy` | `off` | Force deterministic greedy argmax decoding (`temp=0`) |
+| `--chat` | `auto` | Wrap prompt in ChatML (`<\|im_start\|>user\n...\n<\|im_start\|>assistant\n`) |
+| `--no-chat` | `off` | Disable auto ChatML even when `tokenizer.chat_template` exists in GGUF |
+| `--gpu-device <idx>` | `0` | GPU device index |
+| `--cpu` | `off` | Force `ggml` CPU backend |
+| `--benchmark` | `off` | Print per-token and aggregate NVMe/PCIe/GPU telemetry |
+| `--synthetic-moe` | `off` | Generate and benchmark a synthetic Qwen MoE GGUF |
+| `--synthetic-dense` | `off` | Generate and benchmark a synthetic dense GGUF |
+| `--serve` | `off` | Start OpenAI-compatible HTTP/1.1 + SSE server |
+| `--host <addr>` | `127.0.0.1` | Server bind address |
+| `--port <port>` | `8080` | Server listen port |
+| `--api-key <key>` | *(none)* | Require `Authorization: Bearer <key>` on `/v1/*` |
+| `--cors-origin <origin>` | `*` | `Access-Control-Allow-Origin` header value |
+| `--no-prefix-cache` | `off` | Disable longest-common-prefix (LCP) KV cache reuse in server mode |
+| `-h, --help` | — | Show CLI usage |
+
+---
+
+## 3. CLI Usage Examples
+
+### Full VRAM Pinning (Low Latency)
+```bash
+./build/onion-gguf-cli \
+  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  -p "Write a C++20 function to check if a number is prime:" \
+  --vram-budget 6500 --chat -n 64 --greedy --benchmark
+```
+
+### Long-Context `Q8_0` KV Cache with Disk Offload
+```bash
+./build/onion-gguf-cli \
+  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  -p "Count from 1 to 10:" \
+  --vram-budget 6500 --ctx-size 32768 --kv-type q8_0 \
+  --kv-offload-disk --kv-offload-dir /tmp --chat -n 32 --greedy --benchmark
+```
+
+### Hybrid Layer Streaming (4 GB VRAM Simulation)
+```bash
+./build/onion-gguf-cli \
+  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  -p "Hello" --vram-budget 1100 -n 16 --greedy --benchmark
+```
+
+---
+
+## 4. OpenAI-Compatible HTTP/1.1 + SSE Server
+
+Start the server once to pin static layers and keep `io_uring` warm across requests:
+
+```bash
+./build/onion-gguf-server \
+  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  --vram-budget 6500 --host 0.0.0.0 --port 8080 \
+  --cors-origin "*" --ctx-size 8192 --kv-type f16
+```
+
+### Endpoints
+
+| Method & Path | Auth | Description |
+| :--- | :--- | :--- |
+| `OPTIONS *` | Bypassed | Immediate `204 No Content` CORS preflight (`Access-Control-Max-Age: 86400`) |
+| `GET /health` | Optional | Returns `{"status":"ok","backend":"Vulkan0","pinned_layers":36,"total_layers":36}` |
+| `GET /v1/models` | Optional | Returns OpenAI-format model list |
+| `POST /v1/chat/completions` | Optional | ChatML multi-turn completions (`stream: true` SSE or non-streaming JSON) |
+
+### `curl` Examples
+
+**Non-streaming completion:**
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "onion-gguf",
+    "messages": [{"role": "user", "content": "Count from 1 to 5:"}],
+    "max_tokens": 32,
+    "temperature": 0.0
+  }'
+```
+
+**Streaming SSE completion:**
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "onion-gguf",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "stream": true,
+    "max_tokens": 64
+  }'
+```
+
+### Connecting Open WebUI, Chatbox, or Local LAN WebUIs
+1. Launch with `--host 0.0.0.0 --port 8080 --cors-origin "*"` (or restrict `--cors-origin http://localhost:5173`).
+2. Set the OpenAI API Base URL in your client to `http://<server-ip>:8080/v1` and model name to `onion-gguf`.
+3. Every response—including `OPTIONS` (`204`), `200`, `401`, `404`, `429`, `500`, and `text/event-stream`—includes full CORS headers (`Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Cache-Control`).
+
+---
+
+## 5. KV Cache, RoPE & Prefix Reuse Internals
+
+- **Static Layer Pinning (`VramLayerCache`):** Layers `0..K-1` are loaded once into a dedicated `ggml_backend_buffer_t`. Layers `K..N-1` stream asynchronously through a 2-slot `PinnedHostPool` and 2-slot `VramRingBuffer`.
+- **Disk KV Offload (`--kv-offload-disk`):** Opens an immediately unlinked temporary file (`mkostemp` + `unlink`) in `--kv-offload-dir` with `O_DIRECT`, keeping only a 1-layer staging pair in VRAM (`2.12 MiB` for `Qwen2.5-3B` at `ctx=4096 q8_0`).
+- **Longest-Common-Prefix (LCP) Reuse:** `KvCache` tracks `cached_tokens_` across requests. On multi-turn chats, `match_prefix()` retains `0..P-1` (always evaluating at least 1 token for fresh logits), `truncate_to(P)` rewinds cleanly on edited messages, and `usage.prompt_tokens_details.cached_tokens` reports the reused token count.
+
+---
+
+## 6. Running the Test & Leak Audit Suite
+
+```bash
+ctest --test-dir build --output-on-failure -V
+```
+
+All 5 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`) verify functional correctness plus `/proc/self/fd` file-descriptor balance and `mallinfo2()` steady-state heap balance (`0` leaks).
