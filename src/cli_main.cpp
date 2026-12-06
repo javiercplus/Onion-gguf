@@ -168,7 +168,8 @@ void print_usage(const char* argv0) {
               << "  --chat                   Wrap prompt in ChatML (<|im_start|>user...)\n"
               << "  --no-chat                Disable auto ChatML even if chat_template exists\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
-              << "  --cpu                    Force CPU backend\n"
+              << "  --backend <mode>         Backend selection: auto|cuda|vulkan|cpu (default: auto)\n"
+              << "  --cpu                    Force CPU backend (alias for --backend cpu)\n"
               << "  --benchmark              Print detailed benchmark summary\n"
               << "  --synthetic-moe          Generate & benchmark a synthetic Qwen MoE GGUF\n"
               << "  --synthetic-dense        Generate & benchmark a synthetic dense GGUF\n"
@@ -255,7 +256,25 @@ int main(int argc, char** argv) {
                 no_chat_flag = true;
             } else if (arg == "--gpu-device") {
                 cfg.gpu_device = std::stoi(next_arg("--gpu-device"));
+            } else if (arg == "--backend") {
+                const std::string b = next_arg("--backend");
+                if (b == "auto") {
+                    cfg.backend = onion_gguf::BackendPreference::Auto;
+                    cfg.use_gpu = true;
+                } else if (b == "cuda") {
+                    cfg.backend = onion_gguf::BackendPreference::Cuda;
+                    cfg.use_gpu = true;
+                } else if (b == "vulkan") {
+                    cfg.backend = onion_gguf::BackendPreference::Vulkan;
+                    cfg.use_gpu = true;
+                } else if (b == "cpu") {
+                    cfg.backend = onion_gguf::BackendPreference::Cpu;
+                    cfg.use_gpu = false;
+                } else {
+                    throw std::invalid_argument("Unsupported --backend: " + b + " (expected auto|cuda|vulkan|cpu)");
+                }
             } else if (arg == "--cpu") {
+                cfg.backend = onion_gguf::BackendPreference::Cpu;
                 cfg.use_gpu = false;
             } else if (arg == "--benchmark") {
                 benchmark = true;
@@ -295,12 +314,14 @@ int main(int argc, char** argv) {
                   << "Arch       : " << hp.arch << " (layers=" << hp.n_layers
                   << ", embd=" << hp.n_embd << ", ff=" << hp.n_ff
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
-                  << "Backend    : " << pipeline.backend_name() << "\n"
+                  << "Backend    : " << pipeline.backend_device_info() << "\n"
                   << "I/O Engine : " << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
-                  << " (O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
+                  << " (O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF")
+                  << ", PinnedDMA=" << (pipeline.is_host_dma_pinned() ? "ON" : "OFF") << ")\n"
                   << "Pinned     : " << pipeline.pinned_layers() << " / " << hp.n_layers << " layers in VRAM\n"
                   << "KV Cache   : ctx=" << pipeline.ctx_size()
                   << ", type=" << ggml_type_name(cfg.kv_type)
+                  << (pipeline.is_q8_kv_fast_path() ? " (native CUDA)" : "")
                   << ", offload=" << (cfg.kv_offload_nvme ? "Disk" : "VRAM")
                   << " (" << std::fixed << std::setprecision(2)
                   << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB)\n"

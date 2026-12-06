@@ -86,6 +86,7 @@ public:
     [[nodiscard]] uint8_t* slot_data(size_t slot_idx) noexcept { return slots_[slot_idx].buffer.data(); }
     [[nodiscard]] size_t slot_capacity() const noexcept { return slot_capacity_; }
     [[nodiscard]] size_t num_slots() const noexcept { return slots_.size(); }
+    [[nodiscard]] bool all_pinned() const noexcept;
 
 private:
     struct Slot {

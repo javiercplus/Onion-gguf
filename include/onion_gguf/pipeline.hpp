@@ -42,6 +42,13 @@ struct TelemetryReport {
     double moe_io_savings_pct = 0.0;
 };
 
+enum class BackendPreference {
+    Auto = 0,
+    Cuda,
+    Vulkan,
+    Cpu,
+};
+
 struct PipelineConfig {
     std::string model_path;
     size_t vram_budget_mb = 3500;
@@ -51,6 +58,7 @@ struct PipelineConfig {
     std::string kv_offload_dir = "/tmp";
     bool use_gpu = true;
     int gpu_device = 0;
+    BackendPreference backend = BackendPreference::Auto;
 };
 
 /**
@@ -85,6 +93,12 @@ public:
     [[nodiscard]] const char* backend_name() const noexcept {
         return ggml_backend_name(compute_backend_.get());
     }
+    [[nodiscard]] std::string backend_device_info() const;
+    [[nodiscard]] bool is_cuda_backend() const noexcept { return is_cuda_; }
+    [[nodiscard]] bool is_host_dma_pinned() const noexcept { return host_pool_.all_pinned(); }
+    [[nodiscard]] bool is_q8_kv_fast_path() const noexcept {
+        return is_cuda_ && kv_cache_.kv_type() == GGML_TYPE_Q8_0;
+    }
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
@@ -115,6 +129,8 @@ private:
 
     ggml_backend_ptr compute_backend_;
     ggml_backend_ptr transfer_backend_;
+    bool is_cuda_ = false;
+    int gpu_device_ = 0;
     GgufIndex index_;
     IoUringReader reader_;
     PinnedHostPool host_pool_;

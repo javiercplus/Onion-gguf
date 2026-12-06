@@ -1,7 +1,7 @@
 #include "onion_gguf/memory_pool.hpp"
 
-#if defined(ONION_GGUF_USE_CUDA)
-#include "ggml-cuda.h"
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+#include <cuda_runtime.h>
 #endif
 
 #include <cstdlib>
@@ -21,8 +21,15 @@ AlignedHostBuffer::AlignedHostBuffer(size_t capacity_bytes, bool register_cuda) 
     capacity_ = aligned_cap;
 
     if (register_cuda) {
-#if defined(ONION_GGUF_USE_CUDA)
-        cuda_registered_ = ggml_backend_cuda_register_host_buffer(ptr_, capacity_);
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+        const cudaError_t err = cudaHostRegister(ptr_, capacity_, cudaHostRegisterDefault);
+        if (err == cudaSuccess) {
+            cuda_registered_ = true;
+        } else {
+            // Non-fatal: clear CUDA sticky error and fall back to pageable aligned buffer
+            (void)cudaGetLastError();
+            cuda_registered_ = false;
+        }
 #else
         (void)register_cuda;
 #endif
@@ -51,8 +58,10 @@ AlignedHostBuffer& AlignedHostBuffer::operator=(AlignedHostBuffer&& other) noexc
 void AlignedHostBuffer::release() noexcept {
     if (ptr_ != nullptr) {
         if (cuda_registered_) {
-#if defined(ONION_GGUF_USE_CUDA)
-            ggml_backend_cuda_unregister_host_buffer(ptr_);
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+            if (cudaHostUnregister(ptr_) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
 #endif
             cuda_registered_ = false;
         }
@@ -128,6 +137,18 @@ void PinnedHostPool::reset_all() {
         s.state = SlotState::FREE;
         s.meta = SlotMetadata{};
     }
+}
+
+bool PinnedHostPool::all_pinned() const noexcept {
+    if (slots_.empty()) {
+        return false;
+    }
+    for (const auto& s : slots_) {
+        if (!s.buffer.is_pinned()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace onion_gguf

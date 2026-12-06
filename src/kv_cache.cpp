@@ -1,5 +1,9 @@
 #include "onion_gguf/kv_cache.hpp"
 
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+#include "ggml-cuda.h"
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -154,7 +158,11 @@ KvCache::KvCache(ggml_backend_t backend,
             throw std::runtime_error(std::string("KvCache: ftruncate failed: ") + std::strerror(errno));
         }
 
-        bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, false);
+        bool pin_bounce = false;
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+        pin_bounce = (backend != nullptr && ggml_backend_is_cuda(backend));
+#endif
+        bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, pin_bounce);
         std::memset(bounce_buf_.data(), 0, bounce_buf_.capacity());
     }
 }

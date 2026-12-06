@@ -3,16 +3,17 @@
 #include "onion_gguf/raii.hpp"
 
 #include "ggml-cpu.h"
-#if defined(ONION_GGUF_USE_CUDA)
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
 #include "ggml-cuda.h"
 #endif
-#if defined(ONION_GGUF_USE_VULKAN)
+#if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
 #include "ggml-vulkan.h"
 #endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -84,6 +85,29 @@ struct AttentionResult {
     ggml_tensor* v_write  = nullptr;
 };
 
+bool backend_is_cuda(ggml_backend_t backend) noexcept {
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+    return backend != nullptr && ggml_backend_is_cuda(backend);
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+bool cuda_fattn_head_dim_supported(int64_t head_dim) noexcept {
+    switch (head_dim) {
+        case 64:
+        case 80:
+        case 96:
+        case 112:
+        case 128:
+        case 256:
+            return true;
+        default:
+            return false;
+    }
+}
+
 AttentionResult build_gqa_attention(ggml_context* ctx,
                                     const ModelHyperparams& hparams,
                                     const LayerTensorView& weights,
@@ -92,7 +116,8 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
                                     ggml_tensor* pos_tensor,
                                     int32_t pos,
                                     ggml_tensor* k_cache,
-                                    ggml_tensor* v_cache) {
+                                    ggml_tensor* v_cache,
+                                    bool is_cuda) {
     ggml_tensor* wq = weights.get(prefix + "attn_q.weight");
     ggml_tensor* wk = weights.get(prefix + "attn_k.weight");
     ggml_tensor* wv = weights.get(prefix + "attn_v.weight");
@@ -152,25 +177,45 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
 
     const int64_t n_kv = static_cast<int64_t>(pos) + 1;
     const size_t head_bytes = ggml_row_size(k_cache->type, head_dim);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     ggml_tensor* q_perm = ggml_permute(ctx, q_rope, 0, 2, 1, 3);  // [head_dim, 1, n_head]
     ggml_tensor* k_view = ggml_view_3d(ctx, k_cache, head_dim, n_head_kv, n_kv, head_bytes, k_cache->nb[1], 0);
-    ggml_tensor* k_cast = (k_view->type == GGML_TYPE_F32 || k_view->type == GGML_TYPE_F16)
-                              ? k_view
-                              : ggml_cast(ctx, k_view, GGML_TYPE_F32);
-    ggml_tensor* k_perm = ggml_permute(ctx, k_cast, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
-
-    ggml_tensor* kq_raw = ggml_mul_mat(ctx, k_perm, q_perm);      // [n_kv, 1, n_head]
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    ggml_tensor* kq = ggml_soft_max_ext(ctx, kq_raw, nullptr, scale, 0.0f);
-
     ggml_tensor* v_view = ggml_view_3d(ctx, v_cache, head_dim, n_head_kv, n_kv, head_bytes, v_cache->nb[1], 0);
-    ggml_tensor* v_cast = (v_view->type == GGML_TYPE_F32 || v_view->type == GGML_TYPE_F16)
-                              ? v_view
-                              : ggml_cast(ctx, v_view, GGML_TYPE_F32);
-    ggml_tensor* v_t = ggml_cont(ctx, ggml_permute(ctx, v_cast, 1, 2, 0, 3));  // [n_kv, head_dim, n_head_kv]
 
-    ggml_tensor* attn_ctx  = ggml_mul_mat(ctx, v_t, kq);          // [head_dim, 1, n_head]
+    ggml_tensor* attn_ctx = nullptr;
+    const bool use_cuda_flash_attn =
+        is_cuda &&
+        (k_view->type == GGML_TYPE_Q8_0 || k_view->type == GGML_TYPE_F16) &&
+        (v_view->type == GGML_TYPE_Q8_0 || v_view->type == GGML_TYPE_F16) &&
+        cuda_fattn_head_dim_supported(head_dim);
+
+    if (use_cuda_flash_attn) {
+        // Native CUDA FlashAttention fast-path: keeps K and V in native Q8_0/F16
+        // without F32 upcast or V transpose (Turing sm_75 vec/Tensor Core kernels).
+        ggml_tensor* k_perm = ggml_permute(ctx, k_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
+        ggml_tensor* v_perm = ggml_permute(ctx, v_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
+        attn_ctx = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, nullptr, scale, 0.0f, 0.0f);
+    } else {
+        // On CUDA with non-FA head_dim (e.g. head_dim=32 in synthetic models),
+        // keep K in native Q8_0 inside ggml_mul_mat when head_dim % QK8_0 == 0.
+        const bool k_native = (k_view->type == GGML_TYPE_F32 || k_view->type == GGML_TYPE_F16) ||
+                              (is_cuda && k_view->type == GGML_TYPE_Q8_0 &&
+                               (head_dim % ggml_blck_size(GGML_TYPE_Q8_0) == 0));
+        ggml_tensor* k_cast = k_native ? k_view : ggml_cast(ctx, k_view, GGML_TYPE_F32);
+        ggml_tensor* k_perm = ggml_permute(ctx, k_cast, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
+
+        ggml_tensor* kq_raw = ggml_mul_mat(ctx, k_perm, q_perm);      // [n_kv, 1, n_head]
+        ggml_tensor* kq = ggml_soft_max_ext(ctx, kq_raw, nullptr, scale, 0.0f);
+
+        ggml_tensor* v_cast = (v_view->type == GGML_TYPE_F32 || v_view->type == GGML_TYPE_F16)
+                                  ? v_view
+                                  : ggml_cast(ctx, v_view, GGML_TYPE_F32);
+        ggml_tensor* v_t = ggml_cont(ctx, ggml_permute(ctx, v_cast, 1, 2, 0, 3));  // [n_kv, head_dim, n_head_kv]
+
+        attn_ctx = ggml_mul_mat(ctx, v_t, kq);                        // [head_dim, 1, n_head]
+    }
+
     ggml_tensor* attn_flat = ggml_reshape_1d(ctx, attn_ctx, q_dim);
     ggml_tensor* attn_out  = ggml_mul_mat(ctx, wo, attn_flat);
 
@@ -180,8 +225,45 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
 }  // namespace
 
 ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& config) {
-    if (config.use_gpu) {
-#if defined(ONION_GGUF_USE_CUDA)
+    const BackendPreference pref =
+        config.use_gpu ? config.backend : BackendPreference::Cpu;
+
+    if (pref == BackendPreference::Cuda) {
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+        if (ggml_backend_cuda_get_device_count() > 0) {
+            ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
+            if (ptr) {
+                return ptr;
+            }
+        }
+        throw std::runtime_error(
+            "DoubleBufferedPipeline: --backend cuda requested, but failed to initialize CUDA device " +
+            std::to_string(config.gpu_device));
+#else
+        throw std::runtime_error(
+            "DoubleBufferedPipeline: --backend cuda requested, but built without ONION_GGUF_CUDA=ON");
+#endif
+    }
+
+    if (pref == BackendPreference::Vulkan) {
+#if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
+        if (ggml_backend_vk_get_device_count() > 0) {
+            ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
+            if (ptr) {
+                return ptr;
+            }
+        }
+        throw std::runtime_error(
+            "DoubleBufferedPipeline: --backend vulkan requested, but failed to initialize Vulkan device " +
+            std::to_string(config.gpu_device));
+#else
+        throw std::runtime_error(
+            "DoubleBufferedPipeline: --backend vulkan requested, but built without ONION_GGUF_VULKAN=ON");
+#endif
+    }
+
+    if (pref == BackendPreference::Auto) {
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
         if (ggml_backend_cuda_get_device_count() > 0) {
             ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
             if (ptr) {
@@ -189,7 +271,7 @@ ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& co
             }
         }
 #endif
-#if defined(ONION_GGUF_USE_VULKAN)
+#if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
         if (ggml_backend_vk_get_device_count() > 0) {
             ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
             if (ptr) {
@@ -198,6 +280,7 @@ ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& co
         }
 #endif
     }
+
     ggml_backend_ptr cpu(ggml_backend_cpu_init());
     if (!cpu) {
         throw std::runtime_error("DoubleBufferedPipeline: failed to initialize ggml CPU backend");
@@ -205,12 +288,49 @@ ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& co
     return cpu;
 }
 
+std::string DoubleBufferedPipeline::backend_device_info() const {
+    const std::string name = backend_name();
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+    if (is_cuda_) {
+        char desc[256] = {};
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ggml_backend_cuda_get_device_description(gpu_device_, desc, sizeof(desc));
+        ggml_backend_cuda_get_device_memory(gpu_device_, &free_bytes, &total_bytes);
+        char buf[384];
+        std::snprintf(buf, sizeof(buf), "%s — %s (%.0f / %.0f MiB VRAM free)",
+                      name.c_str(), desc,
+                      static_cast<double>(free_bytes) / (1024.0 * 1024.0),
+                      static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+        return std::string(buf);
+    }
+#endif
+#if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
+    if (compute_backend_ && ggml_backend_is_vk(compute_backend_.get())) {
+        char desc[256] = {};
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ggml_backend_vk_get_device_description(gpu_device_, desc, sizeof(desc));
+        ggml_backend_vk_get_device_memory(gpu_device_, &free_bytes, &total_bytes);
+        char buf[384];
+        std::snprintf(buf, sizeof(buf), "%s — %s (%.0f / %.0f MiB VRAM free)",
+                      name.c_str(), desc,
+                      static_cast<double>(free_bytes) / (1024.0 * 1024.0),
+                      static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+        return std::string(buf);
+    }
+#endif
+    return name;
+}
+
 DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     : compute_backend_(create_backend(config))
+    , is_cuda_(backend_is_cuda(compute_backend_.get()))
+    , gpu_device_(config.gpu_device)
     , index_(GgufIndex::load(config.model_path,
                              std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), 32)))
     , reader_(config.model_path, 64)
-    , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), config.use_gpu)
+    , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), is_cuda_)
     , vram_ring_(compute_backend_.get(), 2, std::max<size_t>(index_.max_layer_vram_bytes(), 4096))
     , kv_cache_(compute_backend_.get(),
                 index_.hparams().n_layers,
@@ -220,7 +340,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                 config.kv_offload_nvme,
                 config.kv_offload_dir)
     , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
-                        ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), config.use_gpu)
+                        ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), is_cuda_)
                         : AlignedHostBuffer())
     , moe_vram_buf_(compute_backend_.get(),
                     index_.max_moe_active_vram_bytes() > 0 ? 1 : 0,
@@ -468,7 +588,7 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
 
     const AttentionResult attn = build_gqa_attention(
         ctx.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-        kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx));
+        kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx), is_cuda_);
     ggml_tensor* h = ggml_add(ctx.get(), x, attn.attn_out);
 
     ggml_tensor* ffn_in = ggml_rms_norm(ctx.get(), h, eps);
@@ -541,7 +661,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
         const AttentionResult attn = build_gqa_attention(
             ctx.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-            kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx));
+            kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx), is_cuda_);
         ggml_tensor* h        = ggml_add(ctx.get(), x, attn.attn_out);
         ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);
