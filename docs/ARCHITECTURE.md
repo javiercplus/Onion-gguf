@@ -4,8 +4,11 @@
 
 ```mermaid
 flowchart TD
-    CLI["onion-gguf-cli (src/cli_main.cpp)"] --> PIPE["DoubleBufferedPipeline (pipeline.hpp)"]
+    CLI["onion-gguf-cli / onion-gguf-server (src/cli_main.cpp)"] --> SRV["HttpServer (http_server.hpp)"]
+    CLI --> PIPE["DoubleBufferedPipeline (pipeline.hpp)"]
     CLI --> TOK["GgufTokenizer & Sampler (tokenizer.hpp)"]
+    SRV --> PIPE
+    SRV --> TOK
 
     PIPE --> PARSER["GgufIndex / MoeExpertTable (gguf_parser.hpp)"]
     PIPE --> IO["IoUringReader (io_uring_reader.hpp)"]
@@ -97,3 +100,4 @@ sequenceDiagram
 | Resident, pinned, ring, and KV VRAM buffers | `ggml_backend_buffer_ptr`, `ggml_context_ptr`, `ggml_backend_event_ptr` | Deterministic RAII destruction via `ggml-cpp.h` smart pointers. |
 | Per-step compute graphs & scratch | Scope-local `ggml_context_ptr` + `ggml_gallocr_ptr` | Graph metadata freed at scope exit; scratch reused. |
 | Background prefetch worker | `DoubleBufferedPipeline::io_thread_` | Declared last; stopped, woken, and joined in `~DoubleBufferedPipeline()`. |
+| HTTP/1.1 + SSE server sockets & loop | `HttpServer` (`UniqueFd`, `std::jthread`) | `listen_fd_`, `wakeup_fd_`, and per-client `UniqueFd` closed deterministically; `accept_thread_` joined in `stop()`. |

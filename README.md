@@ -42,6 +42,21 @@ Low-VRAM `Q8_0` KV cache + NVMe offload mode:
   --vram-budget 3500 --kv-type q8_0 --kv-offload-nvme --chat -n 32 --greedy
 ```
 
+## OpenAI-Compatible HTTP Server Mode (`--serve` / `onion-gguf-server`)
+
+Load the model, pin static VRAM layers, and initialize `io_uring` **once** at startup:
+
+```bash
+./build/onion-gguf-cli --serve \
+  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  --vram-budget 6500 --host 127.0.0.1 --port 8080
+```
+
+Endpoints:
+- `GET /health` — backend status, pinned layer count, and total layers
+- `GET /v1/models` — OpenAI-compatible model list
+- `POST /v1/chat/completions` — ChatML multi-turn completions (`stream: true` SSE and non-streaming JSON, optional `--api-key` Bearer auth)
+
 ## Verified Hardware Results (`AMD Radeon RX 580`, `Vulkan0`, `io_uring` + `O_DIRECT=ON`)
 
 | Configuration | Pinned Layers | KV Cache VRAM | Total VRAM | Throughput |
