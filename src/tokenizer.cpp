@@ -198,7 +198,22 @@ GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
         tok.add_bos_ = gguf_get_val_bool(ctx.get(), add_bos_key);
     }
 
+    tok.has_chat_template_ = (gguf_find_key(ctx.get(), "tokenizer.chat_template") >= 0);
+
+    if (tok.eos_id_ >= 0) {
+        tok.stop_token_ids_.insert(tok.eos_id_);
+    }
+    for (const char* stop_str : {"<|im_end|>", "<|eot_id|>", "<|endoftext|>"}) {
+        if (const auto it = tok.token_to_id_.find(stop_str); it != tok.token_to_id_.end()) {
+            tok.stop_token_ids_.insert(it->second);
+        }
+    }
+
     return tok;
+}
+
+bool GgufTokenizer::is_stop_token(int32_t id) const noexcept {
+    return stop_token_ids_.find(id) != stop_token_ids_.end();
 }
 
 bool GgufTokenizer::is_special(int32_t id) const noexcept {

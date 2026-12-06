@@ -147,6 +147,8 @@ void print_usage(const char* argv0) {
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
               << "  --top-p <float>          Top-p nucleus sampling (default: 0.9)\n"
               << "  --greedy                 Force greedy argmax decoding (temp=0)\n"
+              << "  --chat                   Wrap prompt in ChatML (<|im_start|>user...)\n"
+              << "  --no-chat                Disable auto ChatML even if chat_template exists\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
               << "  --cpu                    Force CPU backend\n"
               << "  --benchmark              Print detailed benchmark summary\n"
@@ -166,6 +168,8 @@ int main(int argc, char** argv) {
         bool benchmark = false;
         bool synth_moe = false;
         bool synth_dense = false;
+        bool chat_flag = false;
+        bool no_chat_flag = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -201,6 +205,10 @@ int main(int argc, char** argv) {
                 samp_cfg.top_p = std::stof(next_arg("--top-p"));
             } else if (arg == "--greedy") {
                 samp_cfg.greedy = true;
+            } else if (arg == "--chat") {
+                chat_flag = true;
+            } else if (arg == "--no-chat") {
+                no_chat_flag = true;
             } else if (arg == "--gpu-device") {
                 cfg.gpu_device = std::stoi(next_arg("--gpu-device"));
             } else if (arg == "--cpu") {
@@ -266,11 +274,15 @@ int main(int argc, char** argv) {
         int32_t next_tok = 0;
 
         if (!tokenizer.empty()) {
-            std::vector<int32_t> prompt_ids = tokenizer.encode(prompt);
+            const bool use_chat = chat_flag || (!no_chat_flag && tokenizer.has_chat_template());
+            const std::string effective_prompt =
+                use_chat ? ("<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n") : prompt;
+            std::vector<int32_t> prompt_ids = tokenizer.encode(effective_prompt, true);
             if (prompt_ids.empty()) {
                 prompt_ids.push_back(tokenizer.bos_id() >= 0 ? tokenizer.bos_id() : 0);
             }
-            std::cout << "[Prefill " << prompt_ids.size() << " prompt tokens]\n";
+            std::cout << "[Prefill " << prompt_ids.size() << " prompt tokens"
+                      << (use_chat ? ", ChatML=ON" : "") << "]\n";
             for (size_t i = 0; i < prompt_ids.size(); ++i) {
                 gguf_stream::TelemetryReport rep;
                 pipeline.run_token_step(prompt_ids[i], pos++, logits, rep);
@@ -283,9 +295,11 @@ int main(int argc, char** argv) {
                 ++steps_run;
             }
             next_tok = sampler.sample(logits);
-            std::cout << prompt;
+            if (!use_chat) {
+                std::cout << prompt;
+            }
             for (int step = 0; step < n_predict; ++step) {
-                if (next_tok == tokenizer.eos_id()) {
+                if (tokenizer.is_stop_token(next_tok)) {
                     break;
                 }
                 std::cout << tokenizer.decode_token(next_tok, true) << std::flush;

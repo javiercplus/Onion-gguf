@@ -4,6 +4,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace gguf_stream {
@@ -42,7 +43,9 @@ public:
     [[nodiscard]] int32_t eos_id() const noexcept { return eos_id_; }
     [[nodiscard]] int32_t pad_id() const noexcept { return pad_id_; }
     [[nodiscard]] bool add_bos() const noexcept { return add_bos_; }
+    [[nodiscard]] bool has_chat_template() const noexcept { return has_chat_template_; }
     [[nodiscard]] bool is_special(int32_t id) const noexcept;
+    [[nodiscard]] bool is_stop_token(int32_t id) const noexcept;
 
     [[nodiscard]] std::vector<int32_t> encode(const std::string& text, bool allow_special = true) const;
     [[nodiscard]] std::string decode_token(int32_t id, bool skip_special = true) const;
@@ -56,11 +59,13 @@ private:
     std::unordered_map<std::string, int32_t> token_to_id_;
     std::unordered_map<std::string, int> merge_ranks_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
+    std::unordered_set<int32_t> stop_token_ids_;
 
     int32_t bos_id_ = -1;
     int32_t eos_id_ = -1;
     int32_t pad_id_ = -1;
     bool add_bos_ = false;
+    bool has_chat_template_ = false;
 };
 
 }  // namespace gguf_stream
