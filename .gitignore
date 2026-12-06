@@ -3,3 +3,4 @@ build/
 *.tmp
 compile_commands.json
 .cache/
+graphify-out/

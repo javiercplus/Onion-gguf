@@ -1,0 +1,11 @@
+build/
+third_party/
+.git/
+.cache/
+graphify-out/
+docs/
+*.gguf
+*.tmp
+*.txt
+*.md
+compile_commands.json
