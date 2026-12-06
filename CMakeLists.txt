@@ -91,6 +91,11 @@ target_link_libraries(test_phase3_moe PRIVATE gguf_stream)
 target_compile_options(test_phase3_moe PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase3_moe COMMAND test_phase3_moe)
 
+add_executable(test_phase5_generation tests/test_phase5_generation.cpp)
+target_link_libraries(test_phase5_generation PRIVATE gguf_stream)
+target_compile_options(test_phase5_generation PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase5_generation COMMAND test_phase5_generation)
+
 add_executable(gguf-stream-cli src/cli_main.cpp)
 target_link_libraries(gguf-stream-cli PRIVATE gguf_stream)
 target_compile_options(gguf-stream-cli PRIVATE -Wall -Wextra -Wpedantic)
