@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <iostream>
 #include <netdb.h>
 #include <poll.h>
 #include <sstream>
@@ -706,7 +707,20 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     const int64_t created_ts = unix_timestamp_now();
 
     std::lock_guard<std::mutex> lock(inference_mtx_);
-    pipeline_.reset_kv_cache();
+    size_t cached_prefix = 0;
+    if (cfg_.prefix_cache) {
+        cached_prefix = pipeline_.match_kv_prefix(prompt_ids);
+        if (cached_prefix > 0) {
+            pipeline_.truncate_kv_cache(cached_prefix);
+        } else {
+            pipeline_.reset_kv_cache();
+        }
+    } else {
+        pipeline_.reset_kv_cache();
+    }
+    const size_t eval_tokens = prompt_ids.size() - cached_prefix;
+    std::cout << "[Prefill " << eval_tokens << "/" << prompt_ids.size()
+              << " prompt tokens, " << cached_prefix << " cached]\n" << std::flush;
 
     auto emit_sse_chunk = [&](std::string_view delta_json, const char* finish_reason) -> bool {
         std::string payload = "data: {\"id\":\"" + cmpl_id +
@@ -738,9 +752,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
 
     std::vector<float> logits;
     TelemetryReport rep;
-    int32_t pos = 0;
+    int32_t pos = static_cast<int32_t>(cached_prefix);
 
-    for (size_t i = 0; i < prompt_ids.size() && client_alive; ++i) {
+    for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
         if (!running_.load(std::memory_order_acquire)) {
             client_alive = false;
             break;
@@ -818,6 +832,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
         json_escape(generated_text) + "\"},\"finish_reason\":\"" + finish_reason +
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
         ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";
     send_json_response(fd, 200, "OK", json);

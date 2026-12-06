@@ -20,6 +20,7 @@ struct ServerConfig {
     std::string api_key;
     std::string model_id = "onion-gguf";
     std::string cors_origin = "*";
+    bool prefix_cache = true;
     int backlog = 16;
 };
 

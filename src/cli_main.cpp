@@ -154,6 +154,7 @@ void print_usage(const char* argv0) {
               << "  --port <port>            Server listen port (default: 8080)\n"
               << "  --api-key <key>          Optional Bearer token required on /v1/*\n"
               << "  --cors-origin <origin>   CORS Access-Control-Allow-Origin (default: *)\n"
+              << "  --no-prefix-cache        Disable longest-common-prefix KV caching in server\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
@@ -223,6 +224,8 @@ int main(int argc, char** argv) {
                 srv_cfg.api_key = next_arg("--api-key");
             } else if (arg == "--cors-origin") {
                 srv_cfg.cors_origin = next_arg("--cors-origin");
+            } else if (arg == "--no-prefix-cache") {
+                srv_cfg.prefix_cache = false;
             } else if (arg == "--vram-budget") {
                 cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
             } else if (arg == "--ctx-size") {
