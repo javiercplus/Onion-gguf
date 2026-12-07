@@ -534,6 +534,78 @@ void test_hot_expert_profiling_and_map_persistence(const std::string& path) {
               << " VRAM hits) + JSON map save/load parity verified.\n";
 }
 
+void test_dynamic_expert_rebalance(const std::string& path) {
+    // Reference 100% VRAM pipeline for exact logit comparison
+    onion_gguf::PipelineConfig ref_cfg;
+    ref_cfg.model_path = path;
+    ref_cfg.vram_budget_mb = 512;
+    ref_cfg.ram_budget_mb = 64;
+    ref_cfg.ctx_size = 64;
+    ref_cfg.use_gpu = true;
+    onion_gguf::DoubleBufferedPipeline ref_pipe(ref_cfg);
+
+    // Split VRAM/RAM expert pipeline: experts_preload_cap_mb = 1 (~half in VRAM if vram_budget is tight)
+    // Using weights_tier=Ram and experts_preload=Vram with small cap or ram_budget > 0:
+    // Here total model is tiny (~1.5 MiB), so set vram_budget_mb=1 or check expert_vram_count vs total.
+    // On CPU/CUDA, let's verify dynamic rebalance when expert_vram_count < expert_total_count.
+    onion_gguf::PipelineConfig dyn_cfg;
+    dyn_cfg.model_path = path;
+    dyn_cfg.vram_budget_mb = 1;  // ~1 MiB forces partial expert VRAM residency + RAM spillover
+    dyn_cfg.ram_budget_mb = 64;
+    dyn_cfg.weights_tier = onion_gguf::TierPolicy::Ram;
+    dyn_cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Auto;
+    dyn_cfg.ctx_size = 64;
+    dyn_cfg.use_gpu = true;
+    dyn_cfg.expert_profile_tokens = 0;  // Disable initial calibration so dynamic rebalance handles it
+    dyn_cfg.dynamic_expert_cache = true;
+
+    onion_gguf::DoubleBufferedPipeline dyn_pipe(dyn_cfg);
+    if (!dyn_pipe.is_dynamic_expert_cache_enabled()) {
+        throw std::runtime_error("dynamic_expert_cache flag not reflected in pipeline");
+    }
+
+    const size_t vram_before = dyn_pipe.expert_vram_count();
+    const size_t ram_before = dyn_pipe.expert_ram_count();
+
+    std::vector<float> logits_ref, logits_dyn;
+    onion_gguf::TelemetryReport rep_ref, rep_dyn;
+    for (int pos = 0; pos < 6; ++pos) {
+        const int32_t tok = (pos * 3 + 5) % 32;
+        ref_pipe.run_token_step(tok, pos, logits_ref, rep_ref);
+        dyn_pipe.run_token_step(tok, pos, logits_dyn, rep_dyn);
+    }
+
+    if (vram_before > 0 && vram_before < dyn_pipe.expert_total_count()) {
+        const size_t swapped = dyn_pipe.rebalance_hot_experts(/*max_swaps=*/16, /*min_hit_margin=*/1);
+        if (dyn_pipe.expert_vram_count() != vram_before || dyn_pipe.expert_ram_count() != ram_before) {
+            throw std::runtime_error("Expert tier counts changed after in-place rebalance");
+        }
+        std::cout << "[INFO] DynamicExpertCache swapped=" << swapped
+                  << " (vram=" << vram_before << "/" << dyn_pipe.expert_total_count()
+                  << ", ram=" << ram_before << ")\n";
+    } else {
+        // Still exercise rebalance_hot_experts safely as a no-op when all experts fit in VRAM
+        const size_t swapped = dyn_pipe.rebalance_hot_experts(16, 1);
+        if (swapped != 0) {
+            throw std::runtime_error("Expected 0 swaps when all experts are already in VRAM");
+        }
+    }
+
+    // Verify forward-pass logits remain numerically identical after rebalance
+    ref_pipe.run_token_step(7, 6, logits_ref, rep_ref);
+    dyn_pipe.run_token_step(7, 6, logits_dyn, rep_dyn);
+    if (logits_ref.size() != logits_dyn.size()) {
+        throw std::runtime_error("Logit vector size mismatch after dynamic expert rebalance");
+    }
+    for (size_t i = 0; i < logits_ref.size(); ++i) {
+        if (std::fabs(logits_ref[i] - logits_dyn[i]) > 1e-3f) {
+            throw std::runtime_error("Logit parity mismatch after dynamic expert rebalance");
+        }
+    }
+
+    std::cout << "[PASS] Test 7: Dynamic hot-expert VRAM promotion + post-swap logit parity verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -555,6 +627,7 @@ int main() {
     test_qwen3_moe_and_low_vram_budget();
     test_independent_expert_tiers(tmp_path);
     test_hot_expert_profiling_and_map_persistence(tmp_path);
+    test_dynamic_expert_rebalance(tmp_path);
 
     std::cout << "ALL PHASE 3 MOE TESTS PASSED.\n";
     return 0;

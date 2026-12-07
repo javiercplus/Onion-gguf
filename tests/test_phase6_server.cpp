@@ -896,6 +896,80 @@ void test_request_scheduler_and_concurrency(const std::string& path) {
     std::cout << "[PASS] Test 6: RequestScheduler FIFO concurrency, HTTP 429 rate-limit, /health metrics, and client-disconnect abort verified.\n";
 }
 
+void test_reasoning_format_and_harmony_streaming() {
+    // 1. Byte-by-byte split <think>...</think> under ReasoningFormat::DeepSeek
+    {
+        onion_gguf::AssistantStreamParser parser(/*tools_active=*/false, /*verbose=*/false,
+                                                 onion_gguf::ReasoningFormat::DeepSeek);
+        const std::string raw = "<think>step 1 < x\nstep 2</think>\nFinal answer.";
+        std::string got_reasoning;
+        std::string got_content;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            auto evs = parser.feed(std::string_view(raw.data() + i, 1));
+            for (const auto& ev : evs) {
+                if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) {
+                    got_reasoning += ev.text;
+                } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
+                    got_content += ev.text;
+                }
+            }
+        }
+        for (const auto& ev : parser.finish()) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) {
+                got_reasoning += ev.text;
+            } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
+                got_content += ev.text;
+            }
+        }
+        CHECK(got_reasoning == "step 1 < x\nstep 2");
+        CHECK(got_content == "Final answer.");
+        CHECK(got_reasoning.find("<think>") == std::string::npos);
+        CHECK(got_content.find("</think>") == std::string::npos);
+    }
+
+    // 2. Harmony channel markers split across chunks
+    {
+        onion_gguf::AssistantStreamParser parser(/*tools_active=*/false, /*verbose=*/false,
+                                                 onion_gguf::ReasoningFormat::DeepSeek);
+        const std::vector<std::string> chunks = {
+            "<|chan", "nel|>anal", "ysis<|mes", "sage|>checking", " AST<|end",
+            "|><|start|>assis", "tant<|channel|>fin", "al<|message|>int ", "main() {}"
+        };
+        std::string got_reasoning;
+        std::string got_content;
+        for (const auto& c : chunks) {
+            for (const auto& ev : parser.feed(c)) {
+                if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) {
+                    got_reasoning += ev.text;
+                } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
+                    got_content += ev.text;
+                }
+            }
+        }
+        for (const auto& ev : parser.finish()) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) {
+                got_reasoning += ev.text;
+            } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
+                got_content += ev.text;
+            }
+        }
+        CHECK(got_reasoning == "checking AST");
+        CHECK(got_content == "int main() {}");
+    }
+
+    // 3. ReasoningFormat::None preserves raw <think> tags in content
+    {
+        const std::string raw = "<think>raw thought</think>answer";
+        const auto parsed = onion_gguf::parse_assistant_output(
+            raw, /*tools_active=*/false, onion_gguf::ReasoningFormat::None);
+        CHECK(!parsed.has_reasoning);
+        CHECK(parsed.reasoning_content.empty());
+        CHECK(parsed.content == raw);
+    }
+
+    std::cout << "[PASS] Test 7: ReasoningFormat::DeepSeek vs None, split <think> tags, and Harmony channels verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -908,6 +982,7 @@ int main() {
     test_reasoning_and_tool_calling(tmp_path);
     test_multiturn_prefix_cache_and_zero_delay_stream(tmp_path);
     test_request_scheduler_and_concurrency(tmp_path);
+    test_reasoning_format_and_harmony_streaming();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

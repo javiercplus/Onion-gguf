@@ -425,6 +425,77 @@ void test_completions_endpoint_ram_kv_prefix_cache(const std::string& path) {
               << pipeline.backend_name() << " verified.\n";
 }
 
+void test_kv_snapshot_persistence_and_probe(const std::string& path) {
+    const size_t fds_before = count_open_fds();
+    const std::string kv_dir = "/tmp/onion_gguf_kv_persist_test";
+    std::filesystem::remove_all(kv_dir);
+
+    struct DirCleanup {
+        std::string dir;
+        ~DirCleanup() { std::filesystem::remove_all(dir); }
+    } cleanup{kv_dir};
+
+    // 1. Storage speed probe on /tmp
+    const double mbps = onion_gguf::probe_storage_read_mbps(kv_dir, 1024ULL * 1024ULL);
+    CHECK(mbps > 0.0);
+
+    // 2. Export real KvSnapshot from pipeline and persist to disk
+    onion_gguf::PipelineConfig cfg;
+    cfg.model_path = path;
+    cfg.ctx_size = 64;
+    cfg.kv_type = GGML_TYPE_Q8_0;
+    cfg.use_gpu = true;
+
+    const std::vector<int32_t> prefix = {1, 2, 3, 4, 5, 6};
+    const std::string model_key = "qwen2:4:64:q8_0";
+    onion_gguf::KvSnapshot snap_out;
+    std::vector<float> logits_ref;
+    {
+        onion_gguf::DoubleBufferedPipeline p1(cfg);
+        std::vector<float> tmp_logits;
+        onion_gguf::TelemetryReport rep;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            p1.run_token_step(prefix[i], static_cast<int32_t>(i), tmp_logits, rep);
+        }
+        snap_out = p1.export_kv_snapshot(prefix.size());
+        CHECK(snap_out.tokens == prefix);
+        p1.run_token_step(7, static_cast<int32_t>(prefix.size()), logits_ref, rep);
+    }
+
+    std::string saved_path;
+    CHECK(onion_gguf::save_kv_snapshot_file(kv_dir, snap_out, model_key, &saved_path));
+    CHECK(!saved_path.empty());
+
+    // 3. Mismatched model_key must fail hash validation cleanly
+    onion_gguf::KvSnapshot wrong_snap;
+    CHECK(!onion_gguf::load_kv_snapshot_file(kv_dir, "wrong_model_key", wrong_snap));
+
+    // 4. Restore into a fresh pipeline and verify identical next-token logits
+    onion_gguf::KvSnapshot snap_in;
+    CHECK(onion_gguf::load_kv_snapshot_file(kv_dir, model_key, snap_in));
+    CHECK(snap_in.tokens == snap_out.tokens);
+    CHECK(snap_in.k_data == snap_out.k_data);
+    CHECK(snap_in.v_data == snap_out.v_data);
+
+    {
+        onion_gguf::DoubleBufferedPipeline p2(cfg);
+        p2.import_kv_snapshot(snap_in, snap_in.tokens.size());
+        std::vector<float> logits_restored;
+        onion_gguf::TelemetryReport rep;
+        p2.run_token_step(7, static_cast<int32_t>(prefix.size()), logits_restored, rep);
+        CHECK(logits_restored.size() == logits_ref.size());
+        for (size_t i = 0; i < logits_ref.size(); ++i) {
+            CHECK(std::fabs(logits_ref[i] - logits_restored[i]) < 1e-4f);
+        }
+    }
+
+    const size_t fds_after = count_open_fds();
+    CHECK(fds_after == fds_before);
+    std::cout << "[PASS] Test 7: Persistent KV snapshot save/load (probe=" << std::fixed << std::setprecision(1)
+              << mbps << " MB/s), prefix-hash validation, and FD balance (" << fds_before << " -> " << fds_after
+              << ") verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -439,6 +510,7 @@ int main() {
     test_phase7_leak_audit(tmp_path);
     test_modern_sampler_and_chat_templates();
     test_completions_endpoint_ram_kv_prefix_cache(tmp_path);
+    test_kv_snapshot_persistence_and_probe(tmp_path);
 
     std::cout << "ALL PHASE 7 PREFIX CACHE TESTS PASSED.\n";
     return 0;

@@ -268,6 +268,116 @@ void test_speculative_greedy_identity_and_rollback(const std::string& target_pat
               << ", " << self_stats.avg_tokens_per_pass() << " tok/pass) verified.\n";
 }
 
+void test_prompt_lookup_ngram_parity(const std::string& target_path) {
+    // 1. PromptNgramIndex delayed-index unit test (no self-tail match, 4-gram > 3-gram preference)
+    {
+        const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30};
+        onion_gguf::PromptNgramIndex idx(prompt);
+        auto d = idx.draft(5);
+        // Trailing 3-gram {10, 20, 30} matches index 2 -> continuation is {40, 50, 60, 70, 80}
+        CHECK(d.size() == 5);
+        CHECK((d == std::vector<int32_t>{40, 50, 60, 70, 80}));
+
+        // Unique tail must yield empty draft (no self-match)
+        const std::vector<int32_t> unique_prompt = {1, 2, 3, 4, 5};
+        idx.reset(unique_prompt);
+        CHECK(idx.draft(5).empty());
+    }
+
+    // 2. Full speculative parity vs standard token-by-token decoding (both greedy & stochastic)
+    auto run_parity_check = [&](bool greedy) {
+        onion_gguf::PipelineConfig cfg;
+        cfg.model_path = target_path;
+        cfg.ctx_size = 128;
+        cfg.vram_budget_mb = 512;
+        cfg.ram_budget_mb = 64;
+        cfg.use_gpu = true;
+
+        onion_gguf::SamplingConfig scfg;
+        scfg.greedy = greedy;
+        scfg.temp = greedy ? 0.0f : 0.8f;
+        scfg.top_k = 8;
+        scfg.top_p = 0.95f;
+        scfg.seed = 12345ULL;
+
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        constexpr int kGen = 14;
+
+        // Baseline: standard token-by-token
+        std::vector<int32_t> baseline;
+        {
+            onion_gguf::DoubleBufferedPipeline pipe(cfg);
+            onion_gguf::Sampler sampler(scfg);
+            std::vector<float> logits;
+            onion_gguf::TelemetryReport rep;
+            int32_t pos = 0;
+            for (int32_t t : prompt) {
+                pipe.run_token_step(t, pos++, logits, rep);
+            }
+            int32_t tok = sampler.sample(logits);
+            for (int s = 0; s < kGen; ++s) {
+                baseline.push_back(tok);
+                if (s + 1 < kGen) {
+                    pipe.run_token_step(tok, pos++, logits, rep);
+                    tok = sampler.sample(logits);
+                }
+            }
+        }
+
+        // Speculative N-gram: seed prompt + a repeating 3-gram from baseline so both accept & reject paths run
+        std::vector<int32_t> spec_out;
+        onion_gguf::NgramSpecStats nstats;
+        {
+            onion_gguf::DoubleBufferedPipeline pipe(cfg);
+            onion_gguf::Sampler sampler(scfg);
+            std::vector<float> logits;
+            onion_gguf::TelemetryReport rep;
+            int32_t pos = 0;
+            for (int32_t t : prompt) {
+                pipe.run_token_step(t, pos++, logits, rep);
+            }
+            onion_gguf::PromptNgramIndex idx(prompt);
+            // Inject a known 3-gram from baseline[0..2] + fake suffix [99, 98, 97] earlier in index
+            // so we exercise verify_ngram_draft rejection + KV rollback as well as acceptance!
+            idx.reset(std::vector<int32_t>{baseline[0], baseline[1], baseline[2], baseline[3], 31, 30, 1, 2, 3, 4, 5, 6, 7, 8});
+
+            std::vector<int32_t> pending;
+            int32_t tok = sampler.sample(logits);
+            for (int s = 0; s < kGen; ++s) {
+                spec_out.push_back(tok);
+                if (s + 1 >= kGen) break;
+                if (!pending.empty()) {
+                    idx.append(tok);
+                    tok = pending.front();
+                    pending.erase(pending.begin());
+                } else {
+                    auto draft = idx.append_and_draft(tok, 5);
+                    if (!draft.empty()) {
+                        std::vector<int32_t> emitted;
+                        onion_gguf::verify_ngram_draft(pipe, sampler, tok, pos, draft, emitted, rep, &nstats);
+                        CHECK(pipe.kv_cached_token_count() == static_cast<size_t>(pos));
+                        tok = emitted[0];
+                        for (size_t k = 1; k < emitted.size(); ++k) {
+                            pending.push_back(emitted[k]);
+                        }
+                    } else {
+                        pipe.run_token_step(tok, pos++, logits, rep);
+                        tok = sampler.sample(logits);
+                    }
+                }
+            }
+        }
+
+        CHECK(spec_out == baseline);
+        CHECK(nstats.rounds > 0);
+        CHECK(nstats.accepted > 0);
+    };
+
+    run_parity_check(true);
+    run_parity_check(false);
+    std::cout << "[PASS] Test 5: Prompt Lookup N-gram speculative parity (greedy + stochastic + KV rollback) verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +393,7 @@ int main() {
 
     const size_t fds_before = count_open_fds();
     test_speculative_greedy_identity_and_rollback(target_path, draft_path);
+    test_prompt_lookup_ngram_parity(target_path);
     const size_t fds_after = count_open_fds();
     CHECK(fds_after == fds_before);
     std::cout << "[PASS] Test 4: Speculative FD balance (" << fds_before << " -> " << fds_after << ") verified.\n";
