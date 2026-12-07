@@ -52,9 +52,9 @@ struct StreamDeltaEvent {
  */
 class AssistantStreamParser {
 public:
-    explicit AssistantStreamParser(bool tools_active = false) noexcept
-        : tools_active_(tools_active) {}
-    explicit AssistantStreamParser(std::vector<std::string> allowed_tools);
+    explicit AssistantStreamParser(bool tools_active = false, bool verbose = false) noexcept
+        : tools_active_(tools_active), verbose_(verbose) {}
+    explicit AssistantStreamParser(std::vector<std::string> allowed_tools, bool verbose = false);
 
     std::vector<StreamDeltaEvent> feed(std::string_view chunk);
     std::vector<StreamDeltaEvent> finish();
@@ -66,6 +66,7 @@ private:
 
     enum class Mode { Content, Reasoning, ToolCall };
     bool tools_active_ = false;
+    bool verbose_ = false;
     std::unordered_set<std::string> allowed_tools_;
     Mode mode_ = Mode::Content;
     std::string buf_;
@@ -80,6 +81,8 @@ struct ServerConfig {
     std::string model_id = "onion-gguf";
     std::string cors_origin = "*";
     bool prefix_cache = true;
+    size_t kv_slots = 2;  // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
+    bool verbose = false;
     ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
     int backlog = 16;
 };
@@ -123,6 +126,9 @@ private:
     void handle_chat_completions(int fd, const HttpRequest& req);
     void handle_completions(int fd, const HttpRequest& req);
 
+    size_t prepare_prefix_cache(const std::vector<int32_t>& prompt_ids);
+    void save_active_prefix_slot();
+
     [[nodiscard]] std::string cors_headers() const;
     static bool send_all(int fd, std::string_view data) noexcept;
     void send_json_response(int fd, int status_code, std::string_view status_text, std::string_view json_body) const;
@@ -139,6 +145,7 @@ private:
     std::atomic<bool> running_{false};
     std::mutex inference_mtx_;
     std::vector<int32_t> cached_prompt_tokens_;
+    std::vector<KvSnapshot> prefix_slots_;
     std::jthread accept_thread_;
 };
 

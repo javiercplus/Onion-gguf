@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <netdb.h>
 #include <poll.h>
@@ -440,8 +441,8 @@ size_t find_balanced_json_end(std::string_view s) noexcept {
 
 }  // namespace
 
-AssistantStreamParser::AssistantStreamParser(std::vector<std::string> allowed_tools)
-    : tools_active_(!allowed_tools.empty()) {
+AssistantStreamParser::AssistantStreamParser(std::vector<std::string> allowed_tools, bool verbose)
+    : tools_active_(!allowed_tools.empty()), verbose_(verbose) {
     for (auto& name : allowed_tools) {
         if (!name.empty()) {
             allowed_tools_.insert(std::move(name));
@@ -513,6 +514,9 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 if (buf_.starts_with(kThinkOpen)) {
                     buf_.erase(0, kThinkOpen.size());
                     mode_ = Mode::Reasoning;
+                    if (verbose_) {
+                        std::cerr << "[State -> REASONING]\n" << std::flush;
+                    }
                     continue;
                 }
                 if (buf_.starts_with(kToolOpen)) {
@@ -548,13 +552,21 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 ToolCall tc;
                 if (try_parse_tool_call(json_str, tc)) {
                     if (is_allowed_tool_name(tc.name)) {
+                        if (verbose_) {
+                            std::cerr << "[Tool Call] accepted: " << tc.name << "\n" << std::flush;
+                        }
                         StreamDeltaEvent ev;
                         ev.kind = StreamDeltaEvent::Kind::ToolCall;
                         ev.tool_index = tool_call_count_++;
                         ev.tool_call = std::move(tc);
                         events.push_back(std::move(ev));
-                    } else if (to_lower_ascii(tc.name) != "none") {
-                        emit_text(StreamDeltaEvent::Kind::Content, json_str);
+                    } else {
+                        if (verbose_) {
+                            std::cerr << "[Tool Call] rejected (not in whitelist): " << tc.name << "\n" << std::flush;
+                        }
+                        if (to_lower_ascii(tc.name) != "none") {
+                            emit_text(StreamDeltaEvent::Kind::Content, json_str);
+                        }
                     }
                     trim_next_content_ws_ = true;
                 } else {
@@ -609,13 +621,21 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 ToolCall tc;
                 if (try_parse_tool_call(inner, tc)) {
                     if (is_allowed_tool_name(tc.name)) {
+                        if (verbose_) {
+                            std::cerr << "[Tool Call] accepted: " << tc.name << "\n" << std::flush;
+                        }
                         StreamDeltaEvent ev;
                         ev.kind = StreamDeltaEvent::Kind::ToolCall;
                         ev.tool_index = tool_call_count_++;
                         ev.tool_call = std::move(tc);
                         events.push_back(std::move(ev));
-                    } else if (to_lower_ascii(tc.name) != "none") {
-                        emit_text(StreamDeltaEvent::Kind::Content, full_block);
+                    } else {
+                        if (verbose_) {
+                            std::cerr << "[Tool Call] rejected (not in whitelist): " << tc.name << "\n" << std::flush;
+                        }
+                        if (to_lower_ascii(tc.name) != "none") {
+                            emit_text(StreamDeltaEvent::Kind::Content, full_block);
+                        }
                     }
                     trim_next_content_ws_ = true;
                 } else {
@@ -637,6 +657,9 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 buf_.erase(0, kThinkClose.size());
                 mode_ = Mode::Content;
                 trim_next_content_ws_ = true;
+                if (verbose_) {
+                    std::cerr << "[State -> CONTENT]\n" << std::flush;
+                }
                 continue;
             }
             if (is_strict_prefix(buf_, kThinkClose)) {
@@ -657,14 +680,22 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
             ToolCall tc;
             if (try_parse_tool_call(inner, tc)) {
                 if (is_allowed_tool_name(tc.name)) {
+                    if (verbose_) {
+                        std::cerr << "[Tool Call] accepted: " << tc.name << "\n" << std::flush;
+                    }
                     StreamDeltaEvent ev;
                     ev.kind = StreamDeltaEvent::Kind::ToolCall;
                     ev.tool_index = tool_call_count_++;
                     ev.tool_call = std::move(tc);
                     events.push_back(std::move(ev));
-                } else if (to_lower_ascii(tc.name) != "none") {
-                    emit_text(StreamDeltaEvent::Kind::Content,
-                              std::string(kToolOpen) + inner + std::string(kToolClose));
+                } else {
+                    if (verbose_) {
+                        std::cerr << "[Tool Call] rejected (not in whitelist): " << tc.name << "\n" << std::flush;
+                    }
+                    if (to_lower_ascii(tc.name) != "none") {
+                        emit_text(StreamDeltaEvent::Kind::Content,
+                                  std::string(kToolOpen) + inner + std::string(kToolClose));
+                    }
                 }
             } else {
                 emit_text(StreamDeltaEvent::Kind::Content,
@@ -690,16 +721,24 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
         ToolCall tc;
         if (try_parse_tool_call(buf_, tc)) {
             if (is_allowed_tool_name(tc.name)) {
+                if (verbose_) {
+                    std::cerr << "[Tool Call] accepted: " << tc.name << "\n" << std::flush;
+                }
                 StreamDeltaEvent ev;
                 ev.kind = StreamDeltaEvent::Kind::ToolCall;
                 ev.tool_index = tool_call_count_++;
                 ev.tool_call = std::move(tc);
                 events.push_back(std::move(ev));
-            } else if (to_lower_ascii(tc.name) != "none") {
-                StreamDeltaEvent ev;
-                ev.kind = StreamDeltaEvent::Kind::Content;
-                ev.text = "<tool_call>" + buf_;
-                events.push_back(std::move(ev));
+            } else {
+                if (verbose_) {
+                    std::cerr << "[Tool Call] rejected (not in whitelist): " << tc.name << "\n" << std::flush;
+                }
+                if (to_lower_ascii(tc.name) != "none") {
+                    StreamDeltaEvent ev;
+                    ev.kind = StreamDeltaEvent::Kind::Content;
+                    ev.text = "<tool_call>" + buf_;
+                    events.push_back(std::move(ev));
+                }
             }
         } else {
             StreamDeltaEvent ev;
@@ -1061,6 +1100,113 @@ void HttpServer::handle_models(int fd) {
     send_json_response(fd, 200, "OK", json);
 }
 
+void HttpServer::save_active_prefix_slot() {
+    if (!cfg_.prefix_cache || cfg_.kv_slots <= 1 || !pipeline_.supports_kv_snapshot()) {
+        return;
+    }
+    const size_t active_len = std::min(cached_prompt_tokens_.size(), pipeline_.kv_cached_token_count());
+    if (active_len == 0) {
+        return;
+    }
+    // Avoid duplicating an already-saved identical token sequence
+    for (auto it = prefix_slots_.begin(); it != prefix_slots_.end(); ++it) {
+        if (it->tokens.size() == active_len &&
+            std::equal(it->tokens.begin(), it->tokens.end(), cached_prompt_tokens_.begin())) {
+            KvSnapshot existing = std::move(*it);
+            prefix_slots_.erase(it);
+            prefix_slots_.push_back(std::move(existing));
+            return;
+        }
+    }
+    KvSnapshot snap = pipeline_.export_kv_snapshot(active_len);
+    if (snap.tokens.empty()) {
+        return;
+    }
+    const size_t max_stored = cfg_.kv_slots - 1;
+    while (prefix_slots_.size() >= max_stored && !prefix_slots_.empty()) {
+        prefix_slots_.erase(prefix_slots_.begin());
+    }
+    prefix_slots_.push_back(std::move(snap));
+}
+
+size_t HttpServer::prepare_prefix_cache(const std::vector<int32_t>& prompt_ids) {
+    if (!cfg_.prefix_cache) {
+        cached_prompt_tokens_.clear();
+        prefix_slots_.clear();
+        pipeline_.reset_kv_cache();
+        return 0;
+    }
+
+    auto compute_lcp = [](const std::vector<int32_t>& cached, const std::vector<int32_t>& prompt) -> size_t {
+        const size_t limit = std::min(cached.size(), prompt.size());
+        size_t n = 0;
+        while (n < limit && cached[n] == prompt[n]) {
+            ++n;
+        }
+        if (n >= prompt.size() && !prompt.empty()) {
+            n = prompt.size() - 1;
+        }
+        return n;
+    };
+
+    const size_t active_lcp = std::min(
+        compute_lcp(cached_prompt_tokens_, prompt_ids),
+        pipeline_.match_kv_prefix(prompt_ids));
+
+    size_t best_slot_idx = prefix_slots_.size();
+    size_t best_slot_lcp = active_lcp;
+    if (cfg_.kv_slots > 1 && pipeline_.supports_kv_snapshot()) {
+        for (size_t s = 0; s < prefix_slots_.size(); ++s) {
+            const size_t lcp = compute_lcp(prefix_slots_[s].tokens, prompt_ids);
+            if (lcp > best_slot_lcp) {
+                best_slot_lcp = lcp;
+                best_slot_idx = s;
+            }
+        }
+    }
+
+    if (best_slot_idx < prefix_slots_.size() && best_slot_lcp > 0) {
+        KvSnapshot winner = std::move(prefix_slots_[best_slot_idx]);
+        prefix_slots_.erase(prefix_slots_.begin() + static_cast<std::ptrdiff_t>(best_slot_idx));
+        save_active_prefix_slot();
+        pipeline_.import_kv_snapshot(winner, best_slot_lcp);
+        cached_prompt_tokens_.assign(
+            prompt_ids.begin(),
+            prompt_ids.begin() + static_cast<std::ptrdiff_t>(best_slot_lcp));
+        // Keep the restored snapshot in LRU if it had a longer suffix we might still want
+        if (winner.tokens.size() > best_slot_lcp) {
+            const size_t max_stored = cfg_.kv_slots > 1 ? (cfg_.kv_slots - 1) : 0;
+            while (prefix_slots_.size() >= max_stored && !prefix_slots_.empty()) {
+                prefix_slots_.erase(prefix_slots_.begin());
+            }
+            if (max_stored > 0) {
+                prefix_slots_.push_back(std::move(winner));
+            }
+        }
+        if (cfg_.verbose) {
+            std::cerr << "[Prefix Cache] restored RAM slot: reused " << best_slot_lcp
+                      << "/" << prompt_ids.size() << " tokens\n" << std::flush;
+        }
+        return best_slot_lcp;
+    }
+
+    // Save current active prefix to a RAM slot before truncating/resetting when context diverges
+    if (cfg_.kv_slots > 1 && pipeline_.supports_kv_snapshot() &&
+        !cached_prompt_tokens_.empty() && active_lcp < cached_prompt_tokens_.size()) {
+        save_active_prefix_slot();
+    }
+
+    if (active_lcp > 0) {
+        pipeline_.truncate_kv_cache(active_lcp);
+    } else {
+        pipeline_.reset_kv_cache();
+    }
+    cached_prompt_tokens_.assign(
+        prompt_ids.begin(),
+        prompt_ids.begin() + static_cast<std::ptrdiff_t>(active_lcp));
+    return active_lcp;
+}
+
 void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     JsonValue root;
     try {
@@ -1281,33 +1427,24 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     const int64_t created_ts = unix_timestamp_now();
 
     std::lock_guard<std::mutex> lock(inference_mtx_);
-    size_t cached_prefix = 0;
-    if (cfg_.prefix_cache) {
-        const size_t limit = std::min(cached_prompt_tokens_.size(), prompt_ids.size());
-        size_t common_prefix_len = 0;
-        while (common_prefix_len < limit &&
-               cached_prompt_tokens_[common_prefix_len] == prompt_ids[common_prefix_len]) {
-            ++common_prefix_len;
-        }
-        if (common_prefix_len >= prompt_ids.size() && !prompt_ids.empty()) {
-            common_prefix_len = prompt_ids.size() - 1;
-        }
-        cached_prefix = std::min(common_prefix_len, pipeline_.match_kv_prefix(prompt_ids));
-        if (cached_prefix > 0) {
-            pipeline_.truncate_kv_cache(cached_prefix);
-        } else {
-            pipeline_.reset_kv_cache();
-        }
-        cached_prompt_tokens_.assign(
-            prompt_ids.begin(),
-            prompt_ids.begin() + static_cast<std::ptrdiff_t>(cached_prefix));
-    } else {
-        cached_prompt_tokens_.clear();
-        pipeline_.reset_kv_cache();
-    }
+    size_t cached_prefix = prepare_prefix_cache(prompt_ids);
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
     std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
               << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
+
+    const auto req_t0 = std::chrono::steady_clock::now();
+    if (cfg_.verbose) {
+        std::cerr << "[Request] POST /v1/chat/completions | stream=" << (stream ? "true" : "false")
+                  << " | max_tokens=" << max_tokens
+                  << " | prompt_tokens=" << prompt_ids.size()
+                  << " | cached_tokens=" << cached_prefix
+                  << " | tools=[";
+        for (size_t ti = 0; ti < allowed_tool_names.size(); ++ti) {
+            if (ti > 0) std::cerr << ", ";
+            std::cerr << allowed_tool_names[ti];
+        }
+        std::cerr << "]\n" << std::flush;
+    }
 
     auto emit_sse_chunk = [&](std::string_view delta_json, const char* finish_reason) -> bool {
         std::string payload = "data: {\"id\":\"" + cmpl_id +
@@ -1340,17 +1477,76 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::vector<float> logits;
     TelemetryReport rep;
     int32_t pos = static_cast<int32_t>(cached_prefix);
+    const auto prefill_t0 = std::chrono::steady_clock::now();
+    size_t prefilled_so_far = 0;
+    size_t next_progress_mark = 512;
 
-    for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
-        if (!running_.load(std::memory_order_acquire)) {
-            client_alive = false;
-            break;
+    const bool use_batch_prefill =
+        pipeline_.hybrid_prefill_threshold() > 0 &&
+        eval_tokens >= pipeline_.hybrid_prefill_threshold() &&
+        pipeline_.expert_total_count() > 0 &&
+        !pipeline_.index().hparams().is_qwen4exp();
+
+    if (use_batch_prefill) {
+        constexpr size_t kPrefillChunk = 64;
+        std::vector<std::vector<float>> batch_logits;
+        size_t i = cached_prefix;
+        while (i < prompt_ids.size() && client_alive) {
+            if (!running_.load(std::memory_order_acquire)) {
+                client_alive = false;
+                break;
+            }
+            const size_t chunk = std::min(kPrefillChunk, prompt_ids.size() - i);
+            pipeline_.run_token_batch(
+                std::span<const int32_t>(prompt_ids.data() + i, chunk),
+                pos,
+                batch_logits,
+                rep);
+            pos += static_cast<int32_t>(chunk);
+            if (cfg_.prefix_cache) {
+                cached_prompt_tokens_.insert(
+                    cached_prompt_tokens_.end(),
+                    prompt_ids.begin() + static_cast<std::ptrdiff_t>(i),
+                    prompt_ids.begin() + static_cast<std::ptrdiff_t>(i + chunk));
+            }
+            if (i + chunk == prompt_ids.size() && !batch_logits.empty()) {
+                logits = std::move(batch_logits.back());
+            }
+            i += chunk;
+            prefilled_so_far += chunk;
+            if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
+                const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
+                std::cerr << "[Prefill] " << prefilled_so_far << " / " << eval_tokens
+                          << " tokens (" << std::fixed << std::setprecision(1) << tps << " tok/s)...\n" << std::flush;
+                while (next_progress_mark <= prefilled_so_far) {
+                    next_progress_mark += 512;
+                }
+            }
         }
-        pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
-        if (cfg_.prefix_cache) {
-            cached_prompt_tokens_.push_back(prompt_ids[i]);
+    } else {
+        for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
+            if (!running_.load(std::memory_order_acquire)) {
+                client_alive = false;
+                break;
+            }
+            pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+            if (cfg_.prefix_cache) {
+                cached_prompt_tokens_.push_back(prompt_ids[i]);
+            }
+            ++prefilled_so_far;
+            if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
+                const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
+                std::cerr << "[Prefill] " << prefilled_so_far << " / " << eval_tokens
+                          << " tokens (" << std::fixed << std::setprecision(1) << tps << " tok/s)...\n" << std::flush;
+                next_progress_mark += 512;
+            }
         }
     }
+
+    const auto ttft_t1 = std::chrono::steady_clock::now();
+    const double ttft_ms = std::chrono::duration<double, std::milli>(ttft_t1 - req_t0).count();
 
     Sampler sampler(samp_cfg);
     const bool use_gpu_greedy = sampler.is_greedy() && pipeline_.is_static_argmax_active();
@@ -1358,7 +1554,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
-    AssistantStreamParser stream_parser(allowed_tool_names);
+    AssistantStreamParser stream_parser(allowed_tool_names, cfg_.verbose);
+    const auto decode_t0 = std::chrono::steady_clock::now();
 
     auto emit_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) -> bool {
         for (const auto& ev : evs) {
@@ -1440,6 +1637,20 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
     }
 
+    auto log_turn_done = [&]() {
+        if (!cfg_.verbose) return;
+        const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_t0).count();
+        const double dec_tps = (completion_tokens > 0 && dec_sec > 0.0)
+                                   ? static_cast<double>(completion_tokens) / dec_sec
+                                   : 0.0;
+        std::cerr << "[Done] prompt_tokens=" << prompt_ids.size()
+                  << " | cached_tokens=" << cached_prefix
+                  << " | completion_tokens=" << completion_tokens
+                  << " | TTFT=" << std::fixed << std::setprecision(1) << ttft_ms << " ms"
+                  << " | decode=" << std::fixed << std::setprecision(2) << dec_tps << " tok/s\n"
+                  << std::flush;
+    };
+
     if (stream) {
         if (client_alive) {
             client_alive = emit_stream_events(stream_parser.finish());
@@ -1450,13 +1661,16 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
                 send_all(fd, "data: [DONE]\n\n");
             }
         }
+        log_turn_done();
         return;
     }
 
-    const ParsedAssistantOutput parsed = parse_assistant_output(generated_text, allowed_tool_names);
+    AssistantStreamParser non_stream_parser(allowed_tool_names, cfg_.verbose);
+    const ParsedAssistantOutput parsed = parse_assistant_output_impl(generated_text, non_stream_parser);
     if (!parsed.tool_calls.empty()) {
         finish_reason = "tool_calls";
     }
+    log_turn_done();
 
     std::string message_json = "{\"role\":\"assistant\"";
     if (!parsed.tool_calls.empty() && parsed.content.empty()) {
@@ -1575,33 +1789,18 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     const int64_t created_ts = unix_timestamp_now();
 
     std::lock_guard<std::mutex> lock(inference_mtx_);
-    size_t cached_prefix = 0;
-    if (cfg_.prefix_cache) {
-        const size_t limit = std::min(cached_prompt_tokens_.size(), prompt_ids.size());
-        size_t common_prefix_len = 0;
-        while (common_prefix_len < limit &&
-               cached_prompt_tokens_[common_prefix_len] == prompt_ids[common_prefix_len]) {
-            ++common_prefix_len;
-        }
-        if (common_prefix_len >= prompt_ids.size() && !prompt_ids.empty()) {
-            common_prefix_len = prompt_ids.size() - 1;
-        }
-        cached_prefix = std::min(common_prefix_len, pipeline_.match_kv_prefix(prompt_ids));
-        if (cached_prefix > 0) {
-            pipeline_.truncate_kv_cache(cached_prefix);
-        } else {
-            pipeline_.reset_kv_cache();
-        }
-        cached_prompt_tokens_.assign(
-            prompt_ids.begin(),
-            prompt_ids.begin() + static_cast<std::ptrdiff_t>(cached_prefix));
-    } else {
-        cached_prompt_tokens_.clear();
-        pipeline_.reset_kv_cache();
-    }
+    size_t cached_prefix = prepare_prefix_cache(prompt_ids);
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
     std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
               << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
+
+    const auto req_t0 = std::chrono::steady_clock::now();
+    if (cfg_.verbose) {
+        std::cerr << "[Request] POST /v1/completions | stream=" << (stream ? "true" : "false")
+                  << " | max_tokens=" << max_tokens
+                  << " | prompt_tokens=" << prompt_ids.size()
+                  << " | cached_tokens=" << cached_prefix << "\n" << std::flush;
+    }
 
     bool client_alive = true;
     if (stream) {
@@ -1617,16 +1816,76 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     std::vector<float> logits;
     TelemetryReport rep;
     int32_t pos = static_cast<int32_t>(cached_prefix);
-    for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
-        if (!running_.load(std::memory_order_acquire)) {
-            client_alive = false;
-            break;
+    const auto prefill_t0 = std::chrono::steady_clock::now();
+    size_t prefilled_so_far = 0;
+    size_t next_progress_mark = 512;
+
+    const bool use_batch_prefill =
+        pipeline_.hybrid_prefill_threshold() > 0 &&
+        eval_tokens >= pipeline_.hybrid_prefill_threshold() &&
+        pipeline_.expert_total_count() > 0 &&
+        !pipeline_.index().hparams().is_qwen4exp();
+
+    if (use_batch_prefill) {
+        constexpr size_t kPrefillChunk = 64;
+        std::vector<std::vector<float>> batch_logits;
+        size_t i = cached_prefix;
+        while (i < prompt_ids.size() && client_alive) {
+            if (!running_.load(std::memory_order_acquire)) {
+                client_alive = false;
+                break;
+            }
+            const size_t chunk = std::min(kPrefillChunk, prompt_ids.size() - i);
+            pipeline_.run_token_batch(
+                std::span<const int32_t>(prompt_ids.data() + i, chunk),
+                pos,
+                batch_logits,
+                rep);
+            pos += static_cast<int32_t>(chunk);
+            if (cfg_.prefix_cache) {
+                cached_prompt_tokens_.insert(
+                    cached_prompt_tokens_.end(),
+                    prompt_ids.begin() + static_cast<std::ptrdiff_t>(i),
+                    prompt_ids.begin() + static_cast<std::ptrdiff_t>(i + chunk));
+            }
+            if (i + chunk == prompt_ids.size() && !batch_logits.empty()) {
+                logits = std::move(batch_logits.back());
+            }
+            i += chunk;
+            prefilled_so_far += chunk;
+            if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
+                const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
+                std::cerr << "[Prefill] " << prefilled_so_far << " / " << eval_tokens
+                          << " tokens (" << std::fixed << std::setprecision(1) << tps << " tok/s)...\n" << std::flush;
+                while (next_progress_mark <= prefilled_so_far) {
+                    next_progress_mark += 512;
+                }
+            }
         }
-        pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
-        if (cfg_.prefix_cache) {
-            cached_prompt_tokens_.push_back(prompt_ids[i]);
+    } else {
+        for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
+            if (!running_.load(std::memory_order_acquire)) {
+                client_alive = false;
+                break;
+            }
+            pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+            if (cfg_.prefix_cache) {
+                cached_prompt_tokens_.push_back(prompt_ids[i]);
+            }
+            ++prefilled_so_far;
+            if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
+                const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
+                std::cerr << "[Prefill] " << prefilled_so_far << " / " << eval_tokens
+                          << " tokens (" << std::fixed << std::setprecision(1) << tps << " tok/s)...\n" << std::flush;
+                next_progress_mark += 512;
+            }
         }
     }
+
+    const auto ttft_t1 = std::chrono::steady_clock::now();
+    const double ttft_ms = std::chrono::duration<double, std::milli>(ttft_t1 - req_t0).count();
 
     Sampler sampler(samp_cfg);
     const bool use_gpu_greedy = sampler.is_greedy() && pipeline_.is_static_argmax_active();
@@ -1634,6 +1893,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
+    const auto decode_t0 = std::chrono::steady_clock::now();
 
     for (int step = 0; step < gen_limit && client_alive; ++step) {
         if (!running_.load(std::memory_order_acquire)) {
@@ -1686,6 +1946,20 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
         }
     }
 
+    auto log_turn_done = [&]() {
+        if (!cfg_.verbose) return;
+        const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_t0).count();
+        const double dec_tps = (completion_tokens > 0 && dec_sec > 0.0)
+                                   ? static_cast<double>(completion_tokens) / dec_sec
+                                   : 0.0;
+        std::cerr << "[Done] prompt_tokens=" << prompt_ids.size()
+                  << " | cached_tokens=" << cached_prefix
+                  << " | completion_tokens=" << completion_tokens
+                  << " | TTFT=" << std::fixed << std::setprecision(1) << ttft_ms << " ms"
+                  << " | decode=" << std::fixed << std::setprecision(2) << dec_tps << " tok/s\n"
+                  << std::flush;
+    };
+
     if (stream) {
         if (client_alive) {
             const std::string fin =
@@ -1696,8 +1970,10 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
                 finish_reason + "\"}]}\n\ndata: [DONE]\n\n";
             send_all(fd, fin);
         }
+        log_turn_done();
         return;
     }
+    log_turn_done();
 
     const int prompt_tokens = static_cast<int>(prompt_ids.size());
     const int total_tokens = prompt_tokens + completion_tokens;

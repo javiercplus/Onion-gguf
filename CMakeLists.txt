@@ -166,6 +166,11 @@ target_link_libraries(test_phase12_qwen25 PRIVATE onion_gguf)
 target_compile_options(test_phase12_qwen25 PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase12_qwen25 COMMAND test_phase12_qwen25)
 
+add_executable(test_phase13_mmap_hybrid_bailing3 tests/test_phase13_mmap_hybrid_bailing3.cpp)
+target_link_libraries(test_phase13_mmap_hybrid_bailing3 PRIVATE onion_gguf)
+target_compile_options(test_phase13_mmap_hybrid_bailing3 PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase13_mmap_hybrid_bailing3 COMMAND test_phase13_mmap_hybrid_bailing3)
+
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)

@@ -157,6 +157,7 @@ void print_usage(const char* argv0) {
               << "  --api-key <key>          Optional Bearer token required on /v1/*\n"
               << "  --cors-origin <origin>   CORS Access-Control-Allow-Origin (default: *)\n"
               << "  --no-prefix-cache        Disable longest-common-prefix KV caching in server\n"
+              << "  --kv-slots <N>           Multi-slot RAM KV prefix cache slots in server (default: 2; 0/1=single)\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ram-budget <MB|auto>   Max host RAM preload budget in MiB (default: auto=50% free; 0=off)\n"
               << "  --weights-tier <mode>    Non-expert layer tier: auto|vram|ram|disk (default: auto)\n"
@@ -178,6 +179,11 @@ void print_usage(const char* argv0) {
               << "  --no-flash-attn          Disable fused FlashAttention (use standard matmul)\n"
               << "  --pinned-dma             Enable CUDA page-locked host DMA (default: ON)\n"
               << "  --no-pinned-dma          Disable CUDA page-locked host DMA\n"
+              << "  --mmap                   Lazy mmap() weight loading for instant startup (default: ON)\n"
+              << "  --no-mmap                Disable mmap(); preload via io_uring O_DIRECT\n"
+              << "  --pinned                 Disable mmap() and preload into pinned host RAM (NVMe fast path)\n"
+              << "  --hybrid-prefill-threshold <N> Run RAM-resident MoE experts on CPU-AVX2 for batches >= N (default: 32; 0=off)\n"
+              << "  -v, --verbose            Print real-time request, prefill, parser state, and turn metrics to stderr\n"
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
@@ -252,6 +258,8 @@ int main(int argc, char** argv) {
                 srv_cfg.cors_origin = next_arg("--cors-origin");
             } else if (arg == "--no-prefix-cache") {
                 srv_cfg.prefix_cache = false;
+            } else if (arg == "--kv-slots") {
+                srv_cfg.kv_slots = std::stoull(next_arg("--kv-slots"));
             } else if (arg == "--vram-budget") {
                 cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
             } else if (arg == "--ram-budget") {
@@ -343,6 +351,18 @@ int main(int argc, char** argv) {
                 cfg.pinned_dma = true;
             } else if (arg == "--no-pinned-dma") {
                 cfg.pinned_dma = false;
+            } else if (arg == "--mmap") {
+                cfg.use_mmap = true;
+            } else if (arg == "--no-mmap") {
+                cfg.use_mmap = false;
+            } else if (arg == "--pinned") {
+                cfg.use_mmap = false;
+                cfg.pinned_dma = true;
+            } else if (arg == "--hybrid-prefill-threshold") {
+                cfg.hybrid_prefill_threshold = std::stoull(next_arg("--hybrid-prefill-threshold"));
+            } else if (arg == "-v" || arg == "--verbose") {
+                cfg.verbose = true;
+                srv_cfg.verbose = true;
             } else if (arg == "-n" || arg == "--n-predict") {
                 n_predict = std::stoi(next_arg("-n"));
             } else if (arg == "--temp") {
@@ -467,7 +487,8 @@ int main(int argc, char** argv) {
                       << (static_cast<double>(spec_decoder->draft_vram_bytes()) / (1024.0 * 1024.0))
                       << " MiB VRAM, K=" << spec_decoder->draft_steps() << ")\n";
         }
-        std::cout << "PinnedDMA  : " << (pipeline.is_host_dma_pinned() ? "ON" : "OFF")
+        std::cout << "Loader     : " << (pipeline.is_mmap_active() ? "mmap (lazy + MADV_WILLNEED)" : "io_uring O_DIRECT")
+                  << " | PinnedDMA=" << (pipeline.is_host_dma_pinned() ? "ON" : "OFF")
                   << " (I/O=" << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
                   << ", O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
                   << "Weights    : " << pipeline.pinned_layers() << " / " << hp.n_layers << " non-expert layers in VRAM"
@@ -476,13 +497,19 @@ int main(int argc, char** argv) {
         if (pipeline.expert_total_count() > 0) {
             const size_t disk_exps = pipeline.expert_total_count() -
                                      pipeline.expert_vram_count() - pipeline.expert_ram_count();
+            const char* ram_tag = pipeline.expert_ram_mapped()
+                                      ? " mmap RAM ("
+                                      : (pipeline.expert_ram_pinned() ? " pinned RAM (" : " RAM (");
             std::cout << "Experts    : "
                       << pipeline.expert_vram_count() << " VRAM ("
                       << std::fixed << std::setprecision(1)
                       << (static_cast<double>(pipeline.expert_vram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
-                      << pipeline.expert_ram_count() << (pipeline.expert_ram_pinned() ? " pinned RAM (" : " RAM (")
+                      << pipeline.expert_ram_count() << ram_tag
                       << (static_cast<double>(pipeline.expert_ram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
                       << disk_exps << " Disk / " << pipeline.expert_total_count() << " total"
+                      << (pipeline.hybrid_prefill_threshold() > 0 && pipeline.expert_ram_count() > 0
+                              ? (" [hybrid-prefill >= " + std::to_string(pipeline.hybrid_prefill_threshold()) + "]")
+                              : std::string(""))
                       << (pipeline.expert_map_loaded()
                               ? (" [map loaded: " + std::to_string(pipeline.calibrated_tokens()) + " tok]")
                               : std::string(""))
@@ -524,7 +551,8 @@ int main(int argc, char** argv) {
             onion_gguf::HttpServer server(srv_cfg, pipeline, tokenizer);
             server.start();
             std::cout << "Server     : http://" << srv_cfg.host << ":" << server.bound_port()
-                      << " (model_id=" << srv_cfg.model_id << ")\n"
+                      << " (model_id=" << srv_cfg.model_id
+                      << ", kv_slots=" << srv_cfg.kv_slots << ")\n"
                       << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
                       << "Press Ctrl+C (SIGINT/SIGTERM) to stop.\n"
                       << std::flush;

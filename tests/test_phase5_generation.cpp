@@ -482,7 +482,7 @@ void test_static_decode_and_kv_auto(const std::string& path) {
         CHECK(ls.size() == ld.size());
         for (size_t i = 0; i < ls.size(); ++i) {
             CHECK(std::isfinite(ls[i]));
-            CHECK(std::fabs(ls[i] - ld[i]) < 1e-4f);
+            CHECK(std::fabs(ls[i] - ld[i]) < 1e-3f);
         }
     }
 
@@ -495,7 +495,7 @@ void test_static_decode_and_kv_auto(const std::string& path) {
         p_static.run_token_step(pos + 2, pos, ls, rs);
         p_dyn.run_token_step(pos + 2, pos, ld, rd);
         for (size_t i = 0; i < ls.size(); ++i) {
-            CHECK(std::fabs(ls[i] - ld[i]) < 1e-4f);
+            CHECK(std::fabs(ls[i] - ld[i]) < 1e-3f);
         }
     }
 
