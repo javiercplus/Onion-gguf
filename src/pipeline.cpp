@@ -168,16 +168,25 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     const int64_t n_head_kv = hparams.n_head_kv > 0 ? hparams.n_head_kv : n_head;
     const bool gated_q = (wq->ne[1] == 2 * wo->ne[0]);
     const int64_t q_dim = gated_q ? wo->ne[0] : wq->ne[1];
-    ggml_tensor* q_gate = nullptr;
-    if (gated_q) {
-        q_gate = ggml_view_1d(ctx, q, q_dim, static_cast<size_t>(q_dim) * sizeof(float));
-        q      = ggml_view_1d(ctx, q, q_dim, 0);
-    }
     if (q_dim % n_head != 0 || n_head % n_head_kv != 0) {
         throw std::runtime_error("build_gqa_attention: invalid head configuration");
     }
     const int64_t head_dim = q_dim / n_head;
     const int64_t kv_dim   = head_dim * n_head_kv;
+    ggml_tensor* q_gate = nullptr;
+    if (gated_q) {
+        // Interleaved per-head layout [2 * head_dim, n_head]: [Q_h, Gate_h]
+        ggml_tensor* q_2d = ggml_reshape_2d(ctx, q, 2 * head_dim, n_head);
+        q_gate = ggml_reshape_1d(
+            ctx,
+            ggml_cont(ctx, ggml_view_2d(ctx, q_2d, head_dim, n_head, q_2d->nb[1],
+                                        static_cast<size_t>(head_dim) * sizeof(float))),
+            q_dim);
+        q = ggml_reshape_1d(
+            ctx,
+            ggml_cont(ctx, ggml_view_2d(ctx, q_2d, head_dim, n_head, q_2d->nb[1], 0)),
+            q_dim);
+    }
     if (wk->ne[1] != kv_dim || wv->ne[1] != kv_dim) {
         throw std::runtime_error("build_gqa_attention: K/V projection dimensions mismatch head_dim * n_head_kv");
     }
@@ -1437,32 +1446,36 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
                             ggml_tensor* w_norm,
                             ggml_tensor* w_di,
                             ggml_tensor* w_up) -> HcPreOut {
-        ggml_tensor* h_norm = ggml_mul(ctx, ggml_rms_norm(ctx, h_state, eps), w_norm);
-        ggml_tensor* proj   = ggml_mul_mat(ctx, w_di, h_norm);
-        ggml_tensor* down   = ggml_cont(ctx, ggml_view_1d(ctx, proj, hc_low_rank, 0));
-        ggml_tensor* inj    = ggml_cont(ctx, ggml_view_1d(
-            ctx, proj, hc_count, static_cast<size_t>(hc_low_rank) * sizeof(float)));
-        ggml_tensor* h_mix  = ggml_add(ctx, h_state, ggml_mul_mat(ctx, w_up, down));
+        // Grouped per-stream RMSNorm: normalize each [n_embd] stream independently
+        ggml_tensor* h_2d    = ggml_reshape_2d(ctx, h_state, n_embd, hc_count);
+        ggml_tensor* h_rms   = ggml_reshape_1d(ctx, ggml_rms_norm(ctx, h_2d, eps), hc_width);
+        ggml_tensor* h_norm  = ggml_mul(ctx, h_rms, w_norm);
 
-        // Aggregate multi-stream normalized hidden state into single [n_embd] sub-block input
-        ggml_tensor* x_sum = ggml_view_1d(ctx, h_norm, n_embd, 0);
+        // Low-rank projection -> [down (hc_low_rank), inject (hc_count)]
+        ggml_tensor* proj    = ggml_mul_mat(ctx, w_di, h_norm);
+        ggml_tensor* down    = ggml_cont(ctx, ggml_view_1d(ctx, proj, hc_low_rank, 0));
+        ggml_tensor* inj     = ggml_cont(ctx, ggml_view_1d(
+            ctx, proj, hc_count, static_cast<size_t>(hc_low_rank) * sizeof(float)));
+
+        // Low-rank sigmoid gate mixing across the hc_count streams -> single [n_embd] sub-block input
+        ggml_tensor* gate    = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w_up, down));
+        ggml_tensor* gated   = ggml_mul(ctx, gate, h_norm);
+
+        ggml_tensor* x_sum = ggml_view_1d(ctx, gated, n_embd, 0);
         for (int64_t c = 1; c < hc_count; ++c) {
-            ggml_tensor* sc = ggml_view_1d(ctx, h_norm, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
+            ggml_tensor* sc = ggml_view_1d(ctx, gated, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
             x_sum = ggml_add(ctx, x_sum, sc);
         }
-        ggml_tensor* x_in = (hc_count > 1)
-                                ? ggml_scale(ctx, x_sum, 1.0f / static_cast<float>(hc_count))
-                                : x_sum;
-        return HcPreOut{h_mix, x_in, inj};
+        return HcPreOut{h_state, x_sum, inj};
     };
 
     auto build_hc_post = [&](ggml_context* ctx,
-                             ggml_tensor* h_mix,
+                             ggml_tensor* h_res,
                              ggml_tensor* sub_out,
                              ggml_tensor* inj) -> ggml_tensor* {
-        ggml_tensor* h_2d = ggml_reshape_2d(ctx, h_mix, n_embd, hc_count);
-        ggml_tensor* y_2d = ggml_reshape_2d(ctx, sub_out, n_embd, 1);
-        ggml_tensor* w_2d = ggml_reshape_2d(ctx, inj, 1, hc_count);
+        ggml_tensor* h_2d  = ggml_reshape_2d(ctx, h_res, n_embd, hc_count);
+        ggml_tensor* y_2d  = ggml_reshape_2d(ctx, sub_out, n_embd, 1);
+        ggml_tensor* w_2d  = ggml_reshape_2d(ctx, ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f), 1, hc_count);
         ggml_tensor* y_rep = ggml_repeat(ctx, y_2d, h_2d);
         ggml_tensor* delta = ggml_mul(ctx, y_rep, w_2d);
         return ggml_reshape_1d(ctx, ggml_add(ctx, h_2d, delta), hc_width);
@@ -1557,7 +1570,7 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
                 ctx.get(), ggml_view_1d(ctx.get(), ba, h_v, static_cast<size_t>(h_v) * sizeof(float)));
             ggml_tensor* g_1d = ggml_mul(
                 ctx.get(),
-                ggml_scale(ctx.get(), ggml_exp(ctx.get(), w_a), -1.0f),
+                w_a,
                 ggml_softplus(ctx.get(), ggml_add(ctx.get(), alpha_1d, w_dt_bias)));
 
             ggml_tensor* g_4d    = ggml_reshape_4d(ctx.get(), g_1d, 1, h_v, 1, 1);
@@ -1834,25 +1847,35 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
         x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, hc_width);
         ggml_set_input(x);
 
-        ggml_tensor* h = x;
         ggml_tensor* out_hc_norm = find_resident_or_null(map, "output_hc_norm.weight");
         ggml_tensor* out_hc_down = find_resident_or_null(map, "output_hc_down.weight");
         ggml_tensor* out_hc_up   = find_resident_or_null(map, "output_hc_up.weight");
         if (out_hc_norm && out_hc_down && out_hc_up) {
-            ggml_tensor* h_norm = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), out_hc_norm);
+            ggml_tensor* h_2d   = ggml_reshape_2d(ctx.get(), x, n_embd, hc_count);
+            ggml_tensor* h_rms  = ggml_reshape_1d(ctx.get(), ggml_rms_norm(ctx.get(), h_2d, eps), hc_width);
+            ggml_tensor* h_norm = ggml_mul(ctx.get(), h_rms, out_hc_norm);
             ggml_tensor* h_down = ggml_mul_mat(ctx.get(), out_hc_down, h_norm);
-            h = ggml_add(ctx.get(), h, ggml_mul_mat(ctx.get(), out_hc_up, h_down));
-        }
+            ggml_tensor* gate   = ggml_sigmoid(ctx.get(), ggml_mul_mat(ctx.get(), out_hc_up, h_down));
+            ggml_tensor* gated  = ggml_mul(ctx.get(), gate, h_norm);
 
-        // Reduce multi-stream hidden state [n_embd, hc_count] -> [n_embd]
-        ggml_tensor* h_sum = ggml_view_1d(ctx.get(), h, n_embd, 0);
-        for (int64_t c = 1; c < hc_count; ++c) {
-            ggml_tensor* sc = ggml_view_1d(ctx.get(), h, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
-            h_sum = ggml_add(ctx.get(), h_sum, sc);
+            ggml_tensor* h_sum = ggml_view_1d(ctx.get(), gated, n_embd, 0);
+            for (int64_t c = 1; c < hc_count; ++c) {
+                ggml_tensor* sc = ggml_view_1d(
+                    ctx.get(), gated, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
+                h_sum = ggml_add(ctx.get(), h_sum, sc);
+            }
+            cur = h_sum;
+        } else {
+            ggml_tensor* h_sum = ggml_view_1d(ctx.get(), x, n_embd, 0);
+            for (int64_t c = 1; c < hc_count; ++c) {
+                ggml_tensor* sc = ggml_view_1d(
+                    ctx.get(), x, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
+                h_sum = ggml_add(ctx.get(), h_sum, sc);
+            }
+            cur = (hc_count > 1)
+                      ? ggml_scale(ctx.get(), h_sum, 1.0f / static_cast<float>(hc_count))
+                      : h_sum;
         }
-        cur = (hc_count > 1)
-                  ? ggml_scale(ctx.get(), h_sum, 1.0f / static_cast<float>(hc_count))
-                  : h_sum;
         if (ggml_tensor* out_norm = find_resident_or_null(map, "output_norm.weight")) {
             cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), cur, eps), out_norm);
         }
