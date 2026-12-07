@@ -27,7 +27,8 @@ struct ParsedAssistantOutput {
  * Extracts `<think>...</think>` blocks into `reasoning_content` and `<tool_call>...</tool_call>`
  * JSON blocks into `tool_calls`, leaving clean assistant prose in `content`.
  */
-[[nodiscard]] ParsedAssistantOutput parse_assistant_output(std::string_view raw);
+[[nodiscard]] ParsedAssistantOutput parse_assistant_output(std::string_view raw,
+                                                           bool tools_active = false);
 
 struct StreamDeltaEvent {
     enum class Kind {

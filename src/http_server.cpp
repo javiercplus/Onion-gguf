@@ -355,14 +355,20 @@ bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
         const JsonValue val = JsonParser(trimmed).parse();
         if (!val.is_object()) return false;
         const auto& obj = val.as_object();
-        auto name_it = obj.find("name");
-        if (name_it == obj.end() || !name_it->second.is_string() || name_it->second.as_string().empty()) {
+        const JsonObject* fn_obj = &obj;
+        if (auto fc_it = obj.find("function_call");
+            fc_it != obj.end() && fc_it->second.is_object()) {
+            fn_obj = &fc_it->second.as_object();
+        }
+        auto name_it = fn_obj->find("name");
+        if (name_it == fn_obj->end() || !name_it->second.is_string() ||
+            name_it->second.as_string().empty()) {
             return false;
         }
         out.id = next_tool_call_id();
         out.name = name_it->second.as_string();
-        auto args_it = obj.find("arguments");
-        if (args_it == obj.end() || args_it->second.is_null()) {
+        auto args_it = fn_obj->find("arguments");
+        if (args_it == fn_obj->end() || args_it->second.is_null()) {
             out.arguments = "{}";
         } else if (args_it->second.is_string()) {
             out.arguments = args_it->second.as_string();
@@ -541,7 +547,7 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
     return events;
 }
 
-ParsedAssistantOutput parse_assistant_output(std::string_view raw) {
+ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool tools_active) {
     ParsedAssistantOutput out;
     out.has_reasoning = (raw.find("<think>") != std::string_view::npos);
 
@@ -561,6 +567,24 @@ ParsedAssistantOutput parse_assistant_output(std::string_view raw) {
             case StreamDeltaEvent::Kind::ToolCall:
                 out.tool_calls.push_back(ev.tool_call);
                 break;
+        }
+    }
+
+    if (tools_active && out.tool_calls.empty()) {
+        std::string candidate = trim_ascii(out.content);
+        if (candidate.starts_with("```")) {
+            const size_t first_nl = candidate.find('\n');
+            const size_t last_fence = candidate.rfind("```");
+            if (first_nl != std::string::npos && last_fence != std::string::npos && last_fence > first_nl) {
+                candidate = trim_ascii(candidate.substr(first_nl + 1, last_fence - first_nl - 1));
+            }
+        }
+        if (candidate.starts_with("{") && candidate.ends_with("}")) {
+            ToolCall tc;
+            if (try_parse_tool_call(candidate, tc)) {
+                out.tool_calls.push_back(std::move(tc));
+                out.content.clear();
+            }
         }
     }
 
@@ -999,6 +1023,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
     }
 
+    const bool tools_active = !tools.empty() && tool_choice != "none";
     const ChatTemplateFamily active_tmpl =
         (cfg_.chat_template == ChatTemplateFamily::Auto)
             ? detect_chat_template(tokenizer_.chat_template(), pipeline_.index().hparams().arch)
@@ -1233,7 +1258,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         return;
     }
 
-    const ParsedAssistantOutput parsed = parse_assistant_output(generated_text);
+    const ParsedAssistantOutput parsed = parse_assistant_output(generated_text, tools_active);
     if (!parsed.tool_calls.empty()) {
         finish_reason = "tool_calls";
     }

@@ -548,6 +548,36 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
         server.stop();
     }
 
+    // 7. Empty tools or tool_choice="none" must NOT inject <tools> system instructions
+    {
+        std::vector<onion_gguf::ChatMessage> msgs = {{"user", "Write hello world"}};
+        const std::string p_empty = onion_gguf::format_chat_messages(
+            onion_gguf::ChatTemplateFamily::ChatML, msgs, {}, "auto", true);
+        CHECK(p_empty.find("<tools>") == std::string::npos);
+
+        std::vector<onion_gguf::ToolFunctionDef> tools = {
+            {"get_weather", "Get weather", "{}"},
+        };
+        const std::string p_none = onion_gguf::format_chat_messages(
+            onion_gguf::ChatTemplateFamily::ChatML, msgs, tools, "none", true);
+        CHECK(p_none.find("<tools>") == std::string::npos);
+    }
+
+    // 8. Fallback parser for bare {"function_call": ...} and {"name": ..., "arguments": ...} when tools_active
+    {
+        const std::string bare_fc =
+            "{\"function_call\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Madrid\"}}}";
+        const auto parsed_active = onion_gguf::parse_assistant_output(bare_fc, /*tools_active=*/true);
+        CHECK(parsed_active.content.empty());
+        CHECK(parsed_active.tool_calls.size() == 1);
+        CHECK(parsed_active.tool_calls[0].name == "get_weather");
+        CHECK(parsed_active.tool_calls[0].arguments == "{\"city\":\"Madrid\"}");
+
+        const auto parsed_inactive = onion_gguf::parse_assistant_output(bare_fc, /*tools_active=*/false);
+        CHECK(parsed_inactive.tool_calls.empty());
+        CHECK(parsed_inactive.content == bare_fc);
+    }
+
     std::cout << "[PASS] Test 4: Reasoning (<think>) and Tool Calling (tools/tool_calls) verified.\n";
 }
 
