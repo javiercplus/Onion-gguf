@@ -74,6 +74,26 @@ public:
     [[nodiscard]] const VramExpert* find_vram(int layer_idx, int expert_id) const noexcept;
     [[nodiscard]] const RamExpert* find_ram(int layer_idx, int expert_id) const noexcept;
 
+    struct RebalanceResult {
+        size_t swapped = 0;
+        double elapsed_ms = 0.0;
+    };
+
+    /**
+     * Promotes hot non-VRAM experts into shape-compatible cold VRAM slots in-place
+     * (zero VRAM reallocation) using pinned staging + io_uring/RAM copies, and
+     * updates vram_map_ / ram_map_ atomically while the pipeline is idle.
+     */
+    RebalanceResult rebalance_hot_experts(
+        ggml_backend_t backend,
+        const GgufIndex& index,
+        IoUringReader& reader,
+        const std::vector<std::vector<uint64_t>>& hit_counts,
+        const uint8_t* mmap_base,
+        bool pin_ram_cuda,
+        size_t max_swaps = 32,
+        uint64_t min_hit_margin = 2);
+
     [[nodiscard]] size_t total_expert_count() const noexcept { return total_experts_; }
     [[nodiscard]] size_t vram_expert_count() const noexcept { return vram_count_; }
     [[nodiscard]] size_t ram_expert_count() const noexcept { return ram_count_; }

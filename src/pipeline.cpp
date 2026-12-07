@@ -20,6 +20,8 @@
 #include <fstream>
 #include <future>
 #include <set>
+#include <iomanip>
+#include <iostream>
 #include <stdexcept>
 #include <thread>
 
@@ -1230,12 +1232,18 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     kv_checkpoints_           = config.kv_checkpoints;
     verbose_                  = config.verbose;
     expert_map_save_path_     = config.expert_map_save_path;
+    dynamic_expert_cache_     = config.dynamic_expert_cache;
 
-    // Initialize router frequency matrix [layer][expert]
+    // Initialize lock-free atomic router frequency matrix [layer][expert]
     expert_freq_.resize(index_.layers().size());
     for (size_t l = 0; l < index_.layers().size(); ++l) {
         if (index_.layers()[l].moe.is_moe && index_.layers()[l].moe.n_experts > 0) {
-            expert_freq_[l].assign(static_cast<size_t>(index_.layers()[l].moe.n_experts), 0ULL);
+            const size_t n_exp = static_cast<size_t>(index_.layers()[l].moe.n_experts);
+            expert_freq_[l].counts = std::make_unique<std::atomic<uint64_t>[]>(n_exp);
+            expert_freq_[l].size = n_exp;
+            for (size_t e = 0; e < n_exp; ++e) {
+                expert_freq_[l].counts[e].store(0ULL, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1868,8 +1876,8 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
         const int eid = sel.expert_ids[k];
         if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < expert_freq_.size() &&
-            eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size()) {
-            ++expert_freq_[static_cast<size_t>(layer_idx)][static_cast<size_t>(eid)];
+            eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size) {
+            expert_freq_[static_cast<size_t>(layer_idx)].counts[static_cast<size_t>(eid)].fetch_add(1, std::memory_order_relaxed);
         }
         if (const auto* ve = expert_cache_.find_vram(layer_idx, eid)) {
             vram_hits[k] = ve;
@@ -2180,8 +2188,8 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
         for (size_t k = 0; k < sels[b].expert_ids.size(); ++k) {
             const int eid = sels[b].expert_ids[k];
             if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < expert_freq_.size() &&
-                eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size()) {
-                ++expert_freq_[static_cast<size_t>(layer_idx)][static_cast<size_t>(eid)];
+                eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size) {
+                expert_freq_[static_cast<size_t>(layer_idx)].counts[static_cast<size_t>(eid)].fetch_add(1, std::memory_order_relaxed);
             }
             auto& users = expert_users[eid];
             if (users.empty()) {
@@ -2295,13 +2303,14 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
     if (mmap_file_.valid() && B >= 64 && !ram_union.empty()) {
         const size_t next_l = static_cast<size_t>(layer_idx + 1);
         if (next_l < index_.layers().size() && index_.layers()[next_l].moe.is_moe &&
-            next_l < expert_freq_.size() && !expert_freq_[next_l].empty()) {
+            next_l < expert_freq_.size() && expert_freq_[next_l].size > 0) {
             const auto& next_moe = index_.layers()[next_l].moe;
             const auto& freqs = expert_freq_[next_l];
             std::vector<std::pair<uint64_t, int>> hot;
-            hot.reserve(freqs.size());
-            for (size_t e = 0; e < freqs.size(); ++e) {
-                if (freqs[e] > 0) hot.emplace_back(freqs[e], static_cast<int>(e));
+            hot.reserve(freqs.size);
+            for (size_t e = 0; e < freqs.size; ++e) {
+                const uint64_t c = freqs.counts[e].load(std::memory_order_relaxed);
+                if (c > 0) hot.emplace_back(c, static_cast<int>(e));
             }
             const size_t top_m = std::min<size_t>(16, hot.size());
             if (top_m > 0) {
@@ -3083,8 +3092,8 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
     for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
         const int eid = sel.expert_ids[k];
         if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < expert_freq_.size() &&
-            eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size()) {
-            ++expert_freq_[static_cast<size_t>(layer_idx)][static_cast<size_t>(eid)];
+            eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size) {
+            expert_freq_[static_cast<size_t>(layer_idx)].counts[static_cast<size_t>(eid)].fetch_add(1, std::memory_order_relaxed);
         }
         if (const auto* ve = expert_cache_.find_vram(layer_idx, eid)) {
             vram_hits[k] = ve;
@@ -3551,8 +3560,8 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer_batch(int layer_idx,
         for (size_t k = 0; k < sels[b].expert_ids.size(); ++k) {
             const int eid = sels[b].expert_ids[k];
             if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < expert_freq_.size() &&
-                eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size()) {
-                ++expert_freq_[static_cast<size_t>(layer_idx)][static_cast<size_t>(eid)];
+                eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size) {
+                expert_freq_[static_cast<size_t>(layer_idx)].counts[static_cast<size_t>(eid)].fetch_add(1, std::memory_order_relaxed);
             }
             auto& users = expert_users[eid];
             if (users.empty()) {
@@ -3579,13 +3588,14 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer_batch(int layer_idx,
     if (mmap_file_.valid() && B >= 64 && !ram_union.empty()) {
         const size_t next_l = static_cast<size_t>(layer_idx + 1);
         if (next_l < index_.layers().size() && index_.layers()[next_l].moe.is_moe &&
-            next_l < expert_freq_.size() && !expert_freq_[next_l].empty()) {
+            next_l < expert_freq_.size() && expert_freq_[next_l].size > 0) {
             const auto& next_moe = index_.layers()[next_l].moe;
             const auto& freqs = expert_freq_[next_l];
             std::vector<std::pair<uint64_t, int>> hot;
-            hot.reserve(freqs.size());
-            for (size_t e = 0; e < freqs.size(); ++e) {
-                if (freqs[e] > 0) hot.emplace_back(freqs[e], static_cast<int>(e));
+            hot.reserve(freqs.size);
+            for (size_t e = 0; e < freqs.size; ++e) {
+                const uint64_t c = freqs.counts[e].load(std::memory_order_relaxed);
+                if (c > 0) hot.emplace_back(c, static_cast<int>(e));
             }
             const size_t top_m = std::min<size_t>(16, hot.size());
             if (top_m > 0) {
@@ -4562,8 +4572,11 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
 void DoubleBufferedPipeline::save_expert_map(const std::string& path) const {
     std::vector<ExpertFreqEntry> entries;
     for (size_t l = 0; l < expert_freq_.size(); ++l) {
-        for (size_t e = 0; e < expert_freq_[l].size(); ++e) {
-            entries.push_back(ExpertFreqEntry{static_cast<int>(l), static_cast<int>(e), expert_freq_[l][e]});
+        for (size_t e = 0; e < expert_freq_[l].size; ++e) {
+            entries.push_back(ExpertFreqEntry{
+                static_cast<int>(l),
+                static_cast<int>(e),
+                expert_freq_[l].counts[e].load(std::memory_order_relaxed)});
         }
     }
     std::stable_sort(entries.begin(), entries.end(), [](const ExpertFreqEntry& a, const ExpertFreqEntry& b) {
@@ -4585,8 +4598,11 @@ bool DoubleBufferedPipeline::promote_hot_experts() {
     std::vector<ExpertFreqEntry> entries;
     entries.reserve(expert_total_count_);
     for (size_t l = 0; l < expert_freq_.size(); ++l) {
-        for (size_t e = 0; e < expert_freq_[l].size(); ++e) {
-            entries.push_back(ExpertFreqEntry{static_cast<int>(l), static_cast<int>(e), expert_freq_[l][e]});
+        for (size_t e = 0; e < expert_freq_[l].size; ++e) {
+            entries.push_back(ExpertFreqEntry{
+                static_cast<int>(l),
+                static_cast<int>(e),
+                expert_freq_[l].counts[e].load(std::memory_order_relaxed)});
         }
     }
     std::stable_sort(entries.begin(), entries.end(), [](const ExpertFreqEntry& a, const ExpertFreqEntry& b) {
@@ -4632,6 +4648,39 @@ bool DoubleBufferedPipeline::promote_hot_experts() {
             calibrated_tokens_, entries);
     }
     return true;
+}
+
+size_t DoubleBufferedPipeline::rebalance_hot_experts(size_t max_swaps, uint64_t min_hit_margin) {
+    if (expert_total_count_ == 0 || expert_vram_count_ == 0 || max_swaps == 0) {
+        return 0;
+    }
+    std::vector<std::vector<uint64_t>> snapshot(expert_freq_.size());
+    for (size_t l = 0; l < expert_freq_.size(); ++l) {
+        const size_t n = expert_freq_[l].size;
+        snapshot[l].resize(n);
+        for (size_t e = 0; e < n; ++e) {
+            snapshot[l][e] = expert_freq_[l].counts[e].load(std::memory_order_relaxed);
+        }
+    }
+    const auto res = expert_cache_.rebalance_hot_experts(
+        compute_backend_.get(),
+        index_,
+        reader_,
+        snapshot,
+        mmap_file_.data(),
+        is_cuda_ && allow_pinned_dma_,
+        max_swaps,
+        min_hit_margin);
+    if (res.swapped > 0) {
+        total_expert_swaps_ += res.swapped;
+        if (verbose_) {
+            std::cerr << "[DynamicExpertCache] promoted " << res.swapped
+                      << " hot experts into VRAM in " << std::fixed << std::setprecision(2)
+                      << res.elapsed_ms << " ms (total swaps=" << total_expert_swaps_ << ")\n"
+                      << std::flush;
+        }
+    }
+    return res.swapped;
 }
 
 }  // namespace onion_gguf

@@ -13,10 +13,12 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <span>
@@ -99,6 +101,7 @@ struct PipelineConfig {
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
     std::string expert_map_load_path;
     std::string expert_map_save_path;
+    bool dynamic_expert_cache = false;
 };
 
 /**
@@ -241,6 +244,10 @@ public:
 
     // Re-populates ExpertTierCache VRAM/RAM slots in descending order of observed router activations.
     bool promote_hot_experts();
+    // Swaps hot non-VRAM experts into cold VRAM slots in-place during idle gaps (zero VRAM realloc).
+    size_t rebalance_hot_experts(size_t max_swaps = 32, uint64_t min_hit_margin = 2);
+    [[nodiscard]] bool is_dynamic_expert_cache_enabled() const noexcept { return dynamic_expert_cache_; }
+    [[nodiscard]] size_t total_expert_swaps() const noexcept { return total_expert_swaps_; }
     void save_expert_map(const std::string& path) const;
 
 private:
@@ -335,8 +342,14 @@ private:
     AlignedHostBuffer moe_l3_up_;
     AlignedHostBuffer moe_l3_down_;
     std::vector<float> moe_dequant_row_tmp_;
+    struct AtomicFreqRow {
+        std::unique_ptr<std::atomic<uint64_t>[]> counts;
+        size_t size = 0;
+    };
     std::string expert_map_save_path_;
-    std::vector<std::vector<uint64_t>> expert_freq_;
+    std::vector<AtomicFreqRow> expert_freq_;
+    bool dynamic_expert_cache_ = false;
+    size_t total_expert_swaps_ = 0;
     size_t profiled_tokens_ = 0;
     size_t calibrated_tokens_ = 0;
     bool expert_map_loaded_ = false;
