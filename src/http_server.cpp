@@ -356,17 +356,24 @@ bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
         if (!val.is_object()) return false;
         const auto& obj = val.as_object();
         const JsonObject* fn_obj = &obj;
-        if (auto fc_it = obj.find("function_call");
-            fc_it != obj.end() && fc_it->second.is_object()) {
-            fn_obj = &fc_it->second.as_object();
+        std::string func_name;
+        if (auto fc_it = obj.find("function_call"); fc_it != obj.end()) {
+            if (fc_it->second.is_object()) {
+                fn_obj = &fc_it->second.as_object();
+            } else if (fc_it->second.is_string() && !fc_it->second.as_string().empty()) {
+                func_name = fc_it->second.as_string();
+            }
         }
-        auto name_it = fn_obj->find("name");
-        if (name_it == fn_obj->end() || !name_it->second.is_string() ||
-            name_it->second.as_string().empty()) {
-            return false;
+        if (func_name.empty()) {
+            auto name_it = fn_obj->find("name");
+            if (name_it == fn_obj->end() || !name_it->second.is_string() ||
+                name_it->second.as_string().empty()) {
+                return false;
+            }
+            func_name = name_it->second.as_string();
         }
         out.id = next_tool_call_id();
-        out.name = name_it->second.as_string();
+        out.name = std::move(func_name);
         auto args_it = fn_obj->find("arguments");
         if (args_it == fn_obj->end() || args_it->second.is_null()) {
             out.arguments = "{}";

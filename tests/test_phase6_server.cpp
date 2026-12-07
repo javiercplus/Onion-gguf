@@ -662,6 +662,20 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
         }
         CHECK(streamed_calls.size() == 1);
         CHECK(streamed_calls[0].name == "get_weather");
+
+        // String-valued {"function_call": "<func_name>", "arguments": ...}
+        const auto str_fc_rejected = onion_gguf::parse_assistant_output(
+            "{\"function_call\": \"print\", \"arguments\": [\"Hola\"]}",
+            allowed);
+        CHECK(str_fc_rejected.tool_calls.empty());
+
+        const auto str_fc_accepted = onion_gguf::parse_assistant_output(
+            "{\"function_call\": \"get_weather\", \"arguments\": {\"city\": \"Cusco\"}}",
+            allowed);
+        CHECK(str_fc_accepted.tool_calls.size() == 1);
+        CHECK(str_fc_accepted.tool_calls[0].name == "get_weather");
+        CHECK(str_fc_accepted.tool_calls[0].arguments == "{\"city\":\"Cusco\"}");
+        CHECK(str_fc_accepted.content.empty());
     }
 
     std::cout << "[PASS] Test 4: Reasoning (<think>) and Tool Calling (tools/tool_calls) verified.\n";
