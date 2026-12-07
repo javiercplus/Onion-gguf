@@ -75,7 +75,8 @@ KvCache::KvCache(ggml_backend_t backend,
                  size_t ctx_size,
                  ggml_type kv_type,
                  KvOffloadMode offload_mode,
-                 std::string offload_dir)
+                 std::string offload_dir,
+                 bool allow_pinned_dma)
     : n_layers_(n_layers)
     , kv_dim_(kv_dim)
     , ctx_size_(ctx_size)
@@ -84,8 +85,8 @@ KvCache::KvCache(ggml_backend_t backend,
     if (n_layers_ <= 0 || kv_dim_ <= 0 || ctx_size_ == 0) {
         return;
     }
-    if (kv_type_ != GGML_TYPE_F16 && kv_type_ != GGML_TYPE_Q8_0) {
-        throw std::invalid_argument("KvCache: only F16 and Q8_0 are supported");
+    if (kv_type_ != GGML_TYPE_F16 && kv_type_ != GGML_TYPE_Q8_0 && kv_type_ != GGML_TYPE_Q4_0) {
+        throw std::invalid_argument("KvCache: only F16, Q8_0, and Q4_0 are supported");
     }
 
     const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), 512);
@@ -150,7 +151,9 @@ KvCache::KvCache(ggml_backend_t backend,
 
     bool pin_host = false;
 #if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
-    pin_host = (backend != nullptr && ggml_backend_is_cuda(backend));
+    pin_host = allow_pinned_dma && (backend != nullptr && ggml_backend_is_cuda(backend));
+#else
+    (void)allow_pinned_dma;
 #endif
 
     if (offload_mode_ == KvOffloadMode::Ram) {

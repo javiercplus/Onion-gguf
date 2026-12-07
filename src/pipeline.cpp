@@ -222,8 +222,10 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
         flash_attn_enabled &&
         backend != nullptr &&
         (q_perm->nb[1] % 16 == 0 && q_perm->nb[2] % 16 == 0 && q_perm->nb[3] % 16 == 0) &&
-        (k_view->type == GGML_TYPE_F16 || k_view->type == GGML_TYPE_Q8_0 || k_view->type == GGML_TYPE_F32) &&
-        (v_view->type == GGML_TYPE_F16 || v_view->type == GGML_TYPE_Q8_0 || v_view->type == GGML_TYPE_F32) &&
+        (k_view->type == GGML_TYPE_F16 || k_view->type == GGML_TYPE_Q8_0 ||
+         k_view->type == GGML_TYPE_Q4_0 || k_view->type == GGML_TYPE_F32) &&
+        (v_view->type == GGML_TYPE_F16 || v_view->type == GGML_TYPE_Q8_0 ||
+         v_view->type == GGML_TYPE_Q4_0 || v_view->type == GGML_TYPE_F32) &&
         (!ggml_is_quantized(k_view->type) || (head_dim % ggml_blck_size(k_view->type) == 0));
 
     if (can_try_flash_attn) {
@@ -435,7 +437,8 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                 config.kv_type,
                 resolve_kv_offload_mode(config, compute_backend_.get(), index_, vram_ring_.slot_bytes(),
                                         resolve_ram_budget_bytes_cfg(config)),
-                config.kv_offload_dir)
+                config.kv_offload_dir,
+                config.pinned_dma)
     , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
                         ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), is_cuda_ && config.pinned_dma)
                         : AlignedHostBuffer())

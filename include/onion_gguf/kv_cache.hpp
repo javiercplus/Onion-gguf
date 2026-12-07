@@ -34,7 +34,8 @@ public:
             size_t ctx_size,
             ggml_type kv_type,
             KvOffloadMode offload_mode,
-            std::string offload_dir = "/tmp");
+            std::string offload_dir = "/tmp",
+            bool allow_pinned_dma = true);
     KvCache(ggml_backend_t backend,
             int n_layers,
             int64_t kv_dim,

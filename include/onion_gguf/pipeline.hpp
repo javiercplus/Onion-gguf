@@ -126,7 +126,7 @@ public:
     [[nodiscard]] bool is_cuda_backend() const noexcept { return is_cuda_; }
     [[nodiscard]] bool is_host_dma_pinned() const noexcept { return host_pool_.all_pinned(); }
     [[nodiscard]] bool is_q8_kv_fast_path() const noexcept {
-        return is_cuda_ && kv_cache_.kv_type() == GGML_TYPE_Q8_0;
+        return is_cuda_ && (kv_cache_.kv_type() == GGML_TYPE_Q8_0 || kv_cache_.kv_type() == GGML_TYPE_Q4_0);
     }
     [[nodiscard]] bool is_flash_attn_active() const noexcept { return flash_attn_active_; }
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
