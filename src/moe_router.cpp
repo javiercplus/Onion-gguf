@@ -14,7 +14,9 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
                                     ggml_tensor* router_weight,
                                     const std::vector<float>& ffn_in,
                                     int top_k,
-                                    ggml_tensor* router_bias) {
+                                    ggml_tensor* router_bias,
+                                    bool use_sigmoid_gating,
+                                    ggml_tensor* exp_probs_bias) {
     if (!router_weight) {
         throw std::invalid_argument("evaluate_moe_router: null router_weight");
     }
@@ -57,23 +59,40 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
     std::vector<float> scores(static_cast<size_t>(n_experts));
     ggml_backend_tensor_get(logits, scores.data(), 0, static_cast<size_t>(n_experts) * sizeof(float));
 
-    // Numerically stable softmax over expert logits
-    const float max_logit = *std::max_element(scores.begin(), scores.end());
-    float sum_exp = 0.0f;
-    for (float& s : scores) {
-        s = std::exp(s - max_logit);
-        sum_exp += s;
-    }
-    const float inv_sum = sum_exp > 0.0f ? (1.0f / sum_exp) : (1.0f / static_cast<float>(n_experts));
-    for (float& s : scores) {
-        s *= inv_sum;
+    std::vector<float> select_scores(static_cast<size_t>(n_experts));
+    if (use_sigmoid_gating) {
+        // Ling (bailingmoe / bailingmoe2): sigmoid(logits) for weights, sigmoid(logits) + exp_probs_b for top-k selection
+        for (size_t i = 0; i < scores.size(); ++i) {
+            scores[i] = 1.0f / (1.0f + std::exp(-scores[i]));
+        }
+        select_scores = scores;
+        if (exp_probs_bias != nullptr && exp_probs_bias->ne[0] == n_experts) {
+            std::vector<float> bias_vals(static_cast<size_t>(n_experts), 0.0f);
+            ggml_backend_tensor_get(exp_probs_bias, bias_vals.data(), 0, static_cast<size_t>(n_experts) * sizeof(float));
+            for (size_t i = 0; i < select_scores.size(); ++i) {
+                select_scores[i] += bias_vals[i];
+            }
+        }
+    } else {
+        // Numerically stable softmax over expert logits
+        const float max_logit = *std::max_element(scores.begin(), scores.end());
+        float sum_exp = 0.0f;
+        for (float& s : scores) {
+            s = std::exp(s - max_logit);
+            sum_exp += s;
+        }
+        const float inv_sum = sum_exp > 0.0f ? (1.0f / sum_exp) : (1.0f / static_cast<float>(n_experts));
+        for (float& s : scores) {
+            s *= inv_sum;
+        }
+        select_scores = scores;
     }
 
     std::vector<int> indices(static_cast<size_t>(n_experts));
     std::iota(indices.begin(), indices.end(), 0);
     std::partial_sort(indices.begin(), indices.begin() + top_k, indices.end(),
                       [&](int a, int b) {
-                          return scores[static_cast<size_t>(a)] > scores[static_cast<size_t>(b)];
+                          return select_scores[static_cast<size_t>(a)] > select_scores[static_cast<size_t>(b)];
                       });
 
     ExpertSelection sel;

@@ -78,7 +78,10 @@ int64_t infer_kv_dim(const GgufIndex& idx) {
 
 int infer_rope_mode(const std::string& arch) noexcept {
     if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen3" || arch == "qwen3moe" ||
-        arch == "qwen4" || arch == "qwen4exp" || arch == "gpt-oss") {
+        arch == "qwen4" || arch == "qwen4exp" || arch == "gpt-oss" ||
+        arch == "bailingmoe" || arch == "bailingmoe2" ||
+        arch == "granitemoe" || arch == "granitemoehybrid" ||
+        arch == "granite" || arch == "granitehybrid") {
         return GGML_ROPE_TYPE_NEOX;
     }
     return GGML_ROPE_TYPE_NORMAL;
@@ -216,12 +219,16 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
         k_3d = ggml_mul(ctx, ggml_rms_norm(ctx, k_3d, hparams.rms_norm_eps), k_norm);
     }
 
-    ggml_tensor* q_rope = ggml_rope_ext(ctx, q_3d, pos_tensor, nullptr,
-                                        rope_dims, rope_mode, n_ctx_orig,
-                                        hparams.rope_freq_base, freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
-    ggml_tensor* k_rope = ggml_rope_ext(ctx, k_3d, pos_tensor, nullptr,
-                                        rope_dims, rope_mode, n_ctx_orig,
-                                        hparams.rope_freq_base, freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
+    ggml_tensor* q_rope = q_3d;
+    ggml_tensor* k_rope = k_3d;
+    if (!hparams.rope_none) {
+        q_rope = ggml_rope_ext(ctx, q_3d, pos_tensor, nullptr,
+                               rope_dims, rope_mode, n_ctx_orig,
+                               hparams.rope_freq_base, freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
+        k_rope = ggml_rope_ext(ctx, k_3d, pos_tensor, nullptr,
+                               rope_dims, rope_mode, n_ctx_orig,
+                               hparams.rope_freq_base, freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
+    }
 
     ggml_tensor* k_flat = ggml_reshape_1d(ctx, k_rope, kv_dim);
 
@@ -239,7 +246,9 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     const int64_t n_kv = static_cast<int64_t>(pos) + 1 - kv_start;
     const size_t head_bytes = ggml_row_size(k_cache->type, head_dim);
     const size_t kv_base_off = static_cast<size_t>(kv_start) * k_cache->nb[1];
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const float scale = (hparams.attention_scale > 0.0f)
+                            ? hparams.attention_scale
+                            : (1.0f / std::sqrt(static_cast<float>(head_dim)));
 
     ggml_tensor* q_perm = ggml_permute(ctx, q_rope, 0, 2, 1, 3);  // [head_dim, 1, n_head]
     ggml_tensor* k_view = ggml_view_3d(ctx, k_cache, head_dim, n_head_kv, n_kv, head_bytes, k_cache->nb[1], kv_base_off);
@@ -303,6 +312,103 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     }
 
     return AttentionResult{attn_out, k_write, v_write};
+}
+
+struct Mamba2Result {
+    ggml_tensor* ssm_out    = nullptr;
+    ggml_tensor* conv_write = nullptr;
+    ggml_tensor* ssm_write  = nullptr;
+};
+
+Mamba2Result build_mamba2_ssm(ggml_context* ctx,
+                              const ModelHyperparams& hp,
+                              const LayerTensorView& weights,
+                              const std::string& prefix,
+                              ggml_tensor* cur,
+                              ggml_tensor* conv_state,
+                              ggml_tensor* ssm_state,
+                              ggml_tensor* ids_t) {
+    const int64_t d_inner   = hp.ssm_inner_size;
+    const int64_t d_state   = hp.ssm_state_size;
+    const int64_t n_group   = hp.ssm_group_count;
+    const int64_t n_head    = hp.ssm_time_step_rank;
+    const int64_t d_conv    = hp.ssm_conv_kernel;
+    const int64_t head_dim  = d_inner / n_head;
+    const int64_t conv_ch   = d_inner + 2 * n_group * d_state;
+    const float eps         = hp.rms_norm_eps;
+
+    ggml_tensor* w_in      = weights.get(prefix + "ssm_in.weight");
+    ggml_tensor* w_conv    = weights.get(prefix + "ssm_conv1d.weight");
+    ggml_tensor* w_dt_bias = weights.try_get(prefix + "ssm_dt.bias");
+    ggml_tensor* w_a       = weights.get(prefix + "ssm_a");
+    ggml_tensor* w_d       = weights.try_get(prefix + "ssm_d");
+    ggml_tensor* w_norm    = weights.try_get(prefix + "ssm_norm.weight");
+    ggml_tensor* w_out     = weights.get(prefix + "ssm_out.weight");
+
+    ggml_tensor* proj = ggml_mul_mat(ctx, w_in, cur);
+    if (ggml_tensor* b_in = weights.try_get(prefix + "ssm_in.bias")) {
+        proj = ggml_add(ctx, proj, b_in);
+    }
+
+    // Split proj: [z (d_inner), xBC (conv_ch), dt (n_head)]
+    ggml_tensor* z      = ggml_cont(ctx, ggml_view_1d(ctx, proj, d_inner, 0));
+    ggml_tensor* xbc    = ggml_cont(ctx, ggml_view_1d(ctx, proj, conv_ch, static_cast<size_t>(d_inner) * sizeof(float)));
+    ggml_tensor* dt_raw = ggml_cont(ctx, ggml_view_1d(
+        ctx, proj, n_head, static_cast<size_t>(d_inner + conv_ch) * sizeof(float)));
+
+    // Causal depthwise conv1d with recurrent conv_state
+    ggml_tensor* xbc_3d = ggml_reshape_3d(ctx, xbc, 1, conv_ch, 1);
+    ggml_tensor* sx     = ggml_concat(ctx, conv_state, xbc_3d, 0);
+    ggml_tensor* new_cs = ggml_view_3d(ctx, sx, d_conv - 1, conv_ch, 1, sx->nb[1], sx->nb[2], sizeof(float));
+    ggml_tensor* conv_write = ggml_cpy(ctx, new_cs, conv_state);
+
+    ggml_tensor* conv_out = ggml_reshape_1d(ctx, ggml_ssm_conv(ctx, sx, w_conv), conv_ch);
+    if (ggml_tensor* b_conv = weights.try_get(prefix + "ssm_conv1d.bias")) {
+        conv_out = ggml_add(ctx, conv_out, b_conv);
+    }
+    conv_out = ggml_silu(ctx, conv_out);
+
+    ggml_tensor* x_flat = ggml_cont(ctx, ggml_view_1d(ctx, conv_out, d_inner, 0));
+    ggml_tensor* B_flat = ggml_cont(ctx, ggml_view_1d(
+        ctx, conv_out, n_group * d_state, static_cast<size_t>(d_inner) * sizeof(float)));
+    ggml_tensor* C_flat = ggml_cont(ctx, ggml_view_1d(
+        ctx, conv_out, n_group * d_state, static_cast<size_t>(d_inner + n_group * d_state) * sizeof(float)));
+
+    ggml_tensor* x_4d = ggml_reshape_4d(ctx, x_flat, head_dim, n_head, 1, 1);
+    ggml_tensor* B_4d = ggml_reshape_4d(ctx, B_flat, d_state, n_group, 1, 1);
+    ggml_tensor* C_4d = ggml_reshape_4d(ctx, C_flat, d_state, n_group, 1, 1);
+
+    ggml_tensor* dt_1d = w_dt_bias ? ggml_add(ctx, dt_raw, w_dt_bias) : dt_raw;
+    ggml_tensor* dt_3d = ggml_reshape_3d(ctx, ggml_softplus(ctx, dt_1d), n_head, 1, 1);
+    ggml_tensor* A_2d  = ggml_reshape_2d(ctx, w_a, 1, n_head);
+
+    ggml_tensor* scan = ggml_ssm_scan(ctx, ssm_state, x_4d, dt_3d, A_2d, B_4d, C_4d, ids_t, 1);
+    ggml_tensor* y_1d = ggml_cont(ctx, ggml_view_1d(ctx, scan, d_inner, 0));
+    ggml_tensor* new_ss = ggml_view_4d(
+        ctx, scan, d_state, head_dim, n_head, 1,
+        static_cast<size_t>(d_state) * sizeof(float),
+        static_cast<size_t>(d_state * head_dim) * sizeof(float),
+        static_cast<size_t>(d_state * head_dim * n_head) * sizeof(float),
+        static_cast<size_t>(d_inner) * sizeof(float));
+    ggml_tensor* ssm_write = ggml_cpy(ctx, new_ss, ssm_state);
+
+    if (w_d != nullptr) {
+        ggml_tensor* y_2d = ggml_reshape_2d(ctx, y_1d, head_dim, n_head);
+        ggml_tensor* x_2d = ggml_reshape_2d(ctx, x_flat, head_dim, n_head);
+        ggml_tensor* d_2d = ggml_reshape_2d(ctx, w_d, 1, n_head);
+        y_1d = ggml_reshape_1d(ctx, ggml_add(ctx, y_2d, ggml_mul(ctx, x_2d, d_2d)), d_inner);
+    }
+
+    y_1d = ggml_mul(ctx, y_1d, ggml_silu(ctx, z));
+    if (w_norm != nullptr) {
+        y_1d = ggml_mul(ctx, ggml_rms_norm(ctx, y_1d, eps), w_norm);
+    }
+
+    ggml_tensor* out = ggml_mul_mat(ctx, w_out, y_1d);
+    if (ggml_tensor* b_out = weights.try_get(prefix + "ssm_out.bias")) {
+        out = ggml_add(ctx, out, b_out);
+    }
+    return Mamba2Result{out, conv_write, ssm_write};
 }
 
 size_t detect_available_ram_bytes() noexcept {
@@ -887,6 +993,13 @@ void DoubleBufferedPipeline::embed_token(int32_t token_id, std::vector<float>& o
     }
     ggml_backend_tensor_get(row, out_hidden.data(), 0, n_embd * sizeof(float));
 
+    const float embd_scale = index_.hparams().embedding_scale;
+    if (embd_scale != 1.0f) {
+        for (float& v : out_hidden) {
+            v *= embd_scale;
+        }
+    }
+
     if (index_.hparams().is_qwen4exp()) {
         const size_t hc_count = static_cast<size_t>(std::max(1, index_.hparams().hc_count));
         if (hc_count > 1) {
@@ -911,13 +1024,18 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     ggml_tensor* w_up      = weights.get(prefix + "ffn_up.weight");
     ggml_tensor* w_down    = weights.get(prefix + "ffn_down.weight");
 
-    const int64_t n_embd = index_.hparams().n_embd;
-    const float eps      = index_.hparams().rms_norm_eps;
+    const int64_t n_embd   = index_.hparams().n_embd;
+    const float eps        = index_.hparams().rms_norm_eps;
+    const float res_scale  = index_.hparams().residual_scale;
+    const LayerPlan& plan  = index_.layers().at(static_cast<size_t>(layer_idx));
+    const bool use_mamba2  = plan.is_recurrent && index_.hparams().is_mamba2_hybrid();
 
     const int kv_layer = kv_layer_map_.at(static_cast<size_t>(layer_idx));
-    kv_cache_.prepare_layer_kv(kv_layer, pos);
+    if (!use_mamba2) {
+        kv_cache_.prepare_layer_kv(kv_layer, pos);
+    }
 
-    const size_t ctx_size = ggml_tensor_overhead() * 112 + ggml_graph_overhead();
+    const size_t ctx_size = ggml_tensor_overhead() * 144 + ggml_graph_overhead();
     ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
     if (!ctx) {
         throw std::runtime_error("execute_dense_layer: ggml_init failed");
@@ -927,17 +1045,42 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     ggml_set_name(x, "hidden_in");
     ggml_set_input(x);
 
-    ggml_tensor* pos_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
-    ggml_set_name(pos_t, "pos");
-    ggml_set_input(pos_t);
+    ggml_tensor* pos_t = nullptr;
+    ggml_tensor* ids_t = nullptr;
+    if (use_mamba2) {
+        ids_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+        ggml_set_input(ids_t);
+    } else {
+        pos_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+        ggml_set_name(pos_t, "pos");
+        ggml_set_input(pos_t);
+    }
 
     ggml_tensor* cur = ggml_rms_norm(ctx.get(), x, eps);
     cur = ggml_mul(ctx.get(), cur, attn_norm);
 
-    const AttentionResult attn = build_gqa_attention(
-        ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-        kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_);
-    ggml_tensor* h = ggml_add(ctx.get(), x, attn.attn_out);
+    ggml_tensor* sub_out = nullptr;
+    ggml_tensor* w1 = nullptr;
+    ggml_tensor* w2 = nullptr;
+    if (use_mamba2) {
+        const Mamba2Result m2 = build_mamba2_ssm(
+            ctx.get(), index_.hparams(), weights, prefix, cur,
+            recurrent_state_.conv_state(layer_idx), recurrent_state_.ssm_state(layer_idx), ids_t);
+        sub_out = m2.ssm_out;
+        w1 = m2.conv_write;
+        w2 = m2.ssm_write;
+    } else {
+        const AttentionResult attn = build_gqa_attention(
+            ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
+            kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_, plan.is_swa);
+        sub_out = attn.attn_out;
+        w1 = attn.k_write;
+        w2 = attn.v_write;
+    }
+    if (res_scale != 1.0f) {
+        sub_out = ggml_scale(ctx.get(), sub_out, res_scale);
+    }
+    ggml_tensor* h = ggml_add(ctx.get(), x, sub_out);
 
     ggml_tensor* ffn_in = ggml_rms_norm(ctx.get(), h, eps);
     ffn_in = ggml_mul(ctx.get(), ffn_in, ffn_norm);
@@ -945,13 +1088,16 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     ggml_tensor* gate = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), w_gate, ffn_in));
     ggml_tensor* up   = ggml_mul_mat(ctx.get(), w_up, ffn_in);
     ggml_tensor* ffn  = ggml_mul_mat(ctx.get(), w_down, ggml_mul(ctx.get(), gate, up));
+    if (res_scale != 1.0f) {
+        ffn = ggml_scale(ctx.get(), ffn, res_scale);
+    }
 
     ggml_tensor* out = ggml_add(ctx.get(), h, ffn);
     ggml_set_output(out);
 
     ggml_cgraph* gf = ggml_new_graph(ctx.get());
-    ggml_build_forward_expand(gf, attn.k_write);
-    ggml_build_forward_expand(gf, attn.v_write);
+    ggml_build_forward_expand(gf, w1);
+    ggml_build_forward_expand(gf, w2);
     ggml_build_forward_expand(gf, out);
 
     if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
@@ -960,12 +1106,19 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     }
 
     ggml_backend_tensor_set(x, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-    ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
+    if (use_mamba2) {
+        const int32_t seq_id = 0;
+        ggml_backend_tensor_set(ids_t, &seq_id, 0, sizeof(seq_id));
+    } else {
+        ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
+    }
     if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("execute_dense_layer: ggml_backend_graph_compute failed");
     }
     ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-    kv_cache_.commit_layer_kv(kv_layer, pos);
+    if (!use_mamba2) {
+        kv_cache_.commit_layer_kv(kv_layer, pos);
+    }
     if (!pinned) {
         vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
     }
@@ -985,22 +1138,27 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     if (!ffn_norm) {
         ffn_norm = weights.get(prefix + "post_attention_norm.weight");
     }
-    ggml_tensor* router_w  = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
-    ggml_tensor* router_b  = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp.bias");
+    ggml_tensor* router_w    = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
+    ggml_tensor* router_b    = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp.bias");
+    ggml_tensor* exp_probs_b = find_resident_or_null(resident_tensors_, prefix + "exp_probs_b.bias");
 
-    const int64_t n_embd = index_.hparams().n_embd;
-    const float eps      = index_.hparams().rms_norm_eps;
+    const int64_t n_embd   = index_.hparams().n_embd;
+    const float eps        = index_.hparams().rms_norm_eps;
+    const float res_scale  = index_.hparams().residual_scale;
+    const bool use_mamba2  = plan.is_recurrent && index_.hparams().is_mamba2_hybrid();
 
     std::vector<float> h_buf(static_cast<size_t>(n_embd));
     std::vector<float> ffn_in_buf(static_cast<size_t>(n_embd));
 
     const int kv_layer = kv_layer_map_.at(static_cast<size_t>(layer_idx));
-    kv_cache_.prepare_layer_kv(kv_layer, pos);
+    if (!use_mamba2) {
+        kv_cache_.prepare_layer_kv(kv_layer, pos);
+    }
 
-    // Step 1: Attention sub-block + FFN norm
+    // Step 1: Attention or Mamba-2 SSM sub-block + FFN norm
     const auto gpu_attn_t0 = Clock::now();
     {
-        const size_t ctx_size = ggml_tensor_overhead() * 112 + ggml_graph_overhead();
+        const size_t ctx_size = ggml_tensor_overhead() * 144 + ggml_graph_overhead();
         ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
         if (!ctx) {
             throw std::runtime_error("execute_moe_layer(attn): ggml_init failed");
@@ -1009,21 +1167,46 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         ggml_tensor* x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
         ggml_set_input(x);
 
-        ggml_tensor* pos_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
-        ggml_set_input(pos_t);
+        ggml_tensor* pos_t = nullptr;
+        ggml_tensor* ids_t = nullptr;
+        if (use_mamba2) {
+            ids_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+            ggml_set_input(ids_t);
+        } else {
+            pos_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+            ggml_set_input(pos_t);
+        }
 
         ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
-        const AttentionResult attn = build_gqa_attention(
-            ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-            kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_, plan.is_swa);
-        ggml_tensor* h        = ggml_add(ctx.get(), x, attn.attn_out);
+        ggml_tensor* sub_out = nullptr;
+        ggml_tensor* w1 = nullptr;
+        ggml_tensor* w2 = nullptr;
+        if (use_mamba2) {
+            const Mamba2Result m2 = build_mamba2_ssm(
+                ctx.get(), index_.hparams(), weights, prefix, cur,
+                recurrent_state_.conv_state(layer_idx), recurrent_state_.ssm_state(layer_idx), ids_t);
+            sub_out = m2.ssm_out;
+            w1 = m2.conv_write;
+            w2 = m2.ssm_write;
+        } else {
+            const AttentionResult attn = build_gqa_attention(
+                ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
+                kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_, plan.is_swa);
+            sub_out = attn.attn_out;
+            w1 = attn.k_write;
+            w2 = attn.v_write;
+        }
+        if (res_scale != 1.0f) {
+            sub_out = ggml_scale(ctx.get(), sub_out, res_scale);
+        }
+        ggml_tensor* h        = ggml_add(ctx.get(), x, sub_out);
         ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);
         ggml_set_output(ffn_in);
 
         ggml_cgraph* gf = ggml_new_graph(ctx.get());
-        ggml_build_forward_expand(gf, attn.k_write);
-        ggml_build_forward_expand(gf, attn.v_write);
+        ggml_build_forward_expand(gf, w1);
+        ggml_build_forward_expand(gf, w2);
         ggml_build_forward_expand(gf, h);
         ggml_build_forward_expand(gf, ffn_in);
 
@@ -1032,18 +1215,27 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             throw std::runtime_error("execute_moe_layer(attn): ggml_gallocr_alloc_graph failed");
         }
         ggml_backend_tensor_set(x, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-        ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
+        if (use_mamba2) {
+            const int32_t seq_id = 0;
+            ggml_backend_tensor_set(ids_t, &seq_id, 0, sizeof(seq_id));
+        } else {
+            ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
+        }
         if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("execute_moe_layer(attn): ggml_backend_graph_compute failed");
         }
         ggml_backend_tensor_get(h, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
         ggml_backend_tensor_get(ffn_in, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
     }
-    kv_cache_.commit_layer_kv(kv_layer, pos);
+    if (!use_mamba2) {
+        kv_cache_.commit_layer_kv(kv_layer, pos);
+    }
 
     // Step 2: Evaluate resident router before issuing any disk read
+    const bool use_sigmoid_router = index_.hparams().is_bailingmoe();
     const ExpertSelection sel = evaluate_moe_router(
-        compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf, plan.moe.n_experts_used, router_b);
+        compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf,
+        plan.moe.n_experts_used, router_b, use_sigmoid_router, exp_probs_b);
     const auto gpu_attn_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_attn_t0, gpu_attn_t1);
 
@@ -1186,6 +1378,26 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             moe_sum = (moe_sum == nullptr) ? scaled : ggml_add(ctx.get(), moe_sum, scaled);
         }
 
+        // Optional resident shared expert(s) (Ling bailingmoe / Granite MoE)
+        ggml_tensor* sh_gate = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_shexp.weight");
+        ggml_tensor* sh_up   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_shexp.weight");
+        ggml_tensor* sh_down = find_resident_or_null(resident_tensors_, prefix + "ffn_down_shexp.weight");
+        ggml_tensor* sh_inp  = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp_shexp.weight");
+        if (sh_gate && sh_up && sh_down) {
+            ggml_tensor* sg     = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), sh_gate, ffn_in_t));
+            ggml_tensor* su     = ggml_mul_mat(ctx.get(), sh_up, ffn_in_t);
+            ggml_tensor* sh_out = ggml_mul_mat(ctx.get(), sh_down, ggml_mul(ctx.get(), sg, su));
+            if (sh_inp) {
+                ggml_tensor* sh_w     = ggml_reshape_2d(ctx.get(), sh_inp, n_embd, 1);
+                ggml_tensor* sh_scale = ggml_sigmoid(ctx.get(), ggml_mul_mat(ctx.get(), sh_w, ffn_in_t));
+                sh_out = ggml_mul(ctx.get(), sh_out, sh_scale);
+            }
+            moe_sum = (moe_sum == nullptr) ? sh_out : ggml_add(ctx.get(), moe_sum, sh_out);
+        }
+
+        if (res_scale != 1.0f && moe_sum != nullptr) {
+            moe_sum = ggml_scale(ctx.get(), moe_sum, res_scale);
+        }
         ggml_tensor* out = ggml_add(ctx.get(), h_t, moe_sum);
         ggml_set_output(out);
 
@@ -1228,8 +1440,11 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
     if (B == 0) {
         return;
     }
-    if (B == 1) {
-        execute_moe_layer(layer_idx, start_pos, vram_slot, pinned, hiddens[0], telemetry);
+    if (B == 1 || (index_.layers().at(static_cast<size_t>(layer_idx)).is_recurrent &&
+                   index_.hparams().is_mamba2_hybrid())) {
+        for (size_t b = 0; b < B; ++b) {
+            execute_moe_layer(layer_idx, start_pos + static_cast<int32_t>(b), vram_slot, pinned, hiddens[b], telemetry);
+        }
         return;
     }
 
@@ -1241,11 +1456,14 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
     if (!ffn_norm) {
         ffn_norm = weights.get(prefix + "post_attention_norm.weight");
     }
-    ggml_tensor* router_w  = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
-    ggml_tensor* router_b  = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp.bias");
+    ggml_tensor* router_w    = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
+    ggml_tensor* router_b    = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp.bias");
+    ggml_tensor* exp_probs_b = find_resident_or_null(resident_tensors_, prefix + "exp_probs_b.bias");
 
-    const int64_t n_embd = index_.hparams().n_embd;
-    const float eps      = index_.hparams().rms_norm_eps;
+    const int64_t n_embd   = index_.hparams().n_embd;
+    const float eps        = index_.hparams().rms_norm_eps;
+    const float res_scale  = index_.hparams().residual_scale;
+    const bool use_sigmoid = index_.hparams().is_bailingmoe();
 
     std::vector<std::vector<float>> h_bufs(B, std::vector<float>(static_cast<size_t>(n_embd)));
     std::vector<std::vector<float>> ffn_in_bufs(B, std::vector<float>(static_cast<size_t>(n_embd)));
@@ -1274,7 +1492,10 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
         const AttentionResult attn = build_gqa_attention(
             ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
             kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_, plan.is_swa);
-        ggml_tensor* h      = ggml_add(ctx.get(), x, attn.attn_out);
+        ggml_tensor* attn_out_scaled = (res_scale != 1.0f)
+                                           ? ggml_scale(ctx.get(), attn.attn_out, res_scale)
+                                           : attn.attn_out;
+        ggml_tensor* h      = ggml_add(ctx.get(), x, attn_out_scaled);
         ggml_tensor* ffn_in = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);
         ggml_set_output(ffn_in);
@@ -1299,7 +1520,8 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
         kv_cache_.commit_layer_kv(kv_layer, pos);
 
         sels[b] = evaluate_moe_router(
-            compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_bufs[b], plan.moe.n_experts_used, router_b);
+            compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_bufs[b],
+            plan.moe.n_experts_used, router_b, use_sigmoid, exp_probs_b);
     }
     const auto gpu_attn_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_attn_t0, gpu_attn_t1);
@@ -1381,7 +1603,7 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
                                                static_cast<size_t>(eid) * down_exps_b->nb[1]);
                 exp_out = ggml_add(ctx.get(), exp_out, bd);
             }
-            ggml_tensor* out     = ggml_add(ctx.get(), acc_t, ggml_scale(ctx.get(), exp_out, weight));
+            ggml_tensor* out     = ggml_add(ctx.get(), acc_t, ggml_scale(ctx.get(), exp_out, weight * res_scale));
             ggml_set_output(out);
 
             ggml_cgraph* gf = ggml_new_graph(ctx.get());
@@ -1481,6 +1703,54 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
                 expert_users[eid]);
         }
         moe_vram_buf_.record_compute_done(0, compute_backend_.get());
+    }
+
+    // Optional resident shared expert(s) (Ling / Granite MoE)
+    ggml_tensor* sh_gate = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_shexp.weight");
+    ggml_tensor* sh_up   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_shexp.weight");
+    ggml_tensor* sh_down = find_resident_or_null(resident_tensors_, prefix + "ffn_down_shexp.weight");
+    ggml_tensor* sh_inp  = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp_shexp.weight");
+    if (sh_gate && sh_up && sh_down) {
+        const auto sh_t0 = Clock::now();
+        for (size_t b = 0; b < B; ++b) {
+            const size_t ctx_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+            ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+            if (!ctx) {
+                throw std::runtime_error("execute_moe_layer_batch(shexp): ggml_init failed");
+            }
+            ggml_tensor* ffn_in_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+            ggml_tensor* acc_t    = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_embd);
+            ggml_set_input(ffn_in_t);
+            ggml_set_input(acc_t);
+
+            ggml_tensor* sg     = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), sh_gate, ffn_in_t));
+            ggml_tensor* su     = ggml_mul_mat(ctx.get(), sh_up, ffn_in_t);
+            ggml_tensor* sh_out = ggml_mul_mat(ctx.get(), sh_down, ggml_mul(ctx.get(), sg, su));
+            if (sh_inp) {
+                ggml_tensor* sh_w     = ggml_reshape_2d(ctx.get(), sh_inp, n_embd, 1);
+                ggml_tensor* sh_scale = ggml_sigmoid(ctx.get(), ggml_mul_mat(ctx.get(), sh_w, ffn_in_t));
+                sh_out = ggml_mul(ctx.get(), sh_out, sh_scale);
+            }
+            if (res_scale != 1.0f) {
+                sh_out = ggml_scale(ctx.get(), sh_out, res_scale);
+            }
+            ggml_tensor* out = ggml_add(ctx.get(), acc_t, sh_out);
+            ggml_set_output(out);
+
+            ggml_cgraph* gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
+            if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+                !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+                throw std::runtime_error("execute_moe_layer_batch(shexp): ggml_gallocr_alloc_graph failed");
+            }
+            ggml_backend_tensor_set(ffn_in_t, ffn_in_bufs[b].data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            ggml_backend_tensor_set(acc_t, accum[b].data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("execute_moe_layer_batch(shexp): ggml_backend_graph_compute failed");
+            }
+            ggml_backend_tensor_get(out, accum[b].data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        }
+        telemetry.gpu_compute_ms += elapsed_ms(sh_t0, Clock::now());
     }
 
     hiddens = std::move(accum);
@@ -2151,6 +2421,10 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
     }
 
     ggml_tensor* logits = ggml_mul_mat(ctx.get(), w_out, cur);
+    const float logit_scale = index_.hparams().logit_scale;
+    if (logit_scale > 0.0f && logit_scale != 1.0f) {
+        logits = ggml_scale(ctx.get(), logits, 1.0f / logit_scale);
+    }
     ggml_set_output(logits);
 
     ggml_cgraph* gf = ggml_new_graph(ctx.get());

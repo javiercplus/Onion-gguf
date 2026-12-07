@@ -41,6 +41,10 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
         static_cast<int64_t>(hp.ssm_inner_size);
     const int64_t s_v = static_cast<int64_t>(hp.ssm_state_size);
     const int64_t h_v = static_cast<int64_t>(hp.ssm_time_step_rank);
+    // Mamba-2 (granitemoehybrid): ssm_state is [d_state, head_dim, n_head, 1]; Gated-DeltaNet: [s_v, s_v, h_v, 1]
+    const int64_t s_dim1 = (hp.is_mamba2_hybrid() && h_v > 0 && hp.ssm_inner_size > 0)
+                               ? (static_cast<int64_t>(hp.ssm_inner_size) / h_v)
+                               : s_v;
 
     const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), kMinVramTensorAlignment);
     const size_t ctx_mem = ggml_tensor_overhead() * (recurrent_count_ * 2ULL + ple_count + 16ULL);
@@ -58,7 +62,7 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
         }
         if (has_ssm && layers[l].is_recurrent) {
             ggml_tensor* cs = ggml_new_tensor_3d(meta_ctx_.get(), GGML_TYPE_F32, d_conv_hist, conv_channels, 1);
-            ggml_tensor* ss = ggml_new_tensor_4d(meta_ctx_.get(), GGML_TYPE_F32, s_v, s_v, h_v, 1);
+            ggml_tensor* ss = ggml_new_tensor_4d(meta_ctx_.get(), GGML_TYPE_F32, s_v, s_dim1, h_v, 1);
             if (!cs || !ss) {
                 throw std::runtime_error("RecurrentState: tensor creation failed");
             }

@@ -23,6 +23,8 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
                                     ggml_tensor* router_weight,
                                     const std::vector<float>& ffn_in,
                                     int top_k,
-                                    ggml_tensor* router_bias = nullptr);
+                                    ggml_tensor* router_bias = nullptr,
+                                    bool use_sigmoid_gating = false,
+                                    ggml_tensor* exp_probs_bias = nullptr);
 
 }  // namespace onion_gguf
