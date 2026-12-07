@@ -146,7 +146,16 @@ GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
         tok.add_bos_ = gguf_get_val_bool(ctx.get(), add_bos_key);
     }
 
-    tok.has_chat_template_ = (gguf_find_key(ctx.get(), "tokenizer.chat_template") >= 0);
+    const int64_t chat_key = gguf_find_key(ctx.get(), "tokenizer.chat_template");
+    if (chat_key >= 0) {
+        tok.has_chat_template_ = true;
+        if (gguf_get_kv_type(ctx.get(), chat_key) == GGUF_TYPE_STRING) {
+            const char* tmpl = gguf_get_val_str(ctx.get(), chat_key);
+            if (tmpl != nullptr) {
+                tok.chat_template_raw_ = tmpl;
+            }
+        }
+    }
 
     if (tok.eos_id_ >= 0) {
         tok.stop_token_ids_.insert(tok.eos_id_);

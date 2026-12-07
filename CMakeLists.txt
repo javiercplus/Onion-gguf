@@ -62,6 +62,7 @@ add_library(onion_gguf STATIC
     src/kv_cache.cpp
     src/moe_router.cpp
     src/sampler.cpp
+    src/chat_template.cpp
     src/tokenizer.cpp
     src/pipeline.cpp
     src/speculative.cpp

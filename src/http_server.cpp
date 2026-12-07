@@ -620,7 +620,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         return;
     }
 
-    std::string formatted_prompt;
+    std::vector<ChatMessage> messages;
+    messages.reserve(msg_it->second.as_array().size());
     for (const auto& m : msg_it->second.as_array()) {
         if (!m.is_object()) {
             send_error(fd, 400, "Bad Request", "Each message must be an object");
@@ -634,13 +635,13 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             send_error(fd, 400, "Bad Request", "Each message requires string 'role' and 'content'");
             return;
         }
-        formatted_prompt += "<|im_start|>";
-        formatted_prompt += r_it->second.as_string();
-        formatted_prompt += "\n";
-        formatted_prompt += c_it->second.as_string();
-        formatted_prompt += "<|im_end|>\n";
+        messages.push_back(ChatMessage{r_it->second.as_string(), c_it->second.as_string()});
     }
-    formatted_prompt += "<|im_start|>assistant\n";
+    const ChatTemplateFamily active_tmpl =
+        (cfg_.chat_template == ChatTemplateFamily::Auto)
+            ? detect_chat_template(tokenizer_.chat_template(), pipeline_.index().hparams().arch)
+            : cfg_.chat_template;
+    const std::string formatted_prompt = format_chat_messages(active_tmpl, messages, true);
 
     SamplingConfig samp_cfg;
     int max_tokens = 256;

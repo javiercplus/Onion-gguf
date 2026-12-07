@@ -1,3 +1,4 @@
+#include "onion_gguf/chat_template.hpp"
 #include "onion_gguf/http_server.hpp"
 #include "onion_gguf/pipeline.hpp"
 #include "onion_gguf/speculative.hpp"
@@ -186,8 +187,9 @@ void print_usage(const char* argv0) {
               << "  --repeat-last-n <int>    Window size for repeat penalty (default: 64)\n"
               << "  --seed <uint64>          RNG seed for sampling (default: 42)\n"
               << "  --greedy                 Force greedy argmax decoding (temp=0)\n"
-              << "  --chat                   Wrap prompt in ChatML (<|im_start|>user...)\n"
-              << "  --no-chat                Disable auto ChatML even if chat_template exists\n"
+              << "  --chat                   Wrap prompt using detected/selected chat template\n"
+              << "  --no-chat                Disable auto chat template even if chat_template exists\n"
+              << "  --chat-template <name>   Chat template: auto|chatml|llama3|gemma|mistral|deepseek\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
               << "  --backend <mode>         Backend selection: auto|cuda|vulkan|cpu (default: auto)\n"
               << "  --cpu                    Force CPU backend (alias for --backend cpu)\n"
@@ -361,6 +363,8 @@ int main(int argc, char** argv) {
                 chat_flag = true;
             } else if (arg == "--no-chat") {
                 no_chat_flag = true;
+            } else if (arg == "--chat-template") {
+                srv_cfg.chat_template = onion_gguf::parse_chat_template_name(next_arg("--chat-template"));
             } else if (arg == "--gpu-device") {
                 cfg.gpu_device = std::stoi(next_arg("--gpu-device"));
             } else if (arg == "--backend") {
@@ -428,6 +432,12 @@ int main(int argc, char** argv) {
 
         const auto& hp = pipeline.index().hparams();
 
+        const onion_gguf::ChatTemplateFamily active_chat_tmpl =
+            (srv_cfg.chat_template == onion_gguf::ChatTemplateFamily::Auto)
+                ? onion_gguf::detect_chat_template(tokenizer.chat_template(), hp.arch)
+                : srv_cfg.chat_template;
+        srv_cfg.chat_template = active_chat_tmpl;
+
         const auto kv_mode = pipeline.kv_offload_mode();
         const char* kv_mode_str =
             kv_mode == onion_gguf::KvOffloadMode::Ram ? "RAM" :
@@ -439,6 +449,7 @@ int main(int argc, char** argv) {
                   << ", embd=" << hp.n_embd << ", ff=" << hp.n_ff
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
                   << "Backend    : " << pipeline.backend_device_info() << "\n"
+                  << "ChatTmpl   : " << onion_gguf::chat_template_name(active_chat_tmpl) << "\n"
                   << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n";
         if (spec_decoder) {
             std::cout << "Speculative  : "
@@ -528,7 +539,11 @@ int main(int argc, char** argv) {
         if (!tokenizer.empty()) {
             const bool use_chat = chat_flag || (!no_chat_flag && tokenizer.has_chat_template());
             const std::string effective_prompt =
-                use_chat ? ("<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n") : prompt;
+                use_chat ? onion_gguf::format_chat_messages(
+                               active_chat_tmpl,
+                               {onion_gguf::ChatMessage{"user", prompt}},
+                               true)
+                         : prompt;
             std::vector<int32_t> prompt_ids = tokenizer.encode(effective_prompt, true);
             if (prompt_ids.empty()) {
                 prompt_ids.push_back(tokenizer.bos_id() >= 0 ? tokenizer.bos_id() : 0);

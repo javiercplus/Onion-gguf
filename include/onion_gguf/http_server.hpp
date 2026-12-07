@@ -1,5 +1,6 @@
 #pragma once
 
+#include "onion_gguf/chat_template.hpp"
 #include "onion_gguf/pipeline.hpp"
 #include "onion_gguf/raii.hpp"
 #include "onion_gguf/tokenizer.hpp"
@@ -21,6 +22,7 @@ struct ServerConfig {
     std::string model_id = "onion-gguf";
     std::string cors_origin = "*";
     bool prefix_cache = true;
+    ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
     int backlog = 16;
 };
 

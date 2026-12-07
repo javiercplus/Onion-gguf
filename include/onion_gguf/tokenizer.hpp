@@ -26,6 +26,7 @@ public:
     [[nodiscard]] int32_t pad_id() const noexcept { return pad_id_; }
     [[nodiscard]] bool add_bos() const noexcept { return add_bos_; }
     [[nodiscard]] bool has_chat_template() const noexcept { return has_chat_template_; }
+    [[nodiscard]] const std::string& chat_template() const noexcept { return chat_template_raw_; }
     [[nodiscard]] bool is_special(int32_t id) const noexcept;
     [[nodiscard]] bool is_stop_token(int32_t id) const noexcept;
 
@@ -48,6 +49,7 @@ private:
     int32_t pad_id_ = -1;
     bool add_bos_ = false;
     bool has_chat_template_ = false;
+    std::string chat_template_raw_;
 };
 
 }  // namespace onion_gguf
