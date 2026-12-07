@@ -649,6 +649,7 @@ int main(int argc, char** argv) {
                 pipeline.promote_hot_experts();
             }
             next_tok = sampler.sample(logits);
+            const bool use_gpu_greedy = sampler.is_greedy() && pipeline.is_static_argmax_active();
             if (!use_chat) {
                 std::cout << prompt;
             }
@@ -661,7 +662,12 @@ int main(int argc, char** argv) {
                     break;
                 }
                 onion_gguf::TelemetryReport rep;
-                pipeline.run_token_step(next_tok, pos++, logits, rep);
+                if (use_gpu_greedy) {
+                    next_tok = pipeline.run_static_decode_greedy(next_tok, pos++, &rep);
+                    sampler.accept(next_tok);
+                } else {
+                    pipeline.run_token_step(next_tok, pos++, logits, rep);
+                }
                 sum_nvme += rep.nvme_read_ms;
                 sum_pcie += rep.pcie_transfer_ms;
                 sum_gpu  += rep.gpu_compute_ms;
@@ -678,7 +684,9 @@ int main(int argc, char** argv) {
                     (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
                     pipeline.promote_hot_experts();
                 }
-                next_tok = sampler.sample(logits);
+                if (!use_gpu_greedy) {
+                    next_tok = sampler.sample(logits);
+                }
             }
             if (!cfg.expert_map_save_path.empty() && pipeline.expert_total_count() > 0) {
                 pipeline.save_expert_map(cfg.expert_map_save_path);
@@ -688,10 +696,16 @@ int main(int argc, char** argv) {
         } else {
             // Synthetic model without GGUF vocabulary
             int32_t cur_tok = static_cast<int32_t>(prompt.empty() ? 0 : static_cast<unsigned char>(prompt[0]) % std::max(1, hp.n_vocab));
+            const bool use_gpu_greedy = sampler.is_greedy() && pipeline.is_static_argmax_active();
             for (int step = 0; step < n_predict; ++step) {
                 onion_gguf::TelemetryReport rep;
-                pipeline.run_token_step(cur_tok, pos++, logits, rep);
-                cur_tok = sampler.sample(logits);
+                if (use_gpu_greedy) {
+                    cur_tok = pipeline.run_static_decode_greedy(cur_tok, pos++, &rep);
+                    sampler.accept(cur_tok);
+                } else {
+                    pipeline.run_token_step(cur_tok, pos++, logits, rep);
+                    cur_tok = sampler.sample(logits);
+                }
                 sum_nvme += rep.nvme_read_ms;
                 sum_pcie += rep.pcie_transfer_ms;
                 sum_gpu  += rep.gpu_compute_ms;

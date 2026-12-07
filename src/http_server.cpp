@@ -775,6 +775,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     }
 
     Sampler sampler(samp_cfg);
+    const bool use_gpu_greedy = sampler.is_greedy() && pipeline_.is_static_argmax_active();
+    int32_t next_tok = client_alive ? sampler.sample(logits) : 0;
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
@@ -784,7 +786,6 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             client_alive = false;
             break;
         }
-        const int32_t next_tok = sampler.sample(logits);
         if (!tokenizer_.empty() && tokenizer_.is_stop_token(next_tok)) {
             finish_reason = "stop";
             break;
@@ -822,7 +823,13 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
 
         if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
-            pipeline_.run_token_step(next_tok, pos++, logits, rep);
+            if (use_gpu_greedy) {
+                next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
+                sampler.accept(next_tok);
+            } else {
+                pipeline_.run_token_step(next_tok, pos++, logits, rep);
+                next_tok = sampler.sample(logits);
+            }
         }
     }
 
@@ -976,6 +983,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     }
 
     Sampler sampler(samp_cfg);
+    const bool use_gpu_greedy = sampler.is_greedy() && pipeline_.is_static_argmax_active();
+    int32_t next_tok = client_alive ? sampler.sample(logits) : 0;
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
@@ -985,7 +994,6 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             client_alive = false;
             break;
         }
-        const int32_t next_tok = sampler.sample(logits);
         if (!tokenizer_.empty() && tokenizer_.is_stop_token(next_tok)) {
             finish_reason = "stop";
             break;
@@ -1019,7 +1027,13 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             if (!client_alive) break;
         }
         if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
-            pipeline_.run_token_step(next_tok, pos++, logits, rep);
+            if (use_gpu_greedy) {
+                next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
+                sampler.accept(next_tok);
+            } else {
+                pipeline_.run_token_step(next_tok, pos++, logits, rep);
+                next_tok = sampler.sample(logits);
+            }
         }
     }
 

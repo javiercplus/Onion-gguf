@@ -115,6 +115,14 @@ public:
                         TelemetryReport& telemetry);
 
     /**
+     * Zero-D2H-logit greedy decode step on StaticDecodeGraph:
+     * runs compute graph on GPU and reads back only the 4-byte argmax token ID.
+     */
+    [[nodiscard]] int32_t run_static_decode_greedy(int32_t token_id,
+                                                   int32_t pos,
+                                                   TelemetryReport* telemetry = nullptr);
+
+    /**
      * Batched forward pass for speculative verification (n_tokens = K + 1).
      * Reuses each layer's non-expert weights once across the batch and unions
      * active MoE experts across all tokens in the batch so each expert tensor
@@ -160,6 +168,9 @@ public:
     [[nodiscard]] ggml_type kv_type() const noexcept { return kv_cache_.kv_type(); }
     [[nodiscard]] bool is_kv_type_auto() const noexcept { return kv_type_auto_; }
     [[nodiscard]] bool is_static_decode_active() const noexcept { return static_decode_.active; }
+    [[nodiscard]] bool is_static_argmax_active() const noexcept {
+        return static_decode_.active && static_decode_.argmax_t != nullptr;
+    }
     [[nodiscard]] static ggml_type resolve_kv_type(const PipelineConfig& config,
                                                    ggml_backend_t backend,
                                                    const GgufIndex& idx,
@@ -288,12 +299,14 @@ private:
         ggml_tensor* kq_mask_t = nullptr;
         ggml_tensor* kq_mask_swa_t = nullptr;
         ggml_tensor* logits_t = nullptr;
+        ggml_tensor* argmax_t = nullptr;
 
         std::vector<ggml_fp16_t> mask_host;
         std::vector<ggml_fp16_t> mask_swa_host;
     };
 
     void build_static_decode_graph();
+    void prepare_static_decode_inputs(int32_t token_id, int32_t pos);
     void run_static_decode_step(int32_t token_id,
                                 int32_t pos,
                                 std::vector<float>& out_logits,

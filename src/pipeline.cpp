@@ -2760,6 +2760,14 @@ void DoubleBufferedPipeline::build_static_decode_graph() {
         }
     }
 
+    if (ggml_tensor* cand_argmax = ggml_argmax(sg.ctx.get(), sg.logits_t);
+        cand_argmax != nullptr && ggml_backend_supports_op(compute_backend_.get(), cand_argmax)) {
+        sg.argmax_t = cand_argmax;
+        ggml_set_name(sg.argmax_t, "static_argmax");
+        ggml_set_output(sg.argmax_t);
+        ggml_build_forward_expand(sg.graph, sg.argmax_t);
+    }
+
     sg.allocr.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(compute_backend_.get())));
     if (!sg.allocr ||
         !ggml_gallocr_reserve(sg.allocr.get(), sg.graph) ||
@@ -2775,13 +2783,7 @@ void DoubleBufferedPipeline::build_static_decode_graph() {
     static_decode_ = std::move(sg);
 }
 
-void DoubleBufferedPipeline::run_static_decode_step(int32_t token_id,
-                                                    int32_t pos,
-                                                    std::vector<float>& out_logits,
-                                                    TelemetryReport& telemetry) {
-    telemetry = TelemetryReport{};
-    const auto wall_start = Clock::now();
-
+void DoubleBufferedPipeline::prepare_static_decode_inputs(int32_t token_id, int32_t pos) {
     const size_t n_ctx = kv_cache_.ctx_size();
     const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
@@ -2805,6 +2807,16 @@ void DoubleBufferedPipeline::run_static_decode_step(int32_t token_id,
 
     ggml_backend_tensor_set(static_decode_.tok_id_t, &token_id, 0, sizeof(token_id));
     ggml_backend_tensor_set(static_decode_.pos_t, &pos, 0, sizeof(pos));
+}
+
+void DoubleBufferedPipeline::run_static_decode_step(int32_t token_id,
+                                                    int32_t pos,
+                                                    std::vector<float>& out_logits,
+                                                    TelemetryReport& telemetry) {
+    telemetry = TelemetryReport{};
+    const auto wall_start = Clock::now();
+
+    prepare_static_decode_inputs(token_id, pos);
 
     const auto gpu_t0 = Clock::now();
     if (ggml_backend_graph_compute(compute_backend_.get(), static_decode_.graph) != GGML_STATUS_SUCCESS) {
@@ -2826,6 +2838,52 @@ void DoubleBufferedPipeline::run_static_decode_step(int32_t token_id,
     telemetry.effective_tokens_per_sec =
         telemetry.wall_token_ms > 0.0 ? (1000.0 / telemetry.wall_token_ms) : 0.0;
     telemetry.layers_executed = static_cast<size_t>(index_.hparams().active_layer_count());
+}
+
+int32_t DoubleBufferedPipeline::run_static_decode_greedy(int32_t token_id,
+                                                         int32_t pos,
+                                                         TelemetryReport* telemetry) {
+    if (pos < 0 || static_cast<size_t>(pos) >= kv_cache_.ctx_size()) {
+        throw std::out_of_range("DoubleBufferedPipeline::run_static_decode_greedy: pos exceeds ctx_size");
+    }
+    if (!static_decode_.active || static_decode_.argmax_t == nullptr) {
+        std::vector<float> logits;
+        TelemetryReport local_rep;
+        run_token_step(token_id, pos, logits, local_rep);
+        if (telemetry != nullptr) {
+            *telemetry = local_rep;
+        }
+        const auto it = std::max_element(logits.begin(), logits.end());
+        return static_cast<int32_t>(std::distance(logits.begin(), it));
+    }
+
+    TelemetryReport local_rep;
+    const auto wall_start = Clock::now();
+
+    prepare_static_decode_inputs(token_id, pos);
+
+    const auto gpu_t0 = Clock::now();
+    if (ggml_backend_graph_compute(compute_backend_.get(), static_decode_.graph) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("run_static_decode_greedy: ggml_backend_graph_compute failed");
+    }
+    const auto gpu_t1 = Clock::now();
+
+    int32_t next_tok = 0;
+    ggml_backend_tensor_get(static_decode_.argmax_t, &next_tok, 0, sizeof(next_tok));
+
+    kv_cache_.record_token(token_id, pos);
+    ++profiled_tokens_;
+    const auto wall_end = Clock::now();
+
+    if (telemetry != nullptr) {
+        local_rep.gpu_compute_ms = elapsed_ms(gpu_t0, gpu_t1);
+        local_rep.wall_token_ms  = elapsed_ms(wall_start, wall_end);
+        local_rep.effective_tokens_per_sec =
+            local_rep.wall_token_ms > 0.0 ? (1000.0 / local_rep.wall_token_ms) : 0.0;
+        local_rep.layers_executed = static_cast<size_t>(index_.hparams().active_layer_count());
+        *telemetry = local_rep;
+    }
+    return next_tok;
 }
 
 void DoubleBufferedPipeline::run_token_step(int32_t token_id,
