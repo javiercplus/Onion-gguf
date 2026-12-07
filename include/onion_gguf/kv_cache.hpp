@@ -24,9 +24,10 @@ struct KvSnapshot {
     std::vector<int32_t> tokens;
     std::vector<std::vector<uint8_t>> k_data;
     std::vector<std::vector<uint8_t>> v_data;
+    std::vector<uint8_t> recurrent_data;  // Optional RecurrentState snapshot (exact checkpoint only)
 
     [[nodiscard]] size_t total_bytes() const noexcept {
-        size_t sum = 0;
+        size_t sum = recurrent_data.size();
         for (const auto& k : k_data) sum += k.size();
         for (const auto& v : v_data) sum += v.size();
         return sum;

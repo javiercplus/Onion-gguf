@@ -91,6 +91,7 @@ struct PipelineConfig {
     bool pinned_dma = true;
     bool use_mmap = true;
     size_t hybrid_prefill_threshold = 32;  // >= N tokens runs RAM-resident MoE experts on CPU-AVX2
+    size_t prefill_batch_size = 256;       // Massive prefill batch size (256-512) to amortize MoE RAM weights
     bool verbose = false;
     int n_threads = 0;                   // 0 = auto-detect physical CPU cores (fallback: hw_concurrency / 2)
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
@@ -134,7 +135,8 @@ public:
     void run_token_batch(std::span<const int32_t> token_ids,
                          int32_t start_pos,
                          std::vector<std::vector<float>>& out_logits,
-                         TelemetryReport& telemetry);
+                         TelemetryReport& telemetry,
+                         bool only_last_logits = false);
 
     void reset_kv_cache() {
         kv_cache_.clear();
@@ -147,14 +149,28 @@ public:
     [[nodiscard]] size_t kv_cached_token_count() const noexcept {
         return kv_cache_.cached_tokens().size();
     }
+    [[nodiscard]] bool has_recurrent_state() const noexcept {
+        return recurrent_state_.vram_bytes() > 0;
+    }
     [[nodiscard]] bool supports_kv_snapshot() const noexcept {
-        return recurrent_state_.vram_bytes() == 0;
+        return true;
     }
     [[nodiscard]] KvSnapshot export_kv_snapshot(size_t n_tokens) const {
-        return kv_cache_.export_prefix_snapshot(n_tokens);
+        KvSnapshot snap = kv_cache_.export_prefix_snapshot(n_tokens);
+        if (recurrent_state_.vram_bytes() > 0 && n_tokens == kv_cache_.cached_tokens().size()) {
+            snap.recurrent_data = recurrent_state_.export_snapshot();
+        }
+        return snap;
     }
     void import_kv_snapshot(const KvSnapshot& snap, size_t n_tokens) {
         kv_cache_.import_prefix_snapshot(snap, n_tokens);
+        if (recurrent_state_.vram_bytes() > 0) {
+            if (!snap.recurrent_data.empty() && n_tokens == snap.tokens.size()) {
+                recurrent_state_.import_snapshot(snap.recurrent_data);
+            } else {
+                recurrent_state_.clear();
+            }
+        }
     }
 
     [[nodiscard]] const GgufIndex& index() const noexcept { return index_; }
@@ -175,6 +191,7 @@ public:
     [[nodiscard]] bool is_mmap_active() const noexcept { return mmap_file_.valid(); }
     [[nodiscard]] bool expert_ram_mapped() const noexcept { return expert_cache_.ram_mapped(); }
     [[nodiscard]] size_t hybrid_prefill_threshold() const noexcept { return hybrid_prefill_threshold_; }
+    [[nodiscard]] size_t prefill_batch_size() const noexcept { return prefill_batch_size_; }
     [[nodiscard]] bool is_verbose() const noexcept { return verbose_; }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
@@ -246,6 +263,13 @@ private:
                                 const std::vector<float>& ple_emb,
                                 std::vector<float>& hidden,
                                 TelemetryReport& telemetry);
+    void execute_qwen4exp_layer_batch(int layer_idx,
+                                      int32_t start_pos,
+                                      size_t vram_slot,
+                                      bool pinned,
+                                      const std::vector<std::vector<float>>& ple_embs,
+                                      std::vector<std::vector<float>>& hiddens,
+                                      TelemetryReport& telemetry);
     void fetch_ple_embedding(int32_t token_id,
                              int32_t pos,
                              std::vector<float>& out_ple_emb,
@@ -288,7 +312,14 @@ private:
     size_t expert_cap_bytes_ = 0;
     bool allow_pinned_dma_ = true;
     size_t hybrid_prefill_threshold_ = 32;
+    size_t prefill_batch_size_ = 256;
     bool verbose_ = false;
+
+    // Reusable 64B-aligned L3 scratchpad for Decompress-Once batch MoE weights (F16)
+    AlignedHostBuffer moe_l3_gate_;
+    AlignedHostBuffer moe_l3_up_;
+    AlignedHostBuffer moe_l3_down_;
+    std::vector<float> moe_dequant_row_tmp_;
     std::string expert_map_save_path_;
     std::vector<std::vector<uint64_t>> expert_freq_;
     size_t profiled_tokens_ = 0;

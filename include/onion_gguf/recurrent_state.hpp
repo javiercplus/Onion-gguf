@@ -31,6 +31,9 @@ public:
 
     void clear();
 
+    [[nodiscard]] std::vector<uint8_t> export_snapshot() const;
+    void import_snapshot(const std::vector<uint8_t>& snap);
+
     [[nodiscard]] ggml_tensor* conv_state(int layer_idx) const;
     [[nodiscard]] ggml_tensor* ssm_state(int layer_idx) const;
     [[nodiscard]] ggml_tensor* ple_conv_state(int layer_idx) const;

@@ -139,6 +139,67 @@ void RecurrentState::clear() {
     }
 }
 
+std::vector<uint8_t> RecurrentState::export_snapshot() const {
+    if (!vram_buffer_ || vram_bytes_ == 0) {
+        return {};
+    }
+    size_t total = 0;
+    auto add_sz = [&](const std::vector<ggml_tensor*>& vec) {
+        for (ggml_tensor* t : vec) {
+            if (t) total += ggml_nbytes(t);
+        }
+    };
+    add_sz(conv_states_);
+    add_sz(ssm_states_);
+    add_sz(ple_conv_states_);
+
+    std::vector<uint8_t> out(total);
+    size_t off = 0;
+    auto copy_out = [&](const std::vector<ggml_tensor*>& vec) {
+        for (ggml_tensor* t : vec) {
+            if (!t) continue;
+            const size_t n = ggml_nbytes(t);
+            ggml_backend_tensor_get(t, out.data() + off, 0, n);
+            off += n;
+        }
+    };
+    copy_out(conv_states_);
+    copy_out(ssm_states_);
+    copy_out(ple_conv_states_);
+    return out;
+}
+
+void RecurrentState::import_snapshot(const std::vector<uint8_t>& snap) {
+    if (!vram_buffer_ || vram_bytes_ == 0) {
+        return;
+    }
+    size_t expected = 0;
+    auto add_sz = [&](const std::vector<ggml_tensor*>& vec) {
+        for (ggml_tensor* t : vec) {
+            if (t) expected += ggml_nbytes(t);
+        }
+    };
+    add_sz(conv_states_);
+    add_sz(ssm_states_);
+    add_sz(ple_conv_states_);
+    if (snap.size() != expected) {
+        clear();
+        return;
+    }
+    size_t off = 0;
+    auto copy_in = [&](const std::vector<ggml_tensor*>& vec) {
+        for (ggml_tensor* t : vec) {
+            if (!t) continue;
+            const size_t n = ggml_nbytes(t);
+            ggml_backend_tensor_set(t, snap.data() + off, 0, n);
+            off += n;
+        }
+    };
+    copy_in(conv_states_);
+    copy_in(ssm_states_);
+    copy_in(ple_conv_states_);
+}
+
 ggml_tensor* RecurrentState::conv_state(int layer_idx) const {
     if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= conv_states_.size()) {
         return nullptr;
