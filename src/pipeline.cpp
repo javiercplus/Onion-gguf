@@ -98,21 +98,42 @@ bool backend_is_cuda(ggml_backend_t backend) noexcept {
 #endif
 }
 
-bool cuda_fattn_head_dim_supported(int64_t head_dim) noexcept {
-    switch (head_dim) {
-        case 64:
-        case 80:
-        case 96:
-        case 112:
-        case 128:
-        case 256:
-            return true;
-        default:
-            return false;
+bool probe_flash_attn_support(ggml_backend_t backend, const GgufIndex& idx, ggml_type kv_type) noexcept {
+    if (!backend) {
+        return false;
     }
+    const auto& hp = idx.hparams();
+    const int64_t n_head    = std::max<int64_t>(1, hp.n_head);
+    const int64_t n_head_kv = hp.n_head_kv > 0 ? hp.n_head_kv : n_head;
+    int64_t head_dim = hp.key_length > 0 ? hp.key_length : (hp.n_embd / n_head);
+    if (head_dim <= 0) {
+        return false;
+    }
+    // ggml_flash_attn_ext requires 16-byte aligned row strides on Q (F32 => head_dim % 4 == 0)
+    if ((head_dim * static_cast<int64_t>(sizeof(float))) % 16 != 0) {
+        return false;
+    }
+    if (ggml_is_quantized(kv_type) && (head_dim % ggml_blck_size(kv_type) != 0)) {
+        return false;
+    }
+    const size_t ctx_size = ggml_tensor_overhead() * 8;
+    ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor* q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, head_dim, 1, n_head, 1);
+    ggml_tensor* k = ggml_new_tensor_4d(ctx.get(), kv_type, head_dim, 1, n_head_kv, 1);
+    ggml_tensor* v = ggml_new_tensor_4d(ctx.get(), kv_type, head_dim, 1, n_head_kv, 1);
+    if (!q || !k || !v) {
+        return false;
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    ggml_tensor* fa = ggml_flash_attn_ext(ctx.get(), q, k, v, nullptr, scale, 0.0f, 0.0f);
+    return fa != nullptr && ggml_backend_supports_op(backend, fa);
 }
 
 AttentionResult build_gqa_attention(ggml_context* ctx,
+                                    ggml_backend_t backend,
                                     const ModelHyperparams& hparams,
                                     const LayerTensorView& weights,
                                     const std::string& prefix,
@@ -121,7 +142,8 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
                                     int32_t pos,
                                     ggml_tensor* k_cache,
                                     ggml_tensor* v_cache,
-                                    bool is_cuda) {
+                                    bool is_cuda,
+                                    bool flash_attn_enabled) {
     ggml_tensor* wq = weights.get(prefix + "attn_q.weight");
     ggml_tensor* wk = weights.get(prefix + "attn_k.weight");
     ggml_tensor* wv = weights.get(prefix + "attn_v.weight");
@@ -195,21 +217,26 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     ggml_tensor* v_view = ggml_view_3d(ctx, v_cache, head_dim, n_head_kv, n_kv, head_bytes, v_cache->nb[1], 0);
 
     ggml_tensor* attn_ctx = nullptr;
-    const bool use_cuda_flash_attn =
-        is_cuda &&
-        (k_view->type == GGML_TYPE_Q8_0 || k_view->type == GGML_TYPE_F16) &&
-        (v_view->type == GGML_TYPE_Q8_0 || v_view->type == GGML_TYPE_F16) &&
-        cuda_fattn_head_dim_supported(head_dim);
+    const bool can_try_flash_attn =
+        flash_attn_enabled &&
+        backend != nullptr &&
+        (q_perm->nb[1] % 16 == 0 && q_perm->nb[2] % 16 == 0 && q_perm->nb[3] % 16 == 0) &&
+        (k_view->type == GGML_TYPE_F16 || k_view->type == GGML_TYPE_Q8_0 || k_view->type == GGML_TYPE_F32) &&
+        (v_view->type == GGML_TYPE_F16 || v_view->type == GGML_TYPE_Q8_0 || v_view->type == GGML_TYPE_F32) &&
+        (!ggml_is_quantized(k_view->type) || (head_dim % ggml_blck_size(k_view->type) == 0));
 
-    if (use_cuda_flash_attn) {
-        // Native CUDA FlashAttention fast-path: keeps K and V in native Q8_0/F16
-        // without F32 upcast or V transpose (Turing sm_75 vec/Tensor Core kernels).
-        ggml_tensor* k_perm = ggml_permute(ctx, k_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
-        ggml_tensor* v_perm = ggml_permute(ctx, v_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
-        attn_ctx = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, nullptr, scale, 0.0f, 0.0f);
-    } else {
-        // On CUDA with non-FA head_dim (e.g. head_dim=32 in synthetic models),
-        // keep K in native Q8_0 inside ggml_mul_mat when head_dim % QK8_0 == 0.
+    if (can_try_flash_attn) {
+        // Fused FlashAttention: handles GQA and native F16/Q8_0 KV without upcast or V transpose
+        ggml_tensor* k_perm_fa = ggml_permute(ctx, k_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
+        ggml_tensor* v_perm_fa = ggml_permute(ctx, v_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
+        ggml_tensor* fa_node   = ggml_flash_attn_ext(ctx, q_perm, k_perm_fa, v_perm_fa, nullptr, scale, 0.0f, 0.0f);
+        if (fa_node != nullptr && ggml_backend_supports_op(backend, fa_node)) {
+            attn_ctx = fa_node;
+        }
+    }
+
+    if (attn_ctx == nullptr) {
+        // Standard attention fallback (keep K in native Q8_0 on CUDA when head_dim % QK8_0 == 0)
         const bool k_native = (k_view->type == GGML_TYPE_F32 || k_view->type == GGML_TYPE_F16) ||
                               (is_cuda && k_view->type == GGML_TYPE_Q8_0 &&
                                (head_dim % ggml_blck_size(GGML_TYPE_Q8_0) == 0));
@@ -360,6 +387,9 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     if (!graph_allocr_) {
         throw std::runtime_error("DoubleBufferedPipeline: ggml_gallocr_new failed");
     }
+
+    flash_attn_active_ =
+        config.flash_attn && probe_flash_attn_support(compute_backend_.get(), index_, kv_cache_.kv_type());
 
     const size_t align = std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment);
     size_t embd_vram_bytes = 0;
@@ -685,8 +715,8 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     cur = ggml_mul(ctx.get(), cur, attn_norm);
 
     const AttentionResult attn = build_gqa_attention(
-        ctx.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-        kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx), is_cuda_);
+        ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
+        kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx), is_cuda_, flash_attn_active_);
     ggml_tensor* h = ggml_add(ctx.get(), x, attn.attn_out);
 
     ggml_tensor* ffn_in = ggml_rms_norm(ctx.get(), h, eps);
@@ -758,8 +788,8 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
 
         ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
         const AttentionResult attn = build_gqa_attention(
-            ctx.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-            kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx), is_cuda_);
+            ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
+            kv_cache_.k_tensor(layer_idx), kv_cache_.v_tensor(layer_idx), is_cuda_, flash_attn_active_);
         ggml_tensor* h        = ggml_add(ctx.get(), x, attn.attn_out);
         ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);

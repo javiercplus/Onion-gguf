@@ -59,6 +59,7 @@ struct PipelineConfig {
     bool use_gpu = true;
     int gpu_device = 0;
     BackendPreference backend = BackendPreference::Auto;
+    bool flash_attn = true;
 };
 
 /**
@@ -99,6 +100,7 @@ public:
     [[nodiscard]] bool is_q8_kv_fast_path() const noexcept {
         return is_cuda_ && kv_cache_.kv_type() == GGML_TYPE_Q8_0;
     }
+    [[nodiscard]] bool is_flash_attn_active() const noexcept { return flash_attn_active_; }
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
@@ -132,6 +134,7 @@ private:
     ggml_backend_ptr compute_backend_;
     ggml_backend_ptr transfer_backend_;
     bool is_cuda_ = false;
+    bool flash_attn_active_ = false;
     int gpu_device_ = 0;
     GgufIndex index_;
     IoUringReader reader_;
