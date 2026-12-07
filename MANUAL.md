@@ -234,10 +234,26 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ---
 
-## 6. Running the Test & Leak Audit Suite
+## 6. Supported Model Architectures & Tested Models
+
+> **Note:** `gemma` / `gemma2` / `gemma3` architectures are **explicitly excluded**.
+
+| GGUF `general.architecture` | Model Families / Tested Models | Key Kernel & Forward-Graph Features | Auto-Detected `--chat` Template |
+| :--- | :--- | :--- | :--- |
+| **`qwen2` / `qwen2moe`** | Qwen2.5 Dense (`0.5B`–`72B`, Coder, Math), Qwen2.5-MoE (`Qwen2.5-Coder-3B-Instruct-Q4_K_M`) | GQA, QKV biases (`attn_{q,k,v}.bias`), NEOX RoPE (`freq_base=1e6`), YaRN RoPE scaling, dense 3-tier layer spill (`VRAM → Pinned RAM → io_uring Disk`), gated shared experts (`qwen2moe`) | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
+| **`qwen3` / `qwen3moe`** | Qwen3 Dense & MoE (`Qwen3-30B-A3B-Q4_K_M`, 128 experts, `top_k=8`) | Per-head QK-Norm (`attn_{q,k}_norm`), GQA, NEOX RoPE, FlashAttention (`ggml_flash_attn_ext`), 3-tier `ExpertTierCache`, hot-expert profiling | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
+| **`qwen4exp`** | Qwen4 Hybrid (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XS`, 256 experts + 11 GiB PLE) | Hybrid Gated-DeltaNet SSM (`ggml_ssm_conv` + `ggml_gated_delta_net_ext`, sigmoid output gate) + Gated Full-Attention + 4-stream `GatedResidual` Hyper-Connections + **zero-VRAM on-demand `io_uring` PLE lookup** on `blk.1` | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
+| **`gpt-oss`** | OpenAI `gpt-oss-20b` (32 experts), `gpt-oss-120b` (128 experts) | Native `GGML_TYPE_MXFP4` experts, clamped SwiGLU (`ggml_swiglu_oai`), router & per-expert biases, Attention Sinks (`ggml_flash_attn_ext_set_sinks`), alternating SWA (`window=128`), YaRN RoPE | `harmony` (`<\|start\|>role<\|message\|>...<\|end\|>`) |
+| **`bailingmoe` / `bailingmoe2`** | InclusionAI Ling (`Ling-Lite`, `Ling-Plus`, `Ling-2.0`, 64/256 experts) | Per-head QK-Norm, partial NEOX RoPE (`rope.dimension_count`), sigmoid router gating with `exp_probs_b` bias, resident shared experts (`ffn_*_shexp`) | `ling` (`<role>HUMAN</role>...<\|role_end\|>`) or `chatml` |
+| **`granitemoe` / `granitemoehybrid`** | IBM Granite 3.x MoE & Granite 4.0 Hybrid | `embedding_scale`, `residual_scale`, `attention.scale`, `1 / logit_scale`, NoPE (`rope.type=none`), Mamba-2 SSM (`ggml_ssm_conv` + `ggml_ssm_scan`) hybrid MoE + shared experts | `granite` (`<\|start_of_role\|>...<\|end_of_role\|>...<\|end_of_text\|>`) |
+| **`llama` / `mistral`** | Llama 3.x, Mistral / Mixtral dense GQA models | Standard/NEOX RoPE, GQA, FlashAttention, dense 3-tier layer spill (`VRAM → Pinned RAM → io_uring Disk`) | `llama3` (`<\|start_header_id\|>`) / `mistral` (`[INST]`) |
+
+---
+
+## 7. Running the Test & Leak Audit Suite
 
 ```bash
-ctest --test-dir build --output-on-failure -V
+ctest --test-dir build-cuda --output-on-failure -V
 ```
 
-All 5 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`) verify functional correctness plus `/proc/self/fd` file-descriptor balance and `mallinfo2()` steady-state heap balance (`0` leaks).
+All 10 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`, `phase8_speculative`, `phase9_qwen4exp`, `phase10_gpt_oss`, `phase11_ling_granite`, `phase12_qwen25`) verify functional correctness plus `/proc/self/fd` file-descriptor balance and `mallinfo2()` steady-state heap balance (`0` leaks).

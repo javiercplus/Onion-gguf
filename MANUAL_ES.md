@@ -234,10 +234,26 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ---
 
-## 6. Suite de Pruebas y Auditoría de Memoria
+## 6. Arquitecturas Soportadas y Modelos Probados
+
+> **Nota:** Las arquitecturas `gemma` / `gemma2` / `gemma3` están **explícitamente excluidas**.
+
+| GGUF `general.architecture` | Familias / Modelos Probados | Características Clave de Kernels y Grafo | Plantilla `--chat` Auto-Detectada |
+| :--- | :--- | :--- | :--- |
+| **`qwen2` / `qwen2moe`** | Qwen2.5 Denso (`0.5B`–`72B`, Coder, Math), Qwen2.5-MoE (`Qwen2.5-Coder-3B-Instruct-Q4_K_M`) | GQA, sesgos QKV (`attn_{q,k,v}.bias`), RoPE NEOX (`freq_base=1e6`), escalado YaRN RoPE, volcado denso en 3 niveles (`VRAM → RAM Fijada → Disco io_uring`), expertos compartidos con compuerta (`qwen2moe`) | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
+| **`qwen3` / `qwen3moe`** | Qwen3 Denso y MoE (`Qwen3-30B-A3B-Q4_K_M`, 128 expertos, `top_k=8`) | QK-Norm por cabeza (`attn_{q,k}_norm`), GQA, RoPE NEOX, FlashAttention (`ggml_flash_attn_ext`), `ExpertTierCache` en 3 niveles, perfilado de expertos calientes | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
+| **`qwen4exp`** | Qwen4 Híbrido (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XS`, 256 expertos + 11 GiB PLE) | Híbrido Gated-DeltaNet SSM (`ggml_ssm_conv` + `ggml_gated_delta_net_ext`, compuerta sigmoide) + Atención Completa con Compuerta + Hyper-Connections `GatedResidual` de 4 flujos + **búsqueda PLE bajo demanda por `io_uring` con 0 MiB en VRAM** en `blk.1` | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
+| **`gpt-oss`** | OpenAI `gpt-oss-20b` (32 expertos), `gpt-oss-120b` (128 expertos) | Expertos nativos `GGML_TYPE_MXFP4`, SwiGLU acotado (`ggml_swiglu_oai`), sesgos de router y por experto, Attention Sinks (`ggml_flash_attn_ext_set_sinks`), SWA alternado (`window=128`), YaRN RoPE | `harmony` (`<\|start\|>role<\|message\|>...<\|end\|>`) |
+| **`bailingmoe` / `bailingmoe2`** | InclusionAI Ling (`Ling-Lite`, `Ling-Plus`, `Ling-2.0`, 64/256 expertos) | QK-Norm por cabeza, RoPE NEOX parcial (`rope.dimension_count`), enrutamiento sigmoide con sesgo `exp_probs_b`, expertos compartidos residentes (`ffn_*_shexp`) | `ling` (`<role>HUMAN</role>...<\|role_end\|>`) o `chatml` |
+| **`granitemoe` / `granitemoehybrid`** | IBM Granite 3.x MoE y Granite 4.0 Híbrido | `embedding_scale`, `residual_scale`, `attention.scale`, `1 / logit_scale`, NoPE (`rope.type=none`), Mamba-2 SSM (`ggml_ssm_conv` + `ggml_ssm_scan`) híbrido MoE + expertos compartidos | `granite` (`<\|start_of_role\|>...<\|end_of_role\|>...<\|end_of_text\|>`) |
+| **`llama` / `mistral`** | Llama 3.x, Mistral / Mixtral densos con GQA | RoPE estándar/NEOX, GQA, FlashAttention, volcado denso en 3 niveles (`VRAM → RAM Fijada → Disco io_uring`) | `llama3` (`<\|start_header_id\|>`) / `mistral` (`[INST]`) |
+
+---
+
+## 7. Suite de Pruebas y Auditoría de Memoria
 
 ```bash
-ctest --test-dir build --output-on-failure -V
+ctest --test-dir build-cuda --output-on-failure -V
 ```
 
-Las 5 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`) verifican exactitud funcional, balance de descriptores `/proc/self/fd` y balance de heap `mallinfo2()` (`0` fugas).
+Las 10 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`, `phase8_speculative`, `phase9_qwen4exp`, `phase10_gpt_oss`, `phase11_ling_granite`, `phase12_qwen25`) verifican exactitud funcional, balance de descriptores `/proc/self/fd` y balance de heap `mallinfo2()` (`0` fugas).
