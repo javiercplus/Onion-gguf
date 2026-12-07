@@ -67,6 +67,7 @@ struct LayerPlan {
     bool is_recurrent = false;            // True for Gated-DeltaNet / SSM linear-attention layers
     bool is_nextn = false;                // True for MTP next-N prediction layers (skipped in decode)
     bool is_ple = false;                  // True for Per-Layer n-gram Embedding (PLE) layers
+    bool is_swa = false;                  // True for Sliding Window Attention (SWA) layers (e.g. gpt-oss even layers)
     std::vector<TensorLocation> tensors;  // Dense/attention tensors sorted by aligned_offset
     MoeExpertTable moe;
     size_t total_aligned_io_bytes = 0;    // Sum of aligned_size across non-expert tensors
@@ -91,6 +92,13 @@ struct ModelHyperparams {
     int rope_dimension_count = 0;
     int context_length = 4096;
     size_t alignment = 32;
+
+    // GPT-OSS / Alternating SWA + YaRN RoPE + Clamped SwiGLU metadata
+    int sliding_window = 0;
+    std::string rope_scaling_type;
+    float rope_scaling_factor = 1.0f;
+    int rope_orig_ctx = 0;
+    float swiglu_limit = 7.0f;
 
     // Hybrid SSM (Gated-DeltaNet) + Hyper-Connections (qwen4exp)
     int ssm_conv_kernel = 0;
@@ -131,6 +139,9 @@ struct ModelHyperparams {
     }
     [[nodiscard]] bool is_qwen4exp() const noexcept {
         return arch == "qwen4exp" || hc_count > 1;
+    }
+    [[nodiscard]] bool is_gpt_oss() const noexcept {
+        return arch == "gpt-oss";
     }
 };
 

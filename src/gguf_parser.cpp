@@ -60,9 +60,12 @@ int parse_block_index(std::string_view name) noexcept {
 }
 
 bool is_resident_layer_tensor(std::string_view name) noexcept {
-    // MoE routers and optional shared experts are small and kept resident.
+    // MoE routers, small per-expert bias tables (gpt-oss), and optional shared experts are kept resident.
     return name.find("ffn_gate_inp") != std::string_view::npos ||
-           name.find("shexp") != std::string_view::npos;
+           name.find("shexp") != std::string_view::npos ||
+           name.ends_with("ffn_gate_exps.bias") ||
+           name.ends_with("ffn_up_exps.bias") ||
+           name.ends_with("ffn_down_exps.bias");
 }
 
 bool is_auxiliary_non_block_tensor(std::string_view name) noexcept {
@@ -86,7 +89,13 @@ TensorLocation MoeExpertTable::slice_for_expert(const TensorLocation& packed,
     if (n_experts <= 0 || expert_id < 0 || expert_id >= n_experts) {
         throw std::out_of_range("MoeExpertTable::slice_for_expert: invalid expert_id");
     }
-    const size_t slice_bytes = packed.raw_size / static_cast<size_t>(n_experts);
+    const size_t row_bytes = ggml_row_size(packed.type, packed.ne[0]);
+    const size_t computed_slice = (row_bytes > 0 && packed.ne[1] > 0)
+                                      ? row_bytes * static_cast<size_t>(packed.ne[1])
+                                      : 0;
+    const size_t slice_bytes = (computed_slice > 0)
+                                   ? computed_slice
+                                   : (packed.raw_size / static_cast<size_t>(n_experts));
     TensorLocation slice;
     slice.name            = slice_name;
     slice.type            = packed.type;
@@ -137,6 +146,16 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     index.hparams_.rope_freq_base = get_float_kv(ctx.get(), arch + ".rope.freq_base", 10000.0f);
     index.hparams_.rope_dimension_count = get_int_kv(ctx.get(), arch + ".rope.dimension_count", 0);
     index.hparams_.context_length = get_int_kv(ctx.get(), arch + ".context_length", 4096);
+
+    // GPT-OSS / Alternating SWA + YaRN RoPE + Clamped SwiGLU metadata
+    index.hparams_.sliding_window      = get_int_kv(ctx.get(), arch + ".attention.sliding_window", 0);
+    index.hparams_.rope_scaling_factor = get_float_kv(ctx.get(), arch + ".rope.scaling.factor", 1.0f);
+    index.hparams_.rope_orig_ctx       = get_int_kv(ctx.get(), arch + ".rope.scaling.original_context_length", 0);
+    index.hparams_.swiglu_limit        = get_float_kv(ctx.get(), arch + ".expert_swiglu_limit", 7.0f);
+    if (const int64_t rst_id = gguf_find_key(ctx.get(), (arch + ".rope.scaling.type").c_str());
+        rst_id >= 0 && gguf_get_kv_type(ctx.get(), rst_id) == GGUF_TYPE_STRING) {
+        index.hparams_.rope_scaling_type = gguf_get_val_str(ctx.get(), rst_id);
+    }
 
     // Hybrid SSM (Gated-DeltaNet) & Hyper-Connections metadata (qwen4exp)
     index.hparams_.ssm_conv_kernel         = get_int_kv(ctx.get(), arch + ".ssm.conv_kernel", 0);
@@ -249,6 +268,10 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
                     index.layers_[l].is_ple = true;
                     break;
                 }
+            }
+            if (index.hparams_.sliding_window > 0 && index.hparams_.is_gpt_oss()) {
+                // gpt-oss uses alternating SWA pattern (even layers = SWA, odd layers = full attention)
+                index.layers_[l].is_swa = (l % 2 == 0);
             }
         }
     }
