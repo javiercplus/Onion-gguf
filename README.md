@@ -15,20 +15,30 @@ Zero-copy C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`)
 - **Fused FlashAttention (`ggml_flash_attn_ext`) & Native Quantized KV (`F16`/`Q8_0`/`Q4_0`):** Handles GQA (`n_head != n_head_kv`), Qwen3/Qwen4 QK-Norm, NEOX RoPE (`ggml_rope_ext`), and Longest-Common-Prefix (LCP) KV cache reuse natively without upcasting quantized KV views.
 - **Granular Per-Component Tier Policies:** Independently tune `--vram-budget`, `--ram-budget`, `--weights-tier`, `--experts-preload`, `--experts-preload-cap`, `--kv-offload`, `--flash-attn`, and `--pinned-dma` for any GPU/RAM/NVMe hardware profile.
 - **CUDA, Vulkan & CPU Backends (`--backend auto|cuda|vulkan|cpu`):** Auto-prioritizes `CUDA0` (Turing `sm_75`+ FP16 Tensor Cores), falling back seamlessly to `Vulkan0` and CPU.
-- **Zero-Dependency OpenAI Server:** Built-in HTTP/1.1 + SSE server (`onion-gguf-server`) with full CORS preflight and pure C++20 GGUF BPE tokenization.
+- **Supported Model Architectures (Dense, MoE & Hybrid SSM):**
+  - **Qwen2.5 (`qwen2` / `qwen2moe`):** Dense (`0.5B`–`72B`, Coder/Math) with QKV biases, YaRN RoPE, and 3-tier dense layer spill (`VRAM -> Pinned RAM -> io_uring Disk`), plus `qwen2moe` gated shared experts.
+  - **Qwen3 (`qwen3` / `qwen3moe`):** QK-Norm, GQA, NEOX RoPE, and 128-expert sparse streaming (`Qwen3-30B-A3B`).
+  - **Qwen4 (`qwen4exp`):** Hybrid Gated-DeltaNet SSM + Gated Full-Attention + 4-stream `GatedResidual` Hyper-Connections + 256-expert MoE + **zero-VRAM on-demand `io_uring` lookup** for the 11 GiB `per_layer_token_embd` PLE table (`Qwen4-35B-A3B`).
+  - **OpenAI `gpt-oss` (`gpt-oss-20b` / `gpt-oss-120b`):** Native `GGML_TYPE_MXFP4` experts, clamped SwiGLU (`ggml_swiglu_oai`), per-expert biases, Attention Sinks (`ggml_flash_attn_ext_set_sinks`), alternating SWA, YaRN RoPE, and Harmony chat template.
+  - **InclusionAI Ling (`bailingmoe` / `bailingmoe2`):** QK-Norm, partial RoPE, sigmoid routing with `exp_probs_b` bias, and resident shared experts.
+  - **IBM Granite (`granitemoe` / `granitemoehybrid`):** Scaled embeddings/residuals/attention/logits, NoPE, and Mamba-2 SSM (`ggml_ssm_conv` + `ggml_ssm_scan`) hybrid MoE.
+  - **Llama & Mistral (`llama` / `mistral`):** Dense GQA transformers with 3-tier layer spill. *(Note: Gemma architectures are intentionally excluded.)*
+- **Modern Sampler, Auto Chat Templates, Hot-Expert Profiling & Speculative Decoding:** Full `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`, automatic GGUF `tokenizer.chat_template` detection (`chatml`, `llama3`, `mistral`, `deepseek`, `harmony`, `granite`, `ling`), `--expert-profile-tokens` / `--expert-map-{save,load}`, and VRAM-resident `--draft-model` speculative decoding.
+- **Zero-Dependency OpenAI Server:** Built-in HTTP/1.1 + SSE server (`onion-gguf-server`) with Longest-Common-Prefix (LCP) KV cache reuse, full CORS preflight, and pure C++20 GGUF BPE tokenization.
 
 ## Benchmarks
 
-### `NVIDIA Quadro T2000 (4 GB VRAM, sm_75)` — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` MoE I/O savings, `FlashAttn=ON`, `q8_0`)
+### `NVIDIA Quadro T2000 (4 GB VRAM, sm_75)` — Large MoE & Hybrid Models (`--vram-budget 3200`, `FlashAttn=ON`, `q8_0`)
 
-| Engine / Profile (`--vram-budget 3200`) | Storage / Tiers | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
+| Engine / Model Profile | Storage / Tiers | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **AirLLM** *(PyTorch layer-by-layer baseline)* | Disk streaming | — | — | — | `~0.02–0.05 tok/s` |
 | **LM Studio / `llama.cpp`** *(35B MoE partial CPU/GPU offload reference)* | VRAM + CPU RAM | — | — | — | `3.83 tok/s` |
-| **`onion-gguf` Vulkan0 + HDD** *(initial baseline, Disk KV)* | HDD (`/dev/sda1`) | `12033.29 ms` | `833.29 ms` | `650.85 ms` | `0.073 tok/s` |
-| **`onion-gguf` CUDA0 + NVMe Zero-RAM** (`--ram-budget 0 --experts-preload vram`) | `502` VRAM / `0` RAM / `5642` NVMe | `840.50 ms` | `3.18 ms` | `128.01 ms` | **1.021 tok/s** |
-| **`onion-gguf` CUDA0 + 32k RAM KV** (`--ctx-size 32768 --kv-offload ram`) | `34.00 MiB` KV VRAM (`1104.49 MiB` total) + `1632 MiB` pinned RAM | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
-| **`onion-gguf` CUDA0 + Pinned RAM Turbo** (`--ram-budget 20000 --experts-preload auto`) | `502` VRAM / `5642` pinned RAM / `0` Disk | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94× vs LM Studio, >100× vs HDD/Vulkan)* |
+| **`onion-gguf` Vulkan0 + HDD** (`Qwen3-30B-A3B-Q4_K_M`) | HDD (`/dev/sda1`) | `12033.29 ms` | `833.29 ms` | `650.85 ms` | `0.073 tok/s` |
+| **`onion-gguf` CUDA0 + NVMe Zero-RAM** (`Qwen3-30B-A3B`, `--ram-budget 0`) | `502` VRAM / `0` RAM / `5642` NVMe | `840.50 ms` | `3.18 ms` | `128.01 ms` | **1.021 tok/s** |
+| **`onion-gguf` CUDA0 + 32k RAM KV** (`Qwen3-30B-A3B`, `--ctx-size 32768 --kv-offload ram`) | `34.00 MiB` KV VRAM + `1632 MiB` pinned RAM | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
+| **`onion-gguf` CUDA0 + Pinned RAM Turbo** (`Qwen3-30B-A3B-Q4_K_M`, 18 GB) | `502` VRAM / `5642` pinned RAM / `0` Disk | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94× vs LM Studio)* |
+| **`onion-gguf` CUDA0 + Zero-VRAM PLE** (`Qwen4-35B-A3B-AD-IQ2_XS`, 256 experts + 11 GiB PLE on disk) | `592` VRAM (`2943 MiB`) / `9648` pinned RAM (`8938 MiB`) / **0 MiB PLE** | **`0.389 ms`** *(PLE `io_uring`)* | **`1.68 ms`** | **`73.49 ms`** | **12.384 tok/s** *(**3.23× vs LM Studio**)* |
 
 ### `AMD Radeon RX 580` — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`Vulkan0`, `io_uring O_DIRECT=ON`)
 

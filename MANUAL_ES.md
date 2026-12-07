@@ -70,10 +70,21 @@ cmake --build build-cpu -j
 | `--pinned-dma` / `--no-pinned-dma` | `ON` | Activa o desactiva buffers fijados (`cudaHostRegister`) para DMA PCIe |
 | `--temp <float>` | `0.7` | Temperatura de muestreo |
 | `--top-k <int>` | `40` | Límite top-k |
-| `--top-p <float>` | `0.9` | Umbral nucleus top-p |
+| `--top-p <float>` | `0.95` | Umbral nucleus top-p |
+| `--min-p <float>` | `0.05` | Piso dinámico min-p (filtra tokens con `prob < min_p * max_prob`) |
+| `--repeat-penalty <float>` | `1.1` | Penalización por repetición (`1.0` desactiva) |
+| `--repeat-last-n <int>` | `64` | Ventana de tokens recientes para penalización por repetición |
+| `--seed <uint64>` | `0` *(aleatoria)* | Semilla PRNG explícita para muestreo reproducible |
 | `--greedy` | `off` | Decodificación determinista argmax (`temp=0`) |
-| `--chat` | `auto` | Envuelve el prompt en ChatML (`<\|im_start\|>user\n...\n<\|im_start\|>assistant\n`) |
-| `--no-chat` | `off` | Desactiva ChatML automático incluso si existe `tokenizer.chat_template` |
+| `--chat` | `auto` | Formatea el prompt con la plantilla detectada automáticamente |
+| `--chat-template <nombre>` | `auto` | Forzar plantilla: `auto`, `chatml`, `llama3`, `mistral`, `deepseek`, `harmony`, `granite`, `ling` |
+| `--no-chat` | `off` | Desactiva el formato automático de plantilla de chat |
+| `--expert-profile-tokens <N>` | `128` | Tokens a perfilar antes de promover expertos calientes a VRAM (`0` desactiva) |
+| `--expert-map-save <ruta>` | *(ninguna)* | Guarda el mapa de frecuencia de expertos calientes |
+| `--expert-map-load <ruta>` | *(ninguna)* | Carga un mapa de expertos pre-calibrado al iniciar |
+| `--draft-model <ruta>` | *(ninguna)* | Modelo denso pequeño en VRAM para decodificación especulativa |
+| `--draft-steps <K>` | `4` | Tokens borrador verificados en paralelo por ronda |
+| `--draft-vram-budget <MB>` | `auto` | Reserva de VRAM para el modelo borrador especulativo |
 | `--gpu-device <idx>` | `0` | Índice del dispositivo GPU |
 | `--backend <modo>` | `auto` | Selección de backend: `auto` (`CUDA0` → `Vulkan0` → `CPU`), `cuda`, `vulkan` o `cpu` |
 | `--cpu` | `off` | Fuerza ejecución en CPU `ggml` (alias de `--backend cpu`) |
@@ -112,7 +123,14 @@ cmake --build build-cpu -j
 ### Ajuste y Perfiles para GPU NVIDIA de 4 GB (Quadro T2000 / Turing `sm_75`)
 Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-budget 3200`), eligiendo el perfil según tu RAM y almacenamiento:
 ```bash
-# 1. Perfil Turbo VRAM + RAM Fijada (4 GB VRAM + 32–46 GB RAM -> 7.444 tok/s en 30B MoE):
+# 1. Qwen4-35B-A3B Híbrido Gated-DeltaNet + PLE sin VRAM (4 GB VRAM -> 12.384 tok/s, 3.23x vs LM Studio):
+./build-cuda/onion-gguf-cli \
+  -m /ruta/al/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
+  -p "Define io_uring en una sola oración clara:" \
+  --vram-budget 3200 --ram-budget 20000 --experts-preload auto \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
+
+# 2. Perfil Turbo VRAM + RAM Fijada (4 GB VRAM + 32–46 GB RAM -> 7.444 tok/s en 30B MoE):
 ./build-cuda/onion-gguf-cli \
   -m /ruta/al/Qwen3-30B-A3B-Q4_K_M.gguf \
   -p "Explica cómo funciona io_uring en Linux:" \

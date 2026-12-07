@@ -70,10 +70,21 @@ cmake --build build-cpu -j
 | `--pinned-dma` / `--no-pinned-dma` | `ON` | Enable or disable `cudaHostRegister` page-locked host DMA buffers |
 | `--temp <float>` | `0.7` | Sampling temperature |
 | `--top-k <int>` | `40` | Top-k sampling cutoff |
-| `--top-p <float>` | `0.9` | Top-p nucleus sampling threshold |
+| `--top-p <float>` | `0.95` | Top-p nucleus sampling threshold |
+| `--min-p <float>` | `0.05` | Min-p dynamic probability floor (`prob < min_p * max_prob` filtered) |
+| `--repeat-penalty <float>` | `1.1` | Repetition penalty over recent tokens (`1.0` disables) |
+| `--repeat-last-n <int>` | `64` | Rolling window length for repetition penalty |
+| `--seed <uint64>` | `0` *(random)* | Explicit PRNG seed for reproducible sampling |
 | `--greedy` | `off` | Force deterministic greedy argmax decoding (`temp=0`) |
-| `--chat` | `auto` | Wrap prompt in ChatML (`<\|im_start\|>user\n...\n<\|im_start\|>assistant\n`) |
-| `--no-chat` | `off` | Disable auto ChatML even when `tokenizer.chat_template` exists in GGUF |
+| `--chat` | `auto` | Format prompt with auto-detected chat template |
+| `--chat-template <name>` | `auto` | Override template: `auto`, `chatml`, `llama3`, `mistral`, `deepseek`, `harmony`, `granite`, `ling` |
+| `--no-chat` | `off` | Disable auto chat template formatting |
+| `--expert-profile-tokens <N>` | `128` | Tokens to profile before promoting hottest MoE experts into VRAM (`0` disables) |
+| `--expert-map-save <path>` | *(none)* | Persist profiled hot-expert frequency map to disk |
+| `--expert-map-load <path>` | *(none)* | Load pre-calibrated hot-expert map at startup |
+| `--draft-model <path>` | *(none)* | Optional VRAM-resident small dense GGUF for speculative decoding |
+| `--draft-steps <K>` | `4` | Number of draft tokens verified in parallel per round |
+| `--draft-vram-budget <MB>` | `auto` | VRAM carve-out for the speculative draft model |
 | `--gpu-device <idx>` | `0` | GPU device index |
 | `--backend <mode>` | `auto` | Backend selection: `auto` (`CUDA0` → `Vulkan0` → `CPU`), `cuda`, `vulkan`, or `cpu` |
 | `--cpu` | `off` | Force `ggml` CPU backend (alias for `--backend cpu`) |
@@ -112,7 +123,14 @@ cmake --build build-cpu -j
 ### 4 GB NVIDIA GPU Tuning & Hardware Profile Recipes (Quadro T2000 / Turing `sm_75`)
 Leave ~800 MiB headroom for the display compositor and CUDA scratch buffers (`--vram-budget 3200`), and choose the profile matching your host RAM and storage:
 ```bash
-# 1. Low-VRAM + High-RAM Turbo Profile (4 GB VRAM + 32–46 GB RAM -> 7.444 tok/s on 30B MoE):
+# 1. Qwen4-35B-A3B Hybrid Gated-DeltaNet + Zero-VRAM PLE (4 GB VRAM -> 12.384 tok/s, 3.23x vs LM Studio):
+./build-cuda/onion-gguf-cli \
+  -m /path/to/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
+  -p "Define io_uring in one clear sentence:" \
+  --vram-budget 3200 --ram-budget 20000 --experts-preload auto \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
+
+# 2. Low-VRAM + High-RAM Turbo Profile (4 GB VRAM + 32–46 GB RAM -> 7.444 tok/s on 30B MoE):
 ./build-cuda/onion-gguf-cli \
   -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
   -p "Explain Linux io_uring:" \
