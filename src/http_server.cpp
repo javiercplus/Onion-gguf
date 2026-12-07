@@ -1149,20 +1149,54 @@ size_t HttpServer::prepare_prefix_cache(const std::vector<int32_t>& prompt_ids) 
         return n;
     };
 
-    const size_t active_lcp = std::min(
+    const bool has_recurrent = pipeline_.has_recurrent_state();
+    // For recurrent (SSM/KDA/DeltaNet) models, a snapshot can only be restored at its exact checkpoint length.
+    auto usable_lcp = [&](const KvSnapshot& snap) -> size_t {
+        if (snap.tokens.empty()) return 0;
+        const size_t lcp = compute_lcp(snap.tokens, prompt_ids);
+        if (has_recurrent) {
+            return (!snap.recurrent_data.empty() && lcp == snap.tokens.size()) ? lcp : 0;
+        }
+        return lcp;
+    };
+
+    size_t active_lcp = std::min(
         compute_lcp(cached_prompt_tokens_, prompt_ids),
         pipeline_.match_kv_prefix(prompt_ids));
+    if (has_recurrent && active_lcp < cached_prompt_tokens_.size()) {
+        // Active recurrent state cannot be arbitrarily truncated mid-sequence
+        active_lcp = 0;
+    }
+
+    // Check pinned_slot_ (Slot 0: IDE system+tools prefix, immune to LRU eviction)
+    const size_t pinned_lcp = usable_lcp(pinned_slot_);
 
     size_t best_slot_idx = prefix_slots_.size();
-    size_t best_slot_lcp = active_lcp;
+    size_t best_slot_lcp = std::max(active_lcp, pinned_lcp);
+    bool use_pinned_slot = (pinned_lcp > active_lcp);
+
     if (cfg_.kv_slots > 1 && pipeline_.supports_kv_snapshot()) {
         for (size_t s = 0; s < prefix_slots_.size(); ++s) {
-            const size_t lcp = compute_lcp(prefix_slots_[s].tokens, prompt_ids);
+            const size_t lcp = usable_lcp(prefix_slots_[s]);
             if (lcp > best_slot_lcp) {
                 best_slot_lcp = lcp;
                 best_slot_idx = s;
+                use_pinned_slot = false;
             }
         }
+    }
+
+    if (use_pinned_slot && pinned_lcp > 0) {
+        save_active_prefix_slot();
+        pipeline_.import_kv_snapshot(pinned_slot_, pinned_lcp);
+        cached_prompt_tokens_.assign(
+            prompt_ids.begin(),
+            prompt_ids.begin() + static_cast<std::ptrdiff_t>(pinned_lcp));
+        if (cfg_.verbose) {
+            std::cerr << "[Prefix Cache] restored PINNED Slot #0 (system+tools): reused "
+                      << pinned_lcp << "/" << prompt_ids.size() << " tokens\n" << std::flush;
+        }
+        return pinned_lcp;
     }
 
     if (best_slot_idx < prefix_slots_.size() && best_slot_lcp > 0) {
@@ -1173,7 +1207,6 @@ size_t HttpServer::prepare_prefix_cache(const std::vector<int32_t>& prompt_ids) 
         cached_prompt_tokens_.assign(
             prompt_ids.begin(),
             prompt_ids.begin() + static_cast<std::ptrdiff_t>(best_slot_lcp));
-        // Keep the restored snapshot in LRU if it had a longer suffix we might still want
         if (winner.tokens.size() > best_slot_lcp) {
             const size_t max_stored = cfg_.kv_slots > 1 ? (cfg_.kv_slots - 1) : 0;
             while (prefix_slots_.size() >= max_stored && !prefix_slots_.empty()) {
@@ -1427,10 +1460,54 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     const int64_t created_ts = unix_timestamp_now();
 
     std::lock_guard<std::mutex> lock(inference_mtx_);
+    // Detect static IDE prefix boundary (leading system messages + tool definitions) for pinned_slot_ (Slot 0)
+    size_t static_prefix_len = 0;
+    if (cfg_.prefix_cache && !messages.empty()) {
+        std::vector<ChatMessage> sys_only;
+        for (const auto& m : messages) {
+            if (m.role == "system") {
+                sys_only.push_back(m);
+            } else {
+                break;
+            }
+        }
+        if (!sys_only.empty() || tools_active) {
+            const std::string static_str =
+                format_chat_messages(active_tmpl, sys_only, tools, tool_choice, /*add_generation_prompt=*/false);
+            std::vector<int32_t> static_ids;
+            if (!tokenizer_.empty()) {
+                static_ids = tokenizer_.encode(static_str, /*allow_special=*/true);
+            } else {
+                const size_t vocab_sz = std::max<size_t>(1, static_cast<size_t>(pipeline_.index().hparams().n_vocab));
+                for (unsigned char ch : static_str) {
+                    static_ids.push_back(static_cast<int32_t>(ch % vocab_sz));
+                }
+            }
+            const size_t lim = std::min(static_ids.size(), prompt_ids.size());
+            while (static_prefix_len < lim && static_ids[static_prefix_len] == prompt_ids[static_prefix_len]) {
+                ++static_prefix_len;
+            }
+            if (static_prefix_len >= prompt_ids.size()) {
+                static_prefix_len = prompt_ids.empty() ? 0 : (prompt_ids.size() - 1);
+            }
+        }
+    }
+
     size_t cached_prefix = prepare_prefix_cache(prompt_ids);
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
     std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
               << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
+
+    // Determine whether we should anchor pinned_slot_ (Slot 0) when crossing static_prefix_len
+    size_t pin_target_pos = 0;
+    if (cfg_.prefix_cache && static_prefix_len >= 16 && cached_prefix < static_prefix_len) {
+        const bool already_pinned =
+            pinned_slot_.tokens.size() == static_prefix_len &&
+            std::equal(pinned_slot_.tokens.begin(), pinned_slot_.tokens.end(), prompt_ids.begin());
+        if (!already_pinned) {
+            pin_target_pos = static_prefix_len;
+        }
+    }
 
     const auto req_t0 = std::chrono::steady_clock::now();
     if (cfg_.verbose) {
@@ -1484,11 +1561,10 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     const bool use_batch_prefill =
         pipeline_.hybrid_prefill_threshold() > 0 &&
         eval_tokens >= pipeline_.hybrid_prefill_threshold() &&
-        pipeline_.expert_total_count() > 0 &&
-        !pipeline_.index().hparams().is_qwen4exp();
+        pipeline_.expert_total_count() > 0;
 
     if (use_batch_prefill) {
-        constexpr size_t kPrefillChunk = 64;
+        const size_t prefill_chunk = std::max<size_t>(1, pipeline_.prefill_batch_size());
         std::vector<std::vector<float>> batch_logits;
         size_t i = cached_prefix;
         while (i < prompt_ids.size() && client_alive) {
@@ -1496,12 +1572,16 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
                 client_alive = false;
                 break;
             }
-            const size_t chunk = std::min(kPrefillChunk, prompt_ids.size() - i);
+            size_t chunk = std::min(prefill_chunk, prompt_ids.size() - i);
+            if (pin_target_pos > i && pin_target_pos < i + chunk) {
+                chunk = pin_target_pos - i;
+            }
             pipeline_.run_token_batch(
                 std::span<const int32_t>(prompt_ids.data() + i, chunk),
                 pos,
                 batch_logits,
-                rep);
+                rep,
+                /*only_last_logits=*/true);
             pos += static_cast<int32_t>(chunk);
             if (cfg_.prefix_cache) {
                 cached_prompt_tokens_.insert(
@@ -1514,6 +1594,16 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             }
             i += chunk;
             prefilled_so_far += chunk;
+            if (pin_target_pos > 0 && i == pin_target_pos) {
+                pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (cfg_.verbose) {
+                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
+                              << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
+                              << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
+                              << " MiB)\n" << std::flush;
+                }
+                pin_target_pos = 0;
+            }
             if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
                 const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
@@ -1535,6 +1625,16 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
                 cached_prompt_tokens_.push_back(prompt_ids[i]);
             }
             ++prefilled_so_far;
+            if (pin_target_pos > 0 && (i + 1) == pin_target_pos) {
+                pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (cfg_.verbose) {
+                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
+                              << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
+                              << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
+                              << " MiB)\n" << std::flush;
+                }
+                pin_target_pos = 0;
+            }
             if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
                 const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
@@ -1793,6 +1893,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
     std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
               << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
+    size_t pin_target_pos = 0;
 
     const auto req_t0 = std::chrono::steady_clock::now();
     if (cfg_.verbose) {
@@ -1823,11 +1924,10 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     const bool use_batch_prefill =
         pipeline_.hybrid_prefill_threshold() > 0 &&
         eval_tokens >= pipeline_.hybrid_prefill_threshold() &&
-        pipeline_.expert_total_count() > 0 &&
-        !pipeline_.index().hparams().is_qwen4exp();
+        pipeline_.expert_total_count() > 0;
 
     if (use_batch_prefill) {
-        constexpr size_t kPrefillChunk = 64;
+        const size_t prefill_chunk = std::max<size_t>(1, pipeline_.prefill_batch_size());
         std::vector<std::vector<float>> batch_logits;
         size_t i = cached_prefix;
         while (i < prompt_ids.size() && client_alive) {
@@ -1835,12 +1935,16 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
                 client_alive = false;
                 break;
             }
-            const size_t chunk = std::min(kPrefillChunk, prompt_ids.size() - i);
+            size_t chunk = std::min(prefill_chunk, prompt_ids.size() - i);
+            if (pin_target_pos > i && pin_target_pos < i + chunk) {
+                chunk = pin_target_pos - i;
+            }
             pipeline_.run_token_batch(
                 std::span<const int32_t>(prompt_ids.data() + i, chunk),
                 pos,
                 batch_logits,
-                rep);
+                rep,
+                /*only_last_logits=*/true);
             pos += static_cast<int32_t>(chunk);
             if (cfg_.prefix_cache) {
                 cached_prompt_tokens_.insert(
@@ -1853,6 +1957,16 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             }
             i += chunk;
             prefilled_so_far += chunk;
+            if (pin_target_pos > 0 && i == pin_target_pos) {
+                pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (cfg_.verbose) {
+                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
+                              << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
+                              << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
+                              << " MiB)\n" << std::flush;
+                }
+                pin_target_pos = 0;
+            }
             if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
                 const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;
@@ -1874,6 +1988,16 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
                 cached_prompt_tokens_.push_back(prompt_ids[i]);
             }
             ++prefilled_so_far;
+            if (pin_target_pos > 0 && (i + 1) == pin_target_pos) {
+                pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (cfg_.verbose) {
+                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
+                              << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
+                              << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
+                              << " MiB)\n" << std::flush;
+                }
+                pin_target_pos = 0;
+            }
             if (cfg_.verbose && prefilled_so_far >= next_progress_mark && prefilled_so_far < eval_tokens) {
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
                 const double tps = sec > 0.0 ? static_cast<double>(prefilled_so_far) / sec : 0.0;

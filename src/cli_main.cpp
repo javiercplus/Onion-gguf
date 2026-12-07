@@ -183,6 +183,7 @@ void print_usage(const char* argv0) {
               << "  --no-mmap                Disable mmap(); preload via io_uring O_DIRECT\n"
               << "  --pinned                 Disable mmap() and preload into pinned host RAM (NVMe fast path)\n"
               << "  --hybrid-prefill-threshold <N> Run RAM-resident MoE experts on CPU-AVX2 for batches >= N (default: 32; 0=off)\n"
+              << "  --prefill-batch-size <N> Massive prefill batch size (default: 256; supports 512)\n"
               << "  -v, --verbose            Print real-time request, prefill, parser state, and turn metrics to stderr\n"
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
@@ -360,6 +361,8 @@ int main(int argc, char** argv) {
                 cfg.pinned_dma = true;
             } else if (arg == "--hybrid-prefill-threshold") {
                 cfg.hybrid_prefill_threshold = std::stoull(next_arg("--hybrid-prefill-threshold"));
+            } else if (arg == "--prefill-batch-size") {
+                cfg.prefill_batch_size = std::max<size_t>(1, std::stoull(next_arg("--prefill-batch-size")));
             } else if (arg == "-v" || arg == "--verbose") {
                 cfg.verbose = true;
                 srv_cfg.verbose = true;
@@ -508,7 +511,8 @@ int main(int argc, char** argv) {
                       << (static_cast<double>(pipeline.expert_ram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
                       << disk_exps << " Disk / " << pipeline.expert_total_count() << " total"
                       << (pipeline.hybrid_prefill_threshold() > 0 && pipeline.expert_ram_count() > 0
-                              ? (" [hybrid-prefill >= " + std::to_string(pipeline.hybrid_prefill_threshold()) + "]")
+                              ? (" [hybrid-prefill >= " + std::to_string(pipeline.hybrid_prefill_threshold()) +
+                                 ", batch=" + std::to_string(pipeline.prefill_batch_size()) + "]")
                               : std::string(""))
                       << (pipeline.expert_map_loaded()
                               ? (" [map loaded: " + std::to_string(pipeline.calibrated_tokens()) + " tok]")
@@ -657,19 +661,59 @@ int main(int argc, char** argv) {
                 }
                 std::cout << "\n";
             } else {
-            for (size_t i = 0; i < prompt_ids.size(); ++i) {
-                onion_gguf::TelemetryReport rep;
-                pipeline.run_token_step(prompt_ids[i], pos++, logits, rep);
-                sum_nvme += rep.nvme_read_ms;
-                sum_pcie += rep.pcie_transfer_ms;
-                sum_gpu  += rep.gpu_compute_ms;
-                sum_wall += rep.wall_token_ms;
-                sum_loaded  += rep.experts_loaded;
-                sum_skipped += rep.experts_skipped;
-                sum_vram_hits   += rep.expert_vram_hits;
-                sum_ram_hits    += rep.expert_ram_hits;
-                sum_disk_misses += rep.expert_disk_misses;
-                ++steps_run;
+            const bool use_batch_prefill =
+                pipeline.hybrid_prefill_threshold() > 0 &&
+                prompt_ids.size() >= pipeline.hybrid_prefill_threshold() &&
+                pipeline.expert_total_count() > 0;
+            if (use_batch_prefill) {
+                const size_t chunk_sz = std::max<size_t>(1, pipeline.prefill_batch_size());
+                std::vector<std::vector<float>> batch_logits;
+                const auto pre_t0 = std::chrono::steady_clock::now();
+                size_t next_mark = 512;
+                for (size_t i = 0; i < prompt_ids.size(); ) {
+                    const size_t chunk = std::min(chunk_sz, prompt_ids.size() - i);
+                    onion_gguf::TelemetryReport rep;
+                    pipeline.run_token_batch(
+                        std::span<const int32_t>(prompt_ids.data() + i, chunk),
+                        pos, batch_logits, rep, /*only_last_logits=*/true);
+                    pos += static_cast<int32_t>(chunk);
+                    sum_nvme += rep.nvme_read_ms;
+                    sum_pcie += rep.pcie_transfer_ms;
+                    sum_gpu  += rep.gpu_compute_ms;
+                    sum_wall += rep.wall_token_ms;
+                    sum_loaded  += rep.experts_loaded;
+                    sum_skipped += rep.experts_skipped;
+                    sum_vram_hits   += rep.expert_vram_hits;
+                    sum_ram_hits    += rep.expert_ram_hits;
+                    sum_disk_misses += rep.expert_disk_misses;
+                    steps_run += static_cast<int>(chunk);
+                    if (i + chunk == prompt_ids.size() && !batch_logits.empty()) {
+                        logits = std::move(batch_logits.back());
+                    }
+                    i += chunk;
+                    if (cfg.verbose && i >= next_mark && i < prompt_ids.size()) {
+                        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - pre_t0).count();
+                        const double tps = sec > 0.0 ? static_cast<double>(i) / sec : 0.0;
+                        std::cerr << "[Prefill] " << i << " / " << prompt_ids.size()
+                                  << " tokens (" << std::fixed << std::setprecision(1) << tps << " tok/s)...\n" << std::flush;
+                        while (next_mark <= i) next_mark += 512;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                    onion_gguf::TelemetryReport rep;
+                    pipeline.run_token_step(prompt_ids[i], pos++, logits, rep);
+                    sum_nvme += rep.nvme_read_ms;
+                    sum_pcie += rep.pcie_transfer_ms;
+                    sum_gpu  += rep.gpu_compute_ms;
+                    sum_wall += rep.wall_token_ms;
+                    sum_loaded  += rep.experts_loaded;
+                    sum_skipped += rep.experts_skipped;
+                    sum_vram_hits   += rep.expert_vram_hits;
+                    sum_ram_hits    += rep.expert_ram_hits;
+                    sum_disk_misses += rep.expert_disk_misses;
+                    ++steps_run;
+                }
             }
             if (!pipeline.expert_map_loaded() && cfg.expert_profile_tokens > 0 &&
                 pipeline.expert_total_count() > 0 &&

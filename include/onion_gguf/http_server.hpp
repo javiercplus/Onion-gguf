@@ -145,6 +145,7 @@ private:
     std::atomic<bool> running_{false};
     std::mutex inference_mtx_;
     std::vector<int32_t> cached_prompt_tokens_;
+    KvSnapshot pinned_slot_;              // Slot 0: auto-anchored IDE system+tools prefix (immune to LRU eviction)
     std::vector<KvSnapshot> prefix_slots_;
     std::jthread accept_thread_;
 };
