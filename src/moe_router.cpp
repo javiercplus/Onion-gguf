@@ -13,7 +13,8 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
                                     ggml_gallocr_t allocr,
                                     ggml_tensor* router_weight,
                                     const std::vector<float>& ffn_in,
-                                    int top_k) {
+                                    int top_k,
+                                    ggml_tensor* router_bias) {
     if (!router_weight) {
         throw std::invalid_argument("evaluate_moe_router: null router_weight");
     }
@@ -36,6 +37,9 @@ ExpertSelection evaluate_moe_router(ggml_backend_t backend,
     ggml_set_input(x);
 
     ggml_tensor* logits = ggml_mul_mat(ctx.get(), router_weight, x);
+    if (router_bias != nullptr) {
+        logits = ggml_add(ctx.get(), logits, router_bias);
+    }
     ggml_set_output(logits);
 
     ggml_cgraph* gf = ggml_new_graph(ctx.get());

@@ -78,7 +78,7 @@ int64_t infer_kv_dim(const GgufIndex& idx) {
 
 int infer_rope_mode(const std::string& arch) noexcept {
     if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen3" || arch == "qwen3moe" ||
-        arch == "qwen4" || arch == "qwen4exp") {
+        arch == "qwen4" || arch == "qwen4exp" || arch == "gpt-oss") {
         return GGML_ROPE_TYPE_NEOX;
     }
     return GGML_ROPE_TYPE_NORMAL;
@@ -144,7 +144,8 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
                                     ggml_tensor* k_cache,
                                     ggml_tensor* v_cache,
                                     bool is_cuda,
-                                    bool flash_attn_enabled) {
+                                    bool flash_attn_enabled,
+                                    bool is_swa = false) {
     ggml_tensor* wq = weights.get(prefix + "attn_q.weight");
     ggml_tensor* wk = weights.get(prefix + "attn_k.weight");
     ggml_tensor* wv = weights.get(prefix + "attn_v.weight");
@@ -195,7 +196,14 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
                               ? hparams.rope_dimension_count
                               : static_cast<int>(head_dim);
     const int rope_mode = infer_rope_mode(hparams.arch);
-    const int n_ctx_orig = hparams.context_length > 0 ? hparams.context_length : 4096;
+    const bool is_yarn  = (hparams.rope_scaling_type == "yarn" && hparams.rope_scaling_factor > 1.0f);
+    const float freq_scale = is_yarn ? (1.0f / hparams.rope_scaling_factor) : 1.0f;
+    const float ext_factor = is_yarn ? 1.0f : 0.0f;
+    const float beta_fast  = is_yarn ? 32.0f : 0.0f;
+    const float beta_slow  = is_yarn ? 1.0f : 0.0f;
+    const int n_ctx_orig = hparams.rope_orig_ctx > 0
+                               ? hparams.rope_orig_ctx
+                               : (hparams.context_length > 0 ? hparams.context_length : 4096);
 
     // Reshape for QK-Norm (Qwen3/Qwen4) and RoPE: [head_dim, n_heads, n_tokens(=1)]
     ggml_tensor* q_3d = ggml_reshape_3d(ctx, q, head_dim, n_head, 1);
@@ -210,10 +218,10 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
 
     ggml_tensor* q_rope = ggml_rope_ext(ctx, q_3d, pos_tensor, nullptr,
                                         rope_dims, rope_mode, n_ctx_orig,
-                                        hparams.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                                        hparams.rope_freq_base, freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
     ggml_tensor* k_rope = ggml_rope_ext(ctx, k_3d, pos_tensor, nullptr,
                                         rope_dims, rope_mode, n_ctx_orig,
-                                        hparams.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                                        hparams.rope_freq_base, freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
 
     ggml_tensor* k_flat = ggml_reshape_1d(ctx, k_rope, kv_dim);
 
@@ -224,13 +232,20 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     ggml_tensor* k_write = ggml_cpy(ctx, k_flat, k_dst);
     ggml_tensor* v_write = ggml_cpy(ctx, v, v_dst);
 
-    const int64_t n_kv = static_cast<int64_t>(pos) + 1;
+    // Alternating Sliding Window Attention (SWA): restrict KV window to [pos - swa + 1, pos]
+    const int64_t kv_start = (is_swa && hparams.sliding_window > 0 && (pos + 1) > hparams.sliding_window)
+                                 ? static_cast<int64_t>(pos + 1 - hparams.sliding_window)
+                                 : 0;
+    const int64_t n_kv = static_cast<int64_t>(pos) + 1 - kv_start;
     const size_t head_bytes = ggml_row_size(k_cache->type, head_dim);
+    const size_t kv_base_off = static_cast<size_t>(kv_start) * k_cache->nb[1];
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     ggml_tensor* q_perm = ggml_permute(ctx, q_rope, 0, 2, 1, 3);  // [head_dim, 1, n_head]
-    ggml_tensor* k_view = ggml_view_3d(ctx, k_cache, head_dim, n_head_kv, n_kv, head_bytes, k_cache->nb[1], 0);
-    ggml_tensor* v_view = ggml_view_3d(ctx, v_cache, head_dim, n_head_kv, n_kv, head_bytes, v_cache->nb[1], 0);
+    ggml_tensor* k_view = ggml_view_3d(ctx, k_cache, head_dim, n_head_kv, n_kv, head_bytes, k_cache->nb[1], kv_base_off);
+    ggml_tensor* v_view = ggml_view_3d(ctx, v_cache, head_dim, n_head_kv, n_kv, head_bytes, v_cache->nb[1], kv_base_off);
+
+    ggml_tensor* attn_sinks = weights.try_get(prefix + "attn_sinks.weight");
 
     ggml_tensor* attn_ctx = nullptr;
     const bool can_try_flash_attn =
@@ -244,10 +259,13 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
         (!ggml_is_quantized(k_view->type) || (head_dim % ggml_blck_size(k_view->type) == 0));
 
     if (can_try_flash_attn) {
-        // Fused FlashAttention: handles GQA and native F16/Q8_0 KV without upcast or V transpose
+        // Fused FlashAttention: handles GQA, Attention Sinks, and native F16/Q8_0 KV
         ggml_tensor* k_perm_fa = ggml_permute(ctx, k_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
         ggml_tensor* v_perm_fa = ggml_permute(ctx, v_view, 0, 2, 1, 3);  // [head_dim, n_kv, n_head_kv]
         ggml_tensor* fa_node   = ggml_flash_attn_ext(ctx, q_perm, k_perm_fa, v_perm_fa, nullptr, scale, 0.0f, 0.0f);
+        if (fa_node != nullptr && attn_sinks != nullptr) {
+            ggml_flash_attn_ext_set_sinks(fa_node, attn_sinks);
+        }
         if (fa_node != nullptr && ggml_backend_supports_op(backend, fa_node)) {
             attn_ctx = fa_node;
         }
@@ -263,6 +281,9 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
 
         ggml_tensor* kq_raw = ggml_mul_mat(ctx, k_perm, q_perm);      // [n_kv, 1, n_head]
         ggml_tensor* kq = ggml_soft_max_ext(ctx, kq_raw, nullptr, scale, 0.0f);
+        if (attn_sinks != nullptr) {
+            ggml_soft_max_add_sinks(kq, attn_sinks);
+        }
 
         ggml_tensor* v_cast = (v_view->type == GGML_TYPE_F32 || v_view->type == GGML_TYPE_F16)
                                   ? v_view
@@ -277,6 +298,9 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
         attn_flat = ggml_mul(ctx, attn_flat, ggml_sigmoid(ctx, q_gate));
     }
     ggml_tensor* attn_out  = ggml_mul_mat(ctx, wo, attn_flat);
+    if (ggml_tensor* bo = weights.try_get(prefix + "attn_output.bias")) {
+        attn_out = ggml_add(ctx, attn_out, bo);
+    }
 
     return AttentionResult{attn_out, k_write, v_write};
 }
@@ -954,10 +978,15 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                                                std::vector<float>& hidden,
                                                TelemetryReport& telemetry) {
     const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+    const LayerPlan& plan = index_.layers().at(static_cast<size_t>(layer_idx));
     const LayerTensorView weights{vram_cache_, vram_ring_, layer_idx, vram_slot, pinned};
     ggml_tensor* attn_norm = weights.get(prefix + "attn_norm.weight");
-    ggml_tensor* ffn_norm  = weights.get(prefix + "ffn_norm.weight");
+    ggml_tensor* ffn_norm  = weights.try_get(prefix + "ffn_norm.weight");
+    if (!ffn_norm) {
+        ffn_norm = weights.get(prefix + "post_attention_norm.weight");
+    }
     ggml_tensor* router_w  = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
+    ggml_tensor* router_b  = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp.bias");
 
     const int64_t n_embd = index_.hparams().n_embd;
     const float eps      = index_.hparams().rms_norm_eps;
@@ -986,7 +1015,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
         const AttentionResult attn = build_gqa_attention(
             ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-            kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_);
+            kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_, plan.is_swa);
         ggml_tensor* h        = ggml_add(ctx.get(), x, attn.attn_out);
         ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);
@@ -1013,9 +1042,8 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     kv_cache_.commit_layer_kv(kv_layer, pos);
 
     // Step 2: Evaluate resident router before issuing any disk read
-    const LayerPlan& plan = index_.layers().at(static_cast<size_t>(layer_idx));
     const ExpertSelection sel = evaluate_moe_router(
-        compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf, plan.moe.n_experts_used);
+        compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf, plan.moe.n_experts_used, router_b);
     const auto gpu_attn_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_attn_t0, gpu_attn_t1);
 
@@ -1110,8 +1138,15 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         ggml_set_input(h_t);
         ggml_set_input(ffn_in_t);
 
+        ggml_tensor* gate_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_exps.bias");
+        ggml_tensor* up_exps_b   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_exps.bias");
+        ggml_tensor* down_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_down_exps.bias");
+        const bool use_oai_swiglu = index_.hparams().is_gpt_oss();
+        const float swiglu_limit  = index_.hparams().swiglu_limit;
+
         ggml_tensor* moe_sum = nullptr;
         for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+            const int eid = sel.expert_ids[k];
             ggml_tensor* w_gate = nullptr;
             ggml_tensor* w_up   = nullptr;
             ggml_tensor* w_down = nullptr;
@@ -1120,16 +1155,33 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                 w_up   = vram_hits[k]->up;
                 w_down = vram_hits[k]->down;
             } else {
-                const int eid = sel.expert_ids[k];
                 const std::string ep = "exp." + std::to_string(eid) + ".";
                 w_gate = moe_vram_buf_.get_tensor(0, ep + "gate");
                 w_up   = moe_vram_buf_.get_tensor(0, ep + "up");
                 w_down = moe_vram_buf_.get_tensor(0, ep + "down");
             }
 
-            ggml_tensor* gate = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), w_gate, ffn_in_t));
-            ggml_tensor* up   = ggml_mul_mat(ctx.get(), w_up, ffn_in_t);
-            ggml_tensor* exp_out = ggml_mul_mat(ctx.get(), w_down, ggml_mul(ctx.get(), gate, up));
+            ggml_tensor* g_out = ggml_mul_mat(ctx.get(), w_gate, ffn_in_t);
+            if (gate_exps_b != nullptr) {
+                ggml_tensor* bg = ggml_view_1d(ctx.get(), gate_exps_b, gate_exps_b->ne[0],
+                                               static_cast<size_t>(eid) * gate_exps_b->nb[1]);
+                g_out = ggml_add(ctx.get(), g_out, bg);
+            }
+            ggml_tensor* u_out = ggml_mul_mat(ctx.get(), w_up, ffn_in_t);
+            if (up_exps_b != nullptr) {
+                ggml_tensor* bu = ggml_view_1d(ctx.get(), up_exps_b, up_exps_b->ne[0],
+                                               static_cast<size_t>(eid) * up_exps_b->nb[1]);
+                u_out = ggml_add(ctx.get(), u_out, bu);
+            }
+            ggml_tensor* act = use_oai_swiglu
+                                   ? ggml_swiglu_oai(ctx.get(), g_out, u_out, 1.702f, swiglu_limit)
+                                   : ggml_mul(ctx.get(), ggml_silu(ctx.get(), g_out), u_out);
+            ggml_tensor* exp_out = ggml_mul_mat(ctx.get(), w_down, act);
+            if (down_exps_b != nullptr) {
+                ggml_tensor* bd = ggml_view_1d(ctx.get(), down_exps_b, down_exps_b->ne[0],
+                                               static_cast<size_t>(eid) * down_exps_b->nb[1]);
+                exp_out = ggml_add(ctx.get(), exp_out, bd);
+            }
             ggml_tensor* scaled  = ggml_scale(ctx.get(), exp_out, sel.weights[k]);
             moe_sum = (moe_sum == nullptr) ? scaled : ggml_add(ctx.get(), moe_sum, scaled);
         }
@@ -1182,14 +1234,18 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
     }
 
     const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+    const LayerPlan& plan = index_.layers().at(static_cast<size_t>(layer_idx));
     const LayerTensorView weights{vram_cache_, vram_ring_, layer_idx, vram_slot, pinned};
     ggml_tensor* attn_norm = weights.get(prefix + "attn_norm.weight");
-    ggml_tensor* ffn_norm  = weights.get(prefix + "ffn_norm.weight");
+    ggml_tensor* ffn_norm  = weights.try_get(prefix + "ffn_norm.weight");
+    if (!ffn_norm) {
+        ffn_norm = weights.get(prefix + "post_attention_norm.weight");
+    }
     ggml_tensor* router_w  = find_resident(resident_tensors_, prefix + "ffn_gate_inp.weight");
+    ggml_tensor* router_b  = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_inp.bias");
 
     const int64_t n_embd = index_.hparams().n_embd;
     const float eps      = index_.hparams().rms_norm_eps;
-    const LayerPlan& plan = index_.layers().at(static_cast<size_t>(layer_idx));
 
     std::vector<std::vector<float>> h_bufs(B, std::vector<float>(static_cast<size_t>(n_embd)));
     std::vector<std::vector<float>> ffn_in_bufs(B, std::vector<float>(static_cast<size_t>(n_embd)));
@@ -1217,7 +1273,7 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
         ggml_tensor* cur = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, eps), attn_norm);
         const AttentionResult attn = build_gqa_attention(
             ctx.get(), compute_backend_.get(), index_.hparams(), weights, prefix, cur, pos_t, pos,
-            kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_);
+            kv_cache_.k_tensor(kv_layer), kv_cache_.v_tensor(kv_layer), is_cuda_, flash_attn_active_, plan.is_swa);
         ggml_tensor* h      = ggml_add(ctx.get(), x, attn.attn_out);
         ggml_tensor* ffn_in = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
         ggml_set_output(h);
@@ -1243,7 +1299,7 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
         kv_cache_.commit_layer_kv(kv_layer, pos);
 
         sels[b] = evaluate_moe_router(
-            compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_bufs[b], plan.moe.n_experts_used);
+            compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_bufs[b], plan.moe.n_experts_used, router_b);
     }
     const auto gpu_attn_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_attn_t0, gpu_attn_t1);
@@ -1281,13 +1337,20 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
     // Accumulator initialized to residual h_bufs[b]
     std::vector<std::vector<float>> accum = h_bufs;
 
-    auto apply_expert_to_users = [&](ggml_tensor* w_gate,
+    ggml_tensor* gate_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_exps.bias");
+    ggml_tensor* up_exps_b   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_exps.bias");
+    ggml_tensor* down_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_down_exps.bias");
+    const bool use_oai_swiglu = index_.hparams().is_gpt_oss();
+    const float swiglu_limit  = index_.hparams().swiglu_limit;
+
+    auto apply_expert_to_users = [&](int eid,
+                                     ggml_tensor* w_gate,
                                      ggml_tensor* w_up,
                                      ggml_tensor* w_down,
                                      const std::vector<std::pair<size_t, float>>& users) {
         const auto t0 = Clock::now();
         for (const auto& [b, weight] : users) {
-            const size_t ctx_size = ggml_tensor_overhead() * 24 + ggml_graph_overhead();
+            const size_t ctx_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
             ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
             if (!ctx) {
                 throw std::runtime_error("execute_moe_layer_batch(ffn): ggml_init failed");
@@ -1297,9 +1360,27 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
             ggml_set_input(ffn_in_t);
             ggml_set_input(acc_t);
 
-            ggml_tensor* gate    = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), w_gate, ffn_in_t));
-            ggml_tensor* up      = ggml_mul_mat(ctx.get(), w_up, ffn_in_t);
-            ggml_tensor* exp_out = ggml_mul_mat(ctx.get(), w_down, ggml_mul(ctx.get(), gate, up));
+            ggml_tensor* g_out = ggml_mul_mat(ctx.get(), w_gate, ffn_in_t);
+            if (gate_exps_b != nullptr) {
+                ggml_tensor* bg = ggml_view_1d(ctx.get(), gate_exps_b, gate_exps_b->ne[0],
+                                               static_cast<size_t>(eid) * gate_exps_b->nb[1]);
+                g_out = ggml_add(ctx.get(), g_out, bg);
+            }
+            ggml_tensor* u_out = ggml_mul_mat(ctx.get(), w_up, ffn_in_t);
+            if (up_exps_b != nullptr) {
+                ggml_tensor* bu = ggml_view_1d(ctx.get(), up_exps_b, up_exps_b->ne[0],
+                                               static_cast<size_t>(eid) * up_exps_b->nb[1]);
+                u_out = ggml_add(ctx.get(), u_out, bu);
+            }
+            ggml_tensor* act = use_oai_swiglu
+                                   ? ggml_swiglu_oai(ctx.get(), g_out, u_out, 1.702f, swiglu_limit)
+                                   : ggml_mul(ctx.get(), ggml_silu(ctx.get(), g_out), u_out);
+            ggml_tensor* exp_out = ggml_mul_mat(ctx.get(), w_down, act);
+            if (down_exps_b != nullptr) {
+                ggml_tensor* bd = ggml_view_1d(ctx.get(), down_exps_b, down_exps_b->ne[0],
+                                               static_cast<size_t>(eid) * down_exps_b->nb[1]);
+                exp_out = ggml_add(ctx.get(), exp_out, bd);
+            }
             ggml_tensor* out     = ggml_add(ctx.get(), acc_t, ggml_scale(ctx.get(), exp_out, weight));
             ggml_set_output(out);
 
@@ -1324,7 +1405,7 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
     // Step 4a: Compute all VRAM-resident union experts directly (0 disk, 0 PCIe DMA)
     for (int eid : vram_union) {
         const auto* ve = expert_cache_.find_vram(layer_idx, eid);
-        apply_expert_to_users(ve->gate, ve->up, ve->down, expert_users[eid]);
+        apply_expert_to_users(eid, ve->gate, ve->up, ve->down, expert_users[eid]);
     }
 
     // Step 4b: Stream non-VRAM union experts in chunks of top_k (reusing existing moe_host_buf_ & moe_vram_buf_)
@@ -1393,6 +1474,7 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
             const int eid = non_vram_union[i];
             const std::string ep = "exp." + std::to_string(eid) + ".";
             apply_expert_to_users(
+                eid,
                 moe_vram_buf_.get_tensor(0, ep + "gate"),
                 moe_vram_buf_.get_tensor(0, ep + "up"),
                 moe_vram_buf_.get_tensor(0, ep + "down"),
