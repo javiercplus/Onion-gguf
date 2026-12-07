@@ -100,6 +100,15 @@ struct ModelHyperparams {
     int rope_orig_ctx = 0;
     float swiglu_limit = 7.0f;
 
+    // Ling (bailingmoe / bailingmoe2) & Granite (granitemoe / granitemoehybrid) metadata
+    int n_experts_shared = 0;
+    bool use_qk_norm = false;
+    bool rope_none = false;
+    float embedding_scale = 1.0f;
+    float residual_scale = 1.0f;
+    float attention_scale = 0.0f;
+    float logit_scale = 1.0f;
+
     // Hybrid SSM (Gated-DeltaNet) + Hyper-Connections (qwen4exp)
     int ssm_conv_kernel = 0;
     int ssm_state_size = 0;
@@ -142,6 +151,16 @@ struct ModelHyperparams {
     }
     [[nodiscard]] bool is_gpt_oss() const noexcept {
         return arch == "gpt-oss";
+    }
+    [[nodiscard]] bool is_bailingmoe() const noexcept {
+        return arch == "bailingmoe" || arch == "bailingmoe2";
+    }
+    [[nodiscard]] bool is_granite() const noexcept {
+        return arch == "granitemoe" || arch == "granitemoehybrid" ||
+               arch == "granite" || arch == "granitehybrid";
+    }
+    [[nodiscard]] bool is_mamba2_hybrid() const noexcept {
+        return arch == "granitemoehybrid" || arch == "granitehybrid";
     }
 };
 

@@ -60,8 +60,9 @@ int parse_block_index(std::string_view name) noexcept {
 }
 
 bool is_resident_layer_tensor(std::string_view name) noexcept {
-    // MoE routers, small per-expert bias tables (gpt-oss), and optional shared experts are kept resident.
+    // MoE routers, routing bias tables (Ling exp_probs_b / gpt-oss), and shared experts are kept resident.
     return name.find("ffn_gate_inp") != std::string_view::npos ||
+           name.find("exp_probs_b") != std::string_view::npos ||
            name.find("shexp") != std::string_view::npos ||
            name.ends_with("ffn_gate_exps.bias") ||
            name.ends_with("ffn_up_exps.bias") ||
@@ -155,6 +156,24 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     if (const int64_t rst_id = gguf_find_key(ctx.get(), (arch + ".rope.scaling.type").c_str());
         rst_id >= 0 && gguf_get_kv_type(ctx.get(), rst_id) == GGUF_TYPE_STRING) {
         index.hparams_.rope_scaling_type = gguf_get_val_str(ctx.get(), rst_id);
+    }
+
+    // Ling (bailingmoe / bailingmoe2) & Granite (granitemoe / granitemoehybrid) metadata
+    index.hparams_.n_experts_shared = get_int_kv(ctx.get(), arch + ".expert_shared_count", 0);
+    index.hparams_.embedding_scale  = get_float_kv(ctx.get(), arch + ".embedding_scale", 1.0f);
+    index.hparams_.residual_scale   = get_float_kv(ctx.get(), arch + ".residual_scale", 1.0f);
+    index.hparams_.attention_scale  = get_float_kv(ctx.get(), arch + ".attention.scale", 0.0f);
+    index.hparams_.logit_scale      = get_float_kv(ctx.get(), arch + ".logit_scale", 1.0f);
+    if (const int64_t qkn_id = gguf_find_key(ctx.get(), (arch + ".use_qk_norm").c_str());
+        qkn_id >= 0 && gguf_get_kv_type(ctx.get(), qkn_id) == GGUF_TYPE_BOOL) {
+        index.hparams_.use_qk_norm = gguf_get_val_bool(ctx.get(), qkn_id);
+    }
+    if (const int64_t rt_id = gguf_find_key(ctx.get(), (arch + ".rope.type").c_str());
+        rt_id >= 0 && gguf_get_kv_type(ctx.get(), rt_id) == GGUF_TYPE_STRING) {
+        const std::string rt = gguf_get_val_str(ctx.get(), rt_id);
+        index.hparams_.rope_none = (rt == "none" || rt == "NONE");
+    } else if (index.hparams_.is_granite() && index.hparams_.rope_freq_base <= 0.0f) {
+        index.hparams_.rope_none = true;
     }
 
     // Hybrid SSM (Gated-DeltaNet) & Hyper-Connections metadata (qwen4exp)
@@ -343,6 +362,9 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
             }
         } else {
             auto& layer = index.layers_[static_cast<size_t>(blk)];
+            if (loc.name.ends_with("ssm_in.weight") && !layer.is_nextn) {
+                layer.is_recurrent = true;
+            }
             layer.total_aligned_io_bytes += loc.aligned_size;
             layer.total_vram_bytes += padded_tensor_vram_bytes(loc.type, loc.ne[0], loc.raw_size, vram_alignment);
             layer.tensors.push_back(std::move(loc));
