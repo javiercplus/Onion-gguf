@@ -151,6 +151,11 @@ target_link_libraries(test_phase9_qwen4exp PRIVATE onion_gguf)
 target_compile_options(test_phase9_qwen4exp PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase9_qwen4exp COMMAND test_phase9_qwen4exp)
 
+add_executable(test_phase10_gpt_oss tests/test_phase10_gpt_oss.cpp)
+target_link_libraries(test_phase10_gpt_oss PRIVATE onion_gguf)
+target_compile_options(test_phase10_gpt_oss PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase10_gpt_oss COMMAND test_phase10_gpt_oss)
+
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)
