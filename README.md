@@ -1,6 +1,8 @@
 # onion-gguf
 
-[![License: WTFPL v2](https://img.shields.io/badge/License-WTFPL%20v2-brightgreen.svg)](LICENSE)
+<a href="https://dl.javierc.online/wtfpl-babe/WTFPL-BABE.txt">
+  <img src="https://dl.javierc.online/wtfpl-babe/wtfpl-babe.png" alt="License: WTFPL-BABE" height="28">
+</a>
 
 > **[github.com/javiercplus/onion-gguf](https://github.com/javiercplus/onion-gguf)**
 
