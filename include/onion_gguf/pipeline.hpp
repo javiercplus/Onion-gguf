@@ -112,6 +112,17 @@ public:
                         std::vector<float>& out_logits,
                         TelemetryReport& telemetry);
 
+    /**
+     * Batched forward pass for speculative verification (n_tokens = K + 1).
+     * Reuses each layer's non-expert weights once across the batch and unions
+     * active MoE experts across all tokens in the batch so each expert tensor
+     * is read from disk / transferred over PCIe at most once per layer.
+     */
+    void run_token_batch(std::span<const int32_t> token_ids,
+                         int32_t start_pos,
+                         std::vector<std::vector<float>>& out_logits,
+                         TelemetryReport& telemetry);
+
     void reset_kv_cache() { kv_cache_.clear(); }
     [[nodiscard]] size_t match_kv_prefix(std::span<const int32_t> prompt_tokens) const noexcept {
         return kv_cache_.match_prefix(prompt_tokens);
@@ -177,6 +188,12 @@ private:
                            bool pinned,
                            std::vector<float>& hidden,
                            TelemetryReport& telemetry);
+    void execute_moe_layer_batch(int layer_idx,
+                                 int32_t start_pos,
+                                 size_t vram_slot,
+                                 bool pinned,
+                                 std::vector<std::vector<float>>& hiddens,
+                                 TelemetryReport& telemetry);
     void compute_logits(const std::vector<float>& hidden, std::vector<float>& out_logits);
 
     ggml_backend_ptr compute_backend_;
