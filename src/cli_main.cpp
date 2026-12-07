@@ -1,5 +1,6 @@
 #include "onion_gguf/http_server.hpp"
 #include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/speculative.hpp"
 #include "onion_gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
@@ -163,6 +164,9 @@ void print_usage(const char* argv0) {
               << "  --expert-profile-tokens <N> Calibrate hot experts over N tokens (default: 128; 0=off)\n"
               << "  --expert-map-save <path> Save calibrated hot-expert frequency map (JSON)\n"
               << "  --expert-map-load <path> Load pre-calibrated hot-expert map at startup\n"
+              << "  --draft-model <path>     Small dense GGUF for VRAM-resident speculative decoding\n"
+              << "  --draft-steps <K>        Speculative tokens drafted per target pass (default: 4)\n"
+              << "  --draft-vram-budget <MB|auto> VRAM carved out for draft model (default: auto)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0|q4_0> KV cache quantization type (default: f16)\n"
               << "  --kv-offload <mode>      KV cache tier: auto|vram|ram|disk (default: auto)\n"
@@ -194,6 +198,7 @@ void print_usage(const char* argv0) {
 int main(int argc, char** argv) {
     try {
         onion_gguf::PipelineConfig cfg;
+        onion_gguf::SpeculativeConfig spec_cfg;
         onion_gguf::SamplingConfig samp_cfg;
         onion_gguf::ServerConfig srv_cfg;
         std::string prompt = "Hello onion-gguf";
@@ -276,6 +281,13 @@ int main(int argc, char** argv) {
                 cfg.expert_map_save_path = next_arg("--expert-map-save");
             } else if (arg == "--expert-map-load") {
                 cfg.expert_map_load_path = next_arg("--expert-map-load");
+            } else if (arg == "--draft-model") {
+                spec_cfg.draft_model_path = next_arg("--draft-model");
+            } else if (arg == "--draft-steps") {
+                spec_cfg.draft_steps = std::max(1, std::stoi(next_arg("--draft-steps")));
+            } else if (arg == "--draft-vram-budget") {
+                const std::string db = next_arg("--draft-vram-budget");
+                spec_cfg.draft_vram_budget_mb = (db == "auto") ? 0 : std::stoull(db);
             } else if (arg == "--ctx-size") {
                 cfg.ctx_size = std::stoull(next_arg("--ctx-size"));
             } else if (arg == "--kv-type") {
@@ -386,7 +398,19 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        std::unique_ptr<onion_gguf::DoubleBufferedPipeline> draft_pipeline;
+        if (!spec_cfg.draft_model_path.empty()) {
+            const onion_gguf::PipelineConfig draft_cfg =
+                onion_gguf::build_draft_pipeline_config(cfg, spec_cfg);
+            draft_pipeline = std::make_unique<onion_gguf::DoubleBufferedPipeline>(draft_cfg);
+        }
+
         onion_gguf::DoubleBufferedPipeline pipeline(cfg);
+        std::unique_ptr<onion_gguf::SpeculativeDecoder> spec_decoder;
+        if (draft_pipeline) {
+            spec_decoder = std::make_unique<onion_gguf::SpeculativeDecoder>(
+                pipeline, *draft_pipeline, spec_cfg.draft_steps, samp_cfg);
+        }
         onion_gguf::GgufTokenizer tokenizer = onion_gguf::GgufTokenizer::load_from_gguf(cfg.model_path);
         onion_gguf::Sampler sampler(samp_cfg);
 
@@ -403,8 +427,15 @@ int main(int argc, char** argv) {
                   << ", embd=" << hp.n_embd << ", ff=" << hp.n_ff
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
                   << "Backend    : " << pipeline.backend_device_info() << "\n"
-                  << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n"
-                  << "PinnedDMA  : " << (pipeline.is_host_dma_pinned() ? "ON" : "OFF")
+                  << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n";
+        if (spec_decoder) {
+            std::cout << "Speculative  : "
+                      << std::filesystem::path(spec_cfg.draft_model_path).filename().string()
+                      << " (" << std::fixed << std::setprecision(1)
+                      << (static_cast<double>(spec_decoder->draft_vram_bytes()) / (1024.0 * 1024.0))
+                      << " MiB VRAM, K=" << spec_decoder->draft_steps() << ")\n";
+        }
+        std::cout << "PinnedDMA  : " << (pipeline.is_host_dma_pinned() ? "ON" : "OFF")
                   << " (I/O=" << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
                   << ", O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
                   << "Weights    : " << pipeline.pinned_layers() << " / " << hp.n_layers << " non-expert layers in VRAM\n";
@@ -476,6 +507,7 @@ int main(int argc, char** argv) {
         size_t sum_loaded = 0, sum_skipped = 0;
         size_t sum_vram_hits = 0, sum_ram_hits = 0, sum_disk_misses = 0;
         int steps_run = 0;
+        onion_gguf::SpeculativeStats spec_stats;
 
         std::vector<float> logits;
         int32_t pos = 0;
@@ -490,7 +522,74 @@ int main(int argc, char** argv) {
                 prompt_ids.push_back(tokenizer.bos_id() >= 0 ? tokenizer.bos_id() : 0);
             }
             std::cout << "[Prefill " << prompt_ids.size() << " prompt tokens"
-                      << (use_chat ? ", ChatML=ON" : "") << "]\n";
+                      << (use_chat ? ", ChatML=ON" : "")
+                      << (spec_decoder ? ", Speculative=ON" : "") << "]\n";
+            if (spec_decoder) {
+                onion_gguf::TelemetryReport pre_rep;
+                spec_decoder->prefill(prompt_ids, logits, pre_rep);
+                pos = static_cast<int32_t>(prompt_ids.size());
+                sum_nvme += pre_rep.nvme_read_ms;
+                sum_pcie += pre_rep.pcie_transfer_ms;
+                sum_gpu  += pre_rep.gpu_compute_ms;
+                sum_wall += pre_rep.wall_token_ms;
+                sum_loaded  += pre_rep.experts_loaded;
+                sum_skipped += pre_rep.experts_skipped;
+                sum_vram_hits   += pre_rep.expert_vram_hits;
+                sum_ram_hits    += pre_rep.expert_ram_hits;
+                sum_disk_misses += pre_rep.expert_disk_misses;
+                steps_run += static_cast<int>(prompt_ids.size());
+
+                if (!pipeline.expert_map_loaded() && cfg.expert_profile_tokens > 0 &&
+                    pipeline.expert_total_count() > 0 &&
+                    (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
+                    pipeline.promote_hot_experts();
+                }
+
+                next_tok = sampler.sample(logits);
+                if (!use_chat) {
+                    std::cout << prompt;
+                }
+                int generated = 0;
+                bool stopped = false;
+                if (generated < n_predict && !tokenizer.is_stop_token(next_tok)) {
+                    std::cout << tokenizer.decode_token(next_tok, true) << std::flush;
+                    ++generated;
+                } else {
+                    stopped = true;
+                }
+
+                while (!stopped && generated < n_predict && static_cast<size_t>(pos) + 1 < pipeline.ctx_size()) {
+                    std::vector<int32_t> emitted;
+                    onion_gguf::TelemetryReport rep;
+                    spec_decoder->step_round(next_tok, pos, n_predict - generated, emitted, rep, spec_stats);
+                    sum_nvme += rep.nvme_read_ms;
+                    sum_pcie += rep.pcie_transfer_ms;
+                    sum_gpu  += rep.gpu_compute_ms;
+                    sum_wall += rep.wall_token_ms;
+                    sum_loaded  += rep.experts_loaded;
+                    sum_skipped += rep.experts_skipped;
+                    sum_vram_hits   += rep.expert_vram_hits;
+                    sum_ram_hits    += rep.expert_ram_hits;
+                    sum_disk_misses += rep.expert_disk_misses;
+                    steps_run += static_cast<int>(emitted.size());
+
+                    for (int32_t tok : emitted) {
+                        if (tokenizer.is_stop_token(tok) || generated >= n_predict) {
+                            stopped = true;
+                            break;
+                        }
+                        std::cout << tokenizer.decode_token(tok, true) << std::flush;
+                        ++generated;
+                    }
+                    if (emitted.empty()) {
+                        break;
+                    }
+                }
+                if (!cfg.expert_map_save_path.empty() && pipeline.expert_total_count() > 0) {
+                    pipeline.save_expert_map(cfg.expert_map_save_path);
+                }
+                std::cout << "\n";
+            } else {
             for (size_t i = 0; i < prompt_ids.size(); ++i) {
                 onion_gguf::TelemetryReport rep;
                 pipeline.run_token_step(prompt_ids[i], pos++, logits, rep);
@@ -546,6 +645,7 @@ int main(int argc, char** argv) {
                 pipeline.save_expert_map(cfg.expert_map_save_path);
             }
             std::cout << "\n";
+            }
         } else {
             // Synthetic model without GGUF vocabulary
             int32_t cur_tok = static_cast<int32_t>(prompt.empty() ? 0 : static_cast<unsigned char>(prompt[0]) % std::max(1, hp.n_vocab));
@@ -602,6 +702,15 @@ int main(int argc, char** argv) {
                                   << " tokens -> VRAM hit rate " << vp << "%\n";
                     }
                 }
+            }
+            if (spec_decoder && spec_stats.verification_passes > 0) {
+                std::cout << std::fixed << std::setprecision(1)
+                          << "  Speculative     : " << spec_stats.acceptance_rate_pct()
+                          << "% acceptance (" << spec_stats.draft_tokens_accepted << "/"
+                          << spec_stats.draft_tokens_proposed << " tokens, "
+                          << std::setprecision(2) << spec_stats.avg_tokens_per_pass()
+                          << " tok/pass, draft=" << spec_stats.draft_ms
+                          << "ms, verify=" << spec_stats.verify_ms << "ms)\n";
             }
         }
         return 0;
