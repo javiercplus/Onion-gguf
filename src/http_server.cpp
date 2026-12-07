@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <netdb.h>
@@ -407,6 +408,22 @@ bool is_strict_prefix(std::string_view prefix, std::string_view full) noexcept {
     return prefix.size() < full.size() && full.substr(0, prefix.size()) == prefix;
 }
 
+std::string decode_chat_piece(const GgufTokenizer& tok, int32_t id) {
+    if (tok.empty()) {
+        return "<tok" + std::to_string(id) + ">";
+    }
+    const std::string raw = tok.decode_token(id, /*skip_special=*/false);
+    // Preserve structural reasoning & tool-call markers even when GGUF marks them special tokens.
+    if (raw == "<think>" || raw == "</think>" ||
+        raw == "<tool_call>" || raw == "</tool_call>" ||
+        raw == "<|channel|>" || raw == "<|message|>" ||
+        raw == "<|end|>" || raw == "<|start|>" ||
+        raw == "analysis" || raw == "final") {
+        return raw;
+    }
+    return tok.decode_token(id, /*skip_special=*/true);
+}
+
 size_t find_balanced_json_end(std::string_view s) noexcept {
     int depth = 0;
     bool in_string = false;
@@ -441,8 +458,12 @@ size_t find_balanced_json_end(std::string_view s) noexcept {
 
 }  // namespace
 
-AssistantStreamParser::AssistantStreamParser(std::vector<std::string> allowed_tools, bool verbose)
-    : tools_active_(!allowed_tools.empty()), verbose_(verbose) {
+AssistantStreamParser::AssistantStreamParser(std::vector<std::string> allowed_tools,
+                                             bool verbose,
+                                             ReasoningFormat reasoning_format)
+    : tools_active_(!allowed_tools.empty())
+    , verbose_(verbose)
+    , reasoning_format_(reasoning_format) {
     for (auto& name : allowed_tools) {
         if (!name.empty()) {
             allowed_tools_.insert(std::move(name));
@@ -465,6 +486,28 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
     constexpr std::string_view kThinkClose = "</think>";
     constexpr std::string_view kToolOpen = "<tool_call>";
     constexpr std::string_view kToolClose = "</tool_call>";
+
+    constexpr std::string_view kHarmonyOpenMarkers[] = {
+        "<|start|>assistant<|channel|>analysis<|message|>",
+        "<|channel|>analysis<|message|>",
+        "<|channel|>analysis",
+    };
+    constexpr std::string_view kHarmonyFinalMarkers[] = {
+        "<|end|><|start|>assistant<|channel|>final<|message|>",
+        "<|end|><|start|>assistant<|channel|>final",
+        "<|start|>assistant<|channel|>final<|message|>",
+        "<|channel|>final<|message|>",
+        "<|channel|>final",
+    };
+    constexpr std::string_view kHarmonyAllPrefixes[] = {
+        "<|start|>assistant<|channel|>analysis<|message|>",
+        "<|channel|>analysis<|message|>",
+        "<|end|><|start|>assistant<|channel|>final<|message|>",
+        "<|start|>assistant<|channel|>final<|message|>",
+        "<|channel|>final<|message|>",
+    };
+
+    const bool parse_reasoning = (reasoning_format_ == ReasoningFormat::DeepSeek);
 
     std::vector<StreamDeltaEvent> events;
     buf_.append(chunk);
@@ -511,7 +554,7 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 buf_.erase(0, trigger);
             }
             if (buf_[0] == '<') {
-                if (buf_.starts_with(kThinkOpen)) {
+                if (parse_reasoning && buf_.starts_with(kThinkOpen)) {
                     buf_.erase(0, kThinkOpen.size());
                     mode_ = Mode::Reasoning;
                     if (verbose_) {
@@ -519,12 +562,74 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                     }
                     continue;
                 }
+                if (parse_reasoning) {
+                    bool matched_harmony_open = false;
+                    bool wait_harmony_message = false;
+                    for (const auto marker : kHarmonyOpenMarkers) {
+                        if (buf_.starts_with(marker)) {
+                            if (marker == "<|channel|>analysis") {
+                                const std::string_view rem = std::string_view(buf_).substr(marker.size());
+                                if (rem.empty() || is_strict_prefix(rem, "<|message|>")) {
+                                    wait_harmony_message = true;
+                                    break;
+                                }
+                            }
+                            buf_.erase(0, marker.size());
+                            mode_ = Mode::Reasoning;
+                            if (verbose_) {
+                                std::cerr << "[State -> REASONING (harmony)]\n" << std::flush;
+                            }
+                            matched_harmony_open = true;
+                            break;
+                        }
+                    }
+                    if (wait_harmony_message) {
+                        break;
+                    }
+                    if (matched_harmony_open) {
+                        continue;
+                    }
+                    bool matched_harmony_final = false;
+                    for (const auto marker : kHarmonyFinalMarkers) {
+                        if (buf_.starts_with(marker)) {
+                            if (marker == "<|channel|>final" || marker == "<|end|><|start|>assistant<|channel|>final") {
+                                const std::string_view rem = std::string_view(buf_).substr(marker.size());
+                                if (rem.empty() || is_strict_prefix(rem, "<|message|>")) {
+                                    wait_harmony_message = true;
+                                    break;
+                                }
+                            }
+                            buf_.erase(0, marker.size());
+                            matched_harmony_final = true;
+                            break;
+                        }
+                    }
+                    if (wait_harmony_message) {
+                        break;
+                    }
+                    if (matched_harmony_final) {
+                        continue;
+                    }
+                }
                 if (buf_.starts_with(kToolOpen)) {
                     buf_.erase(0, kToolOpen.size());
                     mode_ = Mode::ToolCall;
                     continue;
                 }
-                if (is_strict_prefix(buf_, kThinkOpen) || is_strict_prefix(buf_, kToolOpen)) {
+                bool wait_prefix = is_strict_prefix(buf_, kToolOpen);
+                if (parse_reasoning && !wait_prefix) {
+                    if (is_strict_prefix(buf_, kThinkOpen)) {
+                        wait_prefix = true;
+                    } else {
+                        for (const auto marker : kHarmonyAllPrefixes) {
+                            if (is_strict_prefix(buf_, marker)) {
+                                wait_prefix = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (wait_prefix) {
                     break;
                 }
                 emit_text(StreamDeltaEvent::Kind::Content, "<");
@@ -662,7 +767,43 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 }
                 continue;
             }
-            if (is_strict_prefix(buf_, kThinkClose)) {
+            bool matched_harmony_close = false;
+            bool wait_harmony_close_msg = false;
+            for (const auto marker : kHarmonyFinalMarkers) {
+                if (buf_.starts_with(marker)) {
+                    if (marker == "<|channel|>final" || marker == "<|end|><|start|>assistant<|channel|>final") {
+                        const std::string_view rem = std::string_view(buf_).substr(marker.size());
+                        if (rem.empty() || is_strict_prefix(rem, "<|message|>")) {
+                            wait_harmony_close_msg = true;
+                            break;
+                        }
+                    }
+                    buf_.erase(0, marker.size());
+                    mode_ = Mode::Content;
+                    trim_next_content_ws_ = true;
+                    if (verbose_) {
+                        std::cerr << "[State -> CONTENT (harmony)]\n" << std::flush;
+                    }
+                    matched_harmony_close = true;
+                    break;
+                }
+            }
+            if (wait_harmony_close_msg) {
+                break;
+            }
+            if (matched_harmony_close) {
+                continue;
+            }
+            bool wait_close_prefix = is_strict_prefix(buf_, kThinkClose);
+            if (!wait_close_prefix) {
+                for (const auto marker : kHarmonyAllPrefixes) {
+                    if (is_strict_prefix(buf_, marker)) {
+                        wait_close_prefix = true;
+                        break;
+                    }
+                }
+            }
+            if (wait_close_prefix) {
                 break;
             }
             emit_text(StreamDeltaEvent::Kind::ReasoningContent, "<");
@@ -759,9 +900,9 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
 namespace {
 
 ParsedAssistantOutput parse_assistant_output_impl(std::string_view raw,
-                                                AssistantStreamParser& parser) {
+                                                AssistantStreamParser& parser,
+                                                ReasoningFormat reasoning_format) {
     ParsedAssistantOutput out;
-    out.has_reasoning = (raw.find("<think>") != std::string_view::npos);
 
     auto evs = parser.feed(raw);
     auto tail = parser.finish();
@@ -774,11 +915,17 @@ ParsedAssistantOutput parse_assistant_output_impl(std::string_view raw,
                 break;
             case StreamDeltaEvent::Kind::ReasoningContent:
                 out.reasoning_content += ev.text;
+                out.has_reasoning = true;
                 break;
             case StreamDeltaEvent::Kind::ToolCall:
                 out.tool_calls.push_back(ev.tool_call);
                 break;
         }
+    }
+    if (reasoning_format == ReasoningFormat::DeepSeek &&
+        (raw.find("<think>") != std::string_view::npos ||
+         raw.find("<|channel|>analysis") != std::string_view::npos)) {
+        out.has_reasoning = true;
     }
 
     if (out.has_reasoning || !out.tool_calls.empty()) {
@@ -789,15 +936,18 @@ ParsedAssistantOutput parse_assistant_output_impl(std::string_view raw,
 
 }  // namespace
 
-ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool tools_active) {
-    AssistantStreamParser parser(tools_active);
-    return parse_assistant_output_impl(raw, parser);
+ParsedAssistantOutput parse_assistant_output(std::string_view raw,
+                                             bool tools_active,
+                                             ReasoningFormat reasoning_format) {
+    AssistantStreamParser parser(tools_active, false, reasoning_format);
+    return parse_assistant_output_impl(raw, parser, reasoning_format);
 }
 
 ParsedAssistantOutput parse_assistant_output(std::string_view raw,
-                                             const std::vector<std::string>& allowed_tools) {
-    AssistantStreamParser parser(allowed_tools);
-    return parse_assistant_output_impl(raw, parser);
+                                             const std::vector<std::string>& allowed_tools,
+                                             ReasoningFormat reasoning_format) {
+    AssistantStreamParser parser(allowed_tools, false, reasoning_format);
+    return parse_assistant_output_impl(raw, parser, reasoning_format);
 }
 
 HttpServer::HttpServer(ServerConfig cfg, DoubleBufferedPipeline& pipeline, const GgufTokenizer& tokenizer)
@@ -975,6 +1125,49 @@ void HttpServer::start() {
 
     listen_fd_ = std::move(listen_fd);
     wakeup_fd_ = std::move(wakeup);
+
+    active_kv_cache_dir_.clear();
+    kv_cache_dir_mbps_ = 0.0;
+    kv_model_key_ = pipeline_.index().hparams().arch + ":" +
+                    std::to_string(pipeline_.index().hparams().n_layers) + ":" +
+                    std::to_string(pipeline_.ctx_size()) + ":" +
+                    std::to_string(static_cast<int>(pipeline_.kv_type()));
+
+    if (cfg_.prefix_cache && cfg_.kv_cache_dir != "none" && !cfg_.kv_cache_dir.empty()) {
+        std::string candidate_dir;
+        if (cfg_.kv_cache_dir == "auto") {
+            std::error_code ec;
+            if (std::filesystem::exists("/dev/shm", ec) && !ec) {
+                candidate_dir = "/dev/shm/onion-gguf-kv";
+            }
+        } else {
+            candidate_dir = cfg_.kv_cache_dir;
+        }
+        if (!candidate_dir.empty()) {
+            const double mbps = probe_storage_read_mbps(candidate_dir);
+            if (mbps >= 80.0) {
+                active_kv_cache_dir_ = candidate_dir;
+                kv_cache_dir_mbps_ = mbps;
+                KvSnapshot loaded;
+                if (load_kv_snapshot_file(active_kv_cache_dir_, kv_model_key_, loaded)) {
+                    pinned_slot_ = std::move(loaded);
+                    if (cfg_.verbose) {
+                        std::cerr << "[KV Cache Dir] restored Pinned Slot #0 (" << pinned_slot_.tokens.size()
+                                  << " tokens) from " << active_kv_cache_dir_
+                                  << " (" << std::fixed << std::setprecision(1) << mbps << " MB/s)\n" << std::flush;
+                    }
+                } else if (cfg_.verbose) {
+                    std::cerr << "[KV Cache Dir] enabled: " << active_kv_cache_dir_
+                              << " (" << std::fixed << std::setprecision(1) << mbps << " MB/s)\n" << std::flush;
+                }
+            } else if (cfg_.verbose) {
+                std::cerr << "[KV Cache Dir] disabled (" << candidate_dir << " read speed "
+                          << std::fixed << std::setprecision(1) << mbps
+                          << " MB/s < 80.0 MB/s threshold)\n" << std::flush;
+            }
+        }
+    }
+
     const size_t n_workers = std::clamp<size_t>(cfg_.max_concurrent, 1, 16);
     scheduler_.configure(n_workers, cfg_.max_queue_size);
     running_.store(true, std::memory_order_release);
@@ -1040,31 +1233,45 @@ void HttpServer::worker_loop(std::stop_token stoken) {
         if (!scheduler_.dequeue(stoken, item)) {
             break;
         }
-        struct SlotGuard {
-            RequestScheduler& sched;
-            ~SlotGuard() { sched.release_slot(); }
-        } slot_guard{scheduler_};
+        {
+            struct SlotGuard {
+                RequestScheduler& sched;
+                ~SlotGuard() { sched.release_slot(); }
+            } slot_guard{scheduler_};
 
-        if (cfg_.queue_timeout_ms > 0) {
-            const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - item.enqueued_at).count();
-            if (static_cast<size_t>(std::max<int64_t>(0, waited_ms)) > cfg_.queue_timeout_ms) {
-                send_error_with_type(item.client_fd.get(), 503, "Service Unavailable",
-                                     "Request timed out waiting in queue", "timeout_error");
+            if (cfg_.queue_timeout_ms > 0) {
+                const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - item.enqueued_at).count();
+                if (static_cast<size_t>(std::max<int64_t>(0, waited_ms)) > cfg_.queue_timeout_ms) {
+                    send_error_with_type(item.client_fd.get(), 503, "Service Unavailable",
+                                         "Request timed out waiting in queue", "timeout_error");
+                    continue;
+                }
+            }
+            if (is_client_disconnected(item.client_fd.get())) {
+                if (cfg_.verbose) {
+                    std::cerr << "[Queue] dropped id=" << item.req_id << " (client disconnected while queued)\n" << std::flush;
+                }
                 continue;
             }
-        }
-        if (is_client_disconnected(item.client_fd.get())) {
-            if (cfg_.verbose) {
-                std::cerr << "[Queue] dropped id=" << item.req_id << " (client disconnected while queued)\n" << std::flush;
+
+            if (item.req.path == "/v1/chat/completions") {
+                handle_chat_completions(item.client_fd.get(), item.req);
+            } else if (item.req.path == "/v1/completions") {
+                handle_completions(item.client_fd.get(), item.req);
             }
-            continue;
         }
 
-        if (item.req.path == "/v1/chat/completions") {
-            handle_chat_completions(item.client_fd.get(), item.req);
-        } else if (item.req.path == "/v1/completions") {
-            handle_completions(item.client_fd.get(), item.req);
+        // Between turns (when completely idle), promote hot RAM/disk experts into cold VRAM slots.
+        if (pipeline_.is_dynamic_expert_cache_enabled() &&
+            scheduler_.active_count() == 0 &&
+            scheduler_.queued_count() == 0) {
+            std::unique_lock<std::mutex> lock(inference_mtx_, std::try_to_lock);
+            if (lock.owns_lock() &&
+                scheduler_.active_count() == 0 &&
+                scheduler_.queued_count() == 0) {
+                pipeline_.rebalance_hot_experts(32, 2);
+            }
         }
     }
 }
@@ -1846,6 +2053,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             prefilled_so_far += chunk;
             if (pin_target_pos > 0 && i == pin_target_pos) {
                 pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (!active_kv_cache_dir_.empty()) {
+                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
+                }
                 if (cfg_.verbose) {
                     std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
                               << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
@@ -1885,6 +2095,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             ++prefilled_so_far;
             if (pin_target_pos > 0 && (i + 1) == pin_target_pos) {
                 pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (!active_kv_cache_dir_.empty()) {
+                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
+                }
                 if (cfg_.verbose) {
                     std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
                               << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
@@ -1911,11 +2124,18 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
 
     Sampler sampler(samp_cfg);
     const bool use_gpu_greedy = sampler.is_greedy() && pipeline_.is_static_argmax_active();
+    const bool use_ngram_spec = cfg_.speculative_ngram && cfg_.draft_max > 0;
+    PromptNgramIndex ngram_idx;
+    if (use_ngram_spec) {
+        ngram_idx.reset(prompt_ids);
+    }
+    NgramSpecStats ngram_stats;
+    std::deque<int32_t> pending_spec_tokens;
     int32_t next_tok = client_alive ? sampler.sample(logits) : 0;
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
-    AssistantStreamParser stream_parser(allowed_tool_names, cfg_.verbose);
+    AssistantStreamParser stream_parser(allowed_tool_names, cfg_.verbose, cfg_.reasoning_format);
     const auto decode_t0 = std::chrono::steady_clock::now();
 
     auto emit_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) -> bool {
@@ -1957,12 +2177,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             break;
         }
 
-        std::string piece;
-        if (!tokenizer_.empty()) {
-            piece = tokenizer_.decode_token(next_tok, /*skip_special=*/true);
-        } else {
-            piece = "<tok" + std::to_string(next_tok) + ">";
-        }
+        const std::string piece = decode_chat_piece(tokenizer_, next_tok);
 
         generated_text += piece;
         ++completion_tokens;
@@ -1989,15 +2204,51 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
 
         if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
-            if (cfg_.prefix_cache) {
-                cached_prompt_tokens_.push_back(next_tok);
-            }
-            if (use_gpu_greedy) {
-                next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
-                sampler.accept(next_tok);
+            if (!pending_spec_tokens.empty()) {
+                if (use_ngram_spec) {
+                    ngram_idx.append(next_tok);
+                }
+                next_tok = pending_spec_tokens.front();
+                pending_spec_tokens.pop_front();
             } else {
-                pipeline_.run_token_step(next_tok, pos++, logits, rep);
-                next_tok = sampler.sample(logits);
+                std::vector<int32_t> draft;
+                if (use_ngram_spec) {
+                    const size_t max_d = std::min<size_t>(
+                        static_cast<size_t>(cfg_.draft_max),
+                        static_cast<size_t>(gen_limit - (step + 1)));
+                    draft = ngram_idx.append_and_draft(next_tok, max_d);
+                }
+                if (!draft.empty()) {
+                    std::vector<int32_t> emitted;
+                    const int accepted = verify_ngram_draft(
+                        pipeline_, sampler, next_tok, pos, draft, emitted, rep, &ngram_stats);
+                    if (cfg_.prefix_cache) {
+                        cached_prompt_tokens_.push_back(next_tok);
+                        for (int k = 0; k < accepted; ++k) {
+                            cached_prompt_tokens_.push_back(draft[static_cast<size_t>(k)]);
+                        }
+                    }
+                    if (!emitted.empty()) {
+                        next_tok = emitted[0];
+                        for (size_t k = 1; k < emitted.size(); ++k) {
+                            pending_spec_tokens.push_back(emitted[k]);
+                        }
+                    }
+                } else {
+                    if (use_ngram_spec) {
+                        ++ngram_stats.fallback_steps;
+                    }
+                    if (cfg_.prefix_cache) {
+                        cached_prompt_tokens_.push_back(next_tok);
+                    }
+                    if (use_gpu_greedy) {
+                        next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
+                        sampler.accept(next_tok);
+                    } else {
+                        pipeline_.run_token_step(next_tok, pos++, logits, rep);
+                        next_tok = sampler.sample(logits);
+                    }
+                }
             }
         }
     }
@@ -2012,8 +2263,12 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
                   << " | cached_tokens=" << cached_prefix
                   << " | completion_tokens=" << completion_tokens
                   << " | TTFT=" << std::fixed << std::setprecision(1) << ttft_ms << " ms"
-                  << " | decode=" << std::fixed << std::setprecision(2) << dec_tps << " tok/s\n"
-                  << std::flush;
+                  << " | decode=" << std::fixed << std::setprecision(2) << dec_tps << " tok/s";
+        if (use_ngram_spec) {
+            std::cerr << " | SpecNgram=" << ngram_stats.accepted << "/" << ngram_stats.proposed
+                      << " (" << std::fixed << std::setprecision(1) << ngram_stats.acceptance_rate_pct() << "%)";
+        }
+        std::cerr << "\n" << std::flush;
     };
 
     if (stream) {
@@ -2030,8 +2285,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         return;
     }
 
-    AssistantStreamParser non_stream_parser(allowed_tool_names, cfg_.verbose);
-    const ParsedAssistantOutput parsed = parse_assistant_output_impl(generated_text, non_stream_parser);
+    AssistantStreamParser non_stream_parser(allowed_tool_names, cfg_.verbose, cfg_.reasoning_format);
+    const ParsedAssistantOutput parsed = parse_assistant_output_impl(generated_text, non_stream_parser, cfg_.reasoning_format);
     if (!parsed.tool_calls.empty()) {
         finish_reason = "tool_calls";
     }
@@ -2228,6 +2483,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             prefilled_so_far += chunk;
             if (pin_target_pos > 0 && i == pin_target_pos) {
                 pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (!active_kv_cache_dir_.empty()) {
+                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
+                }
                 if (cfg_.verbose) {
                     std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
                               << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
@@ -2267,6 +2525,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             ++prefilled_so_far;
             if (pin_target_pos > 0 && (i + 1) == pin_target_pos) {
                 pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                if (!active_kv_cache_dir_.empty()) {
+                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
+                }
                 if (cfg_.verbose) {
                     std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
                               << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
@@ -2293,6 +2554,13 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
 
     Sampler sampler(samp_cfg);
     const bool use_gpu_greedy = sampler.is_greedy() && pipeline_.is_static_argmax_active();
+    const bool use_ngram_spec = cfg_.speculative_ngram && cfg_.draft_max > 0;
+    PromptNgramIndex ngram_idx;
+    if (use_ngram_spec) {
+        ngram_idx.reset(prompt_ids);
+    }
+    NgramSpecStats ngram_stats;
+    std::deque<int32_t> pending_spec_tokens;
     int32_t next_tok = client_alive ? sampler.sample(logits) : 0;
     std::string generated_text;
     std::string finish_reason = "length";
@@ -2341,15 +2609,51 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             if (!client_alive) break;
         }
         if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
-            if (cfg_.prefix_cache) {
-                cached_prompt_tokens_.push_back(next_tok);
-            }
-            if (use_gpu_greedy) {
-                next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
-                sampler.accept(next_tok);
+            if (!pending_spec_tokens.empty()) {
+                if (use_ngram_spec) {
+                    ngram_idx.append(next_tok);
+                }
+                next_tok = pending_spec_tokens.front();
+                pending_spec_tokens.pop_front();
             } else {
-                pipeline_.run_token_step(next_tok, pos++, logits, rep);
-                next_tok = sampler.sample(logits);
+                std::vector<int32_t> draft;
+                if (use_ngram_spec) {
+                    const size_t max_d = std::min<size_t>(
+                        static_cast<size_t>(cfg_.draft_max),
+                        static_cast<size_t>(gen_limit - (step + 1)));
+                    draft = ngram_idx.append_and_draft(next_tok, max_d);
+                }
+                if (!draft.empty()) {
+                    std::vector<int32_t> emitted;
+                    const int accepted = verify_ngram_draft(
+                        pipeline_, sampler, next_tok, pos, draft, emitted, rep, &ngram_stats);
+                    if (cfg_.prefix_cache) {
+                        cached_prompt_tokens_.push_back(next_tok);
+                        for (int k = 0; k < accepted; ++k) {
+                            cached_prompt_tokens_.push_back(draft[static_cast<size_t>(k)]);
+                        }
+                    }
+                    if (!emitted.empty()) {
+                        next_tok = emitted[0];
+                        for (size_t k = 1; k < emitted.size(); ++k) {
+                            pending_spec_tokens.push_back(emitted[k]);
+                        }
+                    }
+                } else {
+                    if (use_ngram_spec) {
+                        ++ngram_stats.fallback_steps;
+                    }
+                    if (cfg_.prefix_cache) {
+                        cached_prompt_tokens_.push_back(next_tok);
+                    }
+                    if (use_gpu_greedy) {
+                        next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
+                        sampler.accept(next_tok);
+                    } else {
+                        pipeline_.run_token_step(next_tok, pos++, logits, rep);
+                        next_tok = sampler.sample(logits);
+                    }
+                }
             }
         }
     }
@@ -2364,8 +2668,12 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
                   << " | cached_tokens=" << cached_prefix
                   << " | completion_tokens=" << completion_tokens
                   << " | TTFT=" << std::fixed << std::setprecision(1) << ttft_ms << " ms"
-                  << " | decode=" << std::fixed << std::setprecision(2) << dec_tps << " tok/s\n"
-                  << std::flush;
+                  << " | decode=" << std::fixed << std::setprecision(2) << dec_tps << " tok/s";
+        if (use_ngram_spec) {
+            std::cerr << " | SpecNgram=" << ngram_stats.accepted << "/" << ngram_stats.proposed
+                      << " (" << std::fixed << std::setprecision(1) << ngram_stats.acceptance_rate_pct() << "%)";
+        }
+        std::cerr << "\n" << std::flush;
     };
 
     if (stream) {

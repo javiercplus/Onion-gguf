@@ -3,6 +3,7 @@
 #include "onion_gguf/chat_template.hpp"
 #include "onion_gguf/pipeline.hpp"
 #include "onion_gguf/raii.hpp"
+#include "onion_gguf/speculative.hpp"
 #include "onion_gguf/tokenizer.hpp"
 
 #include <atomic>
@@ -20,6 +21,11 @@
 
 namespace onion_gguf {
 
+enum class ReasoningFormat {
+    DeepSeek = 0,
+    None,
+};
+
 struct ParsedAssistantOutput {
     std::string content;
     std::string reasoning_content;
@@ -28,14 +34,18 @@ struct ParsedAssistantOutput {
 };
 
 /**
- * Extracts `<think>...</think>` blocks into `reasoning_content` and `<tool_call>...</tool_call>`
- * JSON blocks into `tool_calls`, leaving clean assistant prose in `content`.
+ * Extracts `<think>...</think>` and Harmony `analysis`/`final` blocks into
+ * `reasoning_content` (when `reasoning_format == ReasoningFormat::DeepSeek`) and
+ * `<tool_call>...</tool_call>` JSON blocks into `tool_calls`, leaving clean assistant prose in `content`.
  */
-[[nodiscard]] ParsedAssistantOutput parse_assistant_output(std::string_view raw,
-                                                           bool tools_active = false);
 [[nodiscard]] ParsedAssistantOutput parse_assistant_output(
     std::string_view raw,
-    const std::vector<std::string>& allowed_tools);
+    bool tools_active = false,
+    ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek);
+[[nodiscard]] ParsedAssistantOutput parse_assistant_output(
+    std::string_view raw,
+    const std::vector<std::string>& allowed_tools,
+    ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek);
 
 struct StreamDeltaEvent {
     enum class Kind {
@@ -55,9 +65,13 @@ struct StreamDeltaEvent {
  */
 class AssistantStreamParser {
 public:
-    explicit AssistantStreamParser(bool tools_active = false, bool verbose = false) noexcept
-        : tools_active_(tools_active), verbose_(verbose) {}
-    explicit AssistantStreamParser(std::vector<std::string> allowed_tools, bool verbose = false);
+    explicit AssistantStreamParser(bool tools_active = false,
+                                   bool verbose = false,
+                                   ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek) noexcept
+        : tools_active_(tools_active), verbose_(verbose), reasoning_format_(reasoning_format) {}
+    explicit AssistantStreamParser(std::vector<std::string> allowed_tools,
+                                   bool verbose = false,
+                                   ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek);
 
     std::vector<StreamDeltaEvent> feed(std::string_view chunk);
     std::vector<StreamDeltaEvent> finish();
@@ -70,6 +84,7 @@ private:
     enum class Mode { Content, Reasoning, ToolCall };
     bool tools_active_ = false;
     bool verbose_ = false;
+    ReasoningFormat reasoning_format_ = ReasoningFormat::DeepSeek;
     std::unordered_set<std::string> allowed_tools_;
     Mode mode_ = Mode::Content;
     std::string buf_;
@@ -90,6 +105,10 @@ struct ServerConfig {
     size_t queue_timeout_ms = 60000;  // Max wait time in FIFO queue before HTTP 503
     size_t kv_slots = 2;         // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
     size_t kv_checkpoints = 32;  // Context checkpoint stride in tokens (0 disables)
+    std::string kv_cache_dir = "auto";  // Persistent KV snapshot dir ("auto" = /dev/shm/onion-gguf-kv if fast, "none" = off)
+    bool speculative_ngram = false;     // Zero-VRAM Prompt Lookup N-gram speculative decoding
+    int draft_max = 5;                  // Max N-gram draft tokens per speculative pass
+    ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek;
     bool verbose = false;
     ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
     int backlog = 64;
@@ -200,6 +219,9 @@ private:
     std::mutex inference_mtx_;
     std::vector<int32_t> cached_prompt_tokens_;
     KvSnapshot pinned_slot_;              // Slot 0: auto-anchored IDE system+tools prefix (immune to LRU eviction)
+    std::string active_kv_cache_dir_;
+    double kv_cache_dir_mbps_ = 0.0;
+    std::string kv_model_key_;
     std::vector<ContextCheckpoint> context_checkpoints_;
     std::vector<KvSnapshot> prefix_slots_;
     std::vector<std::jthread> worker_threads_;

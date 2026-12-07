@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -164,6 +165,13 @@ void print_usage(const char* argv0) {
               << "  --queue-timeout-ms <ms>  Max FIFO queue wait time before HTTP 503 (default: 60000)\n"
               << "  --kv-slots <N>           Multi-slot RAM KV prefix cache slots in server (default: 2; 0/1=single)\n"
               << "  --kv-checkpoints <N>     Context checkpoint stride in tokens (default: 32; 0=off)\n"
+              << "  --kv-cache-dir <path>    Persist pinned KV snapshots (auto=/dev/shm/onion-gguf-kv, none=off)\n"
+              << "  --speculative-ngram      Enable zero-VRAM Prompt Lookup N-gram speculative decoding\n"
+              << "  --no-speculative-ngram   Disable N-gram speculative decoding\n"
+              << "  --draft-max <N>          Max N-gram candidate tokens per speculative pass (default: 5)\n"
+              << "  --dynamic-expert-cache   Promote hot RAM/disk experts into VRAM between idle turns\n"
+              << "  --no-dynamic-expert-cache Disable idle-turn dynamic expert promotion\n"
+              << "  --reasoning-format <fmt> Reasoning output format: deepseek|none (default: deepseek)\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ram-budget <MB|auto>   Max host RAM preload budget in MiB (default: auto=50% free; 0=off)\n"
               << "  --weights-tier <mode>    Non-expert layer tier: auto|vram|ram|disk (default: auto)\n"
@@ -293,6 +301,27 @@ int main(int argc, char** argv) {
                 const size_t cp = std::stoull(next_arg("--kv-checkpoints"));
                 cfg.kv_checkpoints = cp;
                 srv_cfg.kv_checkpoints = cp;
+            } else if (arg == "--kv-cache-dir") {
+                srv_cfg.kv_cache_dir = next_arg("--kv-cache-dir");
+            } else if (arg == "--speculative-ngram") {
+                srv_cfg.speculative_ngram = true;
+            } else if (arg == "--no-speculative-ngram") {
+                srv_cfg.speculative_ngram = false;
+            } else if (arg == "--draft-max") {
+                const int dm = std::stoi(next_arg("--draft-max"));
+                if (dm < 1 || dm > 16) {
+                    throw std::invalid_argument("--draft-max must be between 1 and 16");
+                }
+                srv_cfg.draft_max = dm;
+            } else if (arg == "--dynamic-expert-cache") {
+                cfg.dynamic_expert_cache = true;
+            } else if (arg == "--no-dynamic-expert-cache") {
+                cfg.dynamic_expert_cache = false;
+            } else if (arg == "--reasoning-format") {
+                const std::string rf = next_arg("--reasoning-format");
+                if (rf == "deepseek") srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
+                else if (rf == "none") srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::None;
+                else throw std::invalid_argument("Unsupported --reasoning-format: " + rf + " (expected deepseek|none)");
             } else if (arg == "--vram-budget") {
                 cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
             } else if (arg == "--ram-budget") {
@@ -604,7 +633,12 @@ int main(int argc, char** argv) {
                       << ", max_concurrent=" << srv_cfg.max_concurrent
                       << ", max_queue=" << srv_cfg.max_queue_size
                       << ", kv_slots=" << srv_cfg.kv_slots
-                      << ", checkpoints=" << srv_cfg.kv_checkpoints << ")\n"
+                      << ", checkpoints=" << srv_cfg.kv_checkpoints
+                      << ", kv_cache_dir=" << srv_cfg.kv_cache_dir
+                      << ", spec_ngram=" << (srv_cfg.speculative_ngram ? ("ON(max=" + std::to_string(srv_cfg.draft_max) + ")") : "OFF")
+                      << ", dyn_experts=" << (cfg.dynamic_expert_cache ? "ON" : "OFF")
+                      << ", reasoning=" << (srv_cfg.reasoning_format == onion_gguf::ReasoningFormat::DeepSeek ? "deepseek" : "none")
+                      << ")\n"
                       << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
                       << "Press Ctrl+C (SIGINT/SIGTERM) to stop.\n"
                       << std::flush;
@@ -739,7 +773,7 @@ int main(int argc, char** argv) {
                 onion_gguf::Sampler turn_sampler(samp_cfg);
                 const bool use_gpu_greedy = turn_sampler.is_greedy() && pipeline.is_static_argmax_active();
                 int32_t next_tok = turn_sampler.sample(logits);
-                onion_gguf::AssistantStreamParser stream_parser(/*tools_active=*/false, cfg.verbose);
+                onion_gguf::AssistantStreamParser stream_parser(/*tools_active=*/false, cfg.verbose, srv_cfg.reasoning_format);
                 bool in_reasoning = false;
                 std::string assistant_reply;
                 int gen_count = 0;
@@ -958,6 +992,12 @@ int main(int argc, char** argv) {
             }
             next_tok = sampler.sample(logits);
             const bool use_gpu_greedy = sampler.is_greedy() && pipeline.is_static_argmax_active();
+            onion_gguf::PromptNgramIndex ngram_idx;
+            if (srv_cfg.speculative_ngram) {
+                ngram_idx.reset(prompt_ids);
+            }
+            onion_gguf::NgramSpecStats ngram_stats;
+            std::deque<int32_t> pending_spec_tokens;
             if (!use_chat) {
                 std::cout << prompt;
             }
@@ -970,30 +1010,68 @@ int main(int argc, char** argv) {
                     break;
                 }
                 onion_gguf::TelemetryReport rep;
-                if (use_gpu_greedy) {
-                    next_tok = pipeline.run_static_decode_greedy(next_tok, pos++, &rep);
-                    sampler.accept(next_tok);
+                if (!pending_spec_tokens.empty()) {
+                    if (srv_cfg.speculative_ngram) {
+                        ngram_idx.append(next_tok);
+                    }
+                    next_tok = pending_spec_tokens.front();
+                    pending_spec_tokens.pop_front();
+                    ++steps_run;
                 } else {
-                    pipeline.run_token_step(next_tok, pos++, logits, rep);
-                }
-                sum_nvme += rep.nvme_read_ms;
-                sum_pcie += rep.pcie_transfer_ms;
-                sum_gpu  += rep.gpu_compute_ms;
-                sum_wall += rep.wall_token_ms;
-                sum_loaded  += rep.experts_loaded;
-                sum_skipped += rep.experts_skipped;
-                sum_vram_hits   += rep.expert_vram_hits;
-                sum_ram_hits    += rep.expert_ram_hits;
-                sum_disk_misses += rep.expert_disk_misses;
-                ++steps_run;
-                if (!pipeline.expert_map_loaded() && cfg.expert_profile_tokens > 0 &&
-                    pipeline.profiled_tokens() == cfg.expert_profile_tokens &&
-                    pipeline.expert_total_count() > 0 &&
-                    (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
-                    pipeline.promote_hot_experts();
-                }
-                if (!use_gpu_greedy) {
-                    next_tok = sampler.sample(logits);
+                    std::vector<int32_t> draft;
+                    if (srv_cfg.speculative_ngram && srv_cfg.draft_max > 0) {
+                        const size_t max_d = std::min<size_t>(
+                            static_cast<size_t>(srv_cfg.draft_max),
+                            static_cast<size_t>(n_predict - (step + 1)));
+                        draft = ngram_idx.append_and_draft(next_tok, max_d);
+                    }
+                    if (!draft.empty()) {
+                        std::vector<int32_t> emitted;
+                        onion_gguf::verify_ngram_draft(
+                            pipeline, sampler, next_tok, pos, draft, emitted, rep, &ngram_stats);
+                        sum_nvme += rep.nvme_read_ms;
+                        sum_pcie += rep.pcie_transfer_ms;
+                        sum_gpu  += rep.gpu_compute_ms;
+                        sum_wall += rep.wall_token_ms;
+                        sum_loaded  += rep.experts_loaded;
+                        sum_skipped += rep.experts_skipped;
+                        sum_vram_hits   += rep.expert_vram_hits;
+                        sum_ram_hits    += rep.expert_ram_hits;
+                        sum_disk_misses += rep.expert_disk_misses;
+                        ++steps_run;
+                        if (!emitted.empty()) {
+                            next_tok = emitted[0];
+                            for (size_t k = 1; k < emitted.size(); ++k) {
+                                pending_spec_tokens.push_back(emitted[k]);
+                            }
+                        }
+                    } else {
+                        if (use_gpu_greedy) {
+                            next_tok = pipeline.run_static_decode_greedy(next_tok, pos++, &rep);
+                            sampler.accept(next_tok);
+                        } else {
+                            pipeline.run_token_step(next_tok, pos++, logits, rep);
+                        }
+                        sum_nvme += rep.nvme_read_ms;
+                        sum_pcie += rep.pcie_transfer_ms;
+                        sum_gpu  += rep.gpu_compute_ms;
+                        sum_wall += rep.wall_token_ms;
+                        sum_loaded  += rep.experts_loaded;
+                        sum_skipped += rep.experts_skipped;
+                        sum_vram_hits   += rep.expert_vram_hits;
+                        sum_ram_hits    += rep.expert_ram_hits;
+                        sum_disk_misses += rep.expert_disk_misses;
+                        ++steps_run;
+                        if (!pipeline.expert_map_loaded() && cfg.expert_profile_tokens > 0 &&
+                            pipeline.profiled_tokens() == cfg.expert_profile_tokens &&
+                            pipeline.expert_total_count() > 0 &&
+                            (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
+                            pipeline.promote_hot_experts();
+                        }
+                        if (!use_gpu_greedy) {
+                            next_tok = sampler.sample(logits);
+                        }
+                    }
                 }
             }
             if (!cfg.expert_map_save_path.empty() && pipeline.expert_total_count() > 0) {
