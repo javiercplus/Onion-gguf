@@ -63,6 +63,7 @@ private:
     void handle_health(int fd);
     void handle_models(int fd);
     void handle_chat_completions(int fd, const HttpRequest& req);
+    void handle_completions(int fd, const HttpRequest& req);
 
     [[nodiscard]] std::string cors_headers() const;
     static bool send_all(int fd, std::string_view data) noexcept;

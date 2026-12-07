@@ -577,6 +577,8 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
         handle_models(client_fd.get());
     } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
         handle_chat_completions(client_fd.get(), req);
+    } else if (req.method == "POST" && req.path == "/v1/completions") {
+        handle_completions(client_fd.get(), req);
     } else {
         send_error(client_fd.get(), 404, "Not Found", "Unknown endpoint: " + req.path);
     }
@@ -729,8 +731,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         pipeline_.reset_kv_cache();
     }
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
-    std::cout << "[Prefill " << eval_tokens << "/" << prompt_ids.size()
-              << " prompt tokens, " << cached_prefix << " cached]\n" << std::flush;
+    std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
+              << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
 
     auto emit_sse_chunk = [&](std::string_view delta_json, const char* finish_reason) -> bool {
         std::string payload = "data: {\"id\":\"" + cmpl_id +
@@ -841,6 +843,207 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         ",\"model\":\"" + json_escape(cfg_.model_id) +
         "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
         json_escape(generated_text) + "\"},\"finish_reason\":\"" + finish_reason +
+        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
+        ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+        ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";
+    send_json_response(fd, 200, "OK", json);
+}
+
+void HttpServer::handle_completions(int fd, const HttpRequest& req) {
+    JsonValue root;
+    try {
+        root = JsonParser(req.body).parse();
+    } catch (const std::exception& ex) {
+        send_error(fd, 400, "Bad Request", std::string("Invalid JSON: ") + ex.what());
+        return;
+    }
+    if (!root.is_object()) {
+        send_error(fd, 400, "Bad Request", "Request body must be a JSON object");
+        return;
+    }
+    const auto& obj = root.as_object();
+    auto p_it = obj.find("prompt");
+    if (p_it == obj.end() || !p_it->second.is_string()) {
+        send_error(fd, 400, "Bad Request", "Missing string 'prompt' field");
+        return;
+    }
+    const std::string& raw_prompt = p_it->second.as_string();
+
+    SamplingConfig samp_cfg;
+    int max_tokens = 256;
+    bool stream = false;
+    std::vector<std::string> stop_seqs;
+
+    if (auto it = obj.find("max_tokens"); it != obj.end() && it->second.is_number()) {
+        max_tokens = std::max(1, it->second.as_int(256));
+    }
+    if (auto it = obj.find("temperature"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.temp = static_cast<float>(it->second.as_number(0.7));
+        if (samp_cfg.temp <= 0.0f) samp_cfg.greedy = true;
+    }
+    if (auto it = obj.find("top_k"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.top_k = std::max(1, it->second.as_int(40));
+    }
+    if (auto it = obj.find("top_p"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.top_p = static_cast<float>(it->second.as_number(0.95));
+    }
+    if (auto it = obj.find("min_p"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.min_p = static_cast<float>(it->second.as_number(0.05));
+    }
+    if (auto it = obj.find("repeat_penalty"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.repeat_penalty = static_cast<float>(it->second.as_number(1.1));
+    }
+    if (auto it = obj.find("repeat_last_n"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.repeat_last_n = std::max(0, it->second.as_int(64));
+    }
+    if (auto it = obj.find("seed"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.seed = static_cast<uint64_t>(std::max(0.0, it->second.as_number(42.0)));
+    }
+    if (auto it = obj.find("stream"); it != obj.end() && it->second.is_bool()) {
+        stream = it->second.as_bool(false);
+    }
+    if (auto it = obj.find("stop"); it != obj.end()) {
+        if (it->second.is_string() && !it->second.as_string().empty()) {
+            stop_seqs.push_back(it->second.as_string());
+        } else if (it->second.is_array()) {
+            for (const auto& s : it->second.as_array()) {
+                if (s.is_string() && !s.as_string().empty()) stop_seqs.push_back(s.as_string());
+            }
+        }
+    }
+
+    std::vector<int32_t> prompt_ids;
+    if (!tokenizer_.empty()) {
+        prompt_ids = tokenizer_.encode(raw_prompt, true);
+        if (prompt_ids.empty()) {
+            prompt_ids.push_back(tokenizer_.bos_id() >= 0 ? tokenizer_.bos_id() : 0);
+        }
+    } else {
+        const size_t vocab_sz = std::max<size_t>(1, static_cast<size_t>(pipeline_.index().hparams().n_vocab));
+        for (unsigned char ch : raw_prompt) {
+            prompt_ids.push_back(static_cast<int32_t>(ch % vocab_sz));
+        }
+        if (prompt_ids.empty()) prompt_ids.push_back(1);
+    }
+
+    if (prompt_ids.size() >= pipeline_.ctx_size()) {
+        send_error(fd, 400, "Bad Request", "Prompt exceeds model context window");
+        return;
+    }
+
+    const int remaining_ctx = static_cast<int>(pipeline_.ctx_size() - prompt_ids.size());
+    const int gen_limit = std::min(max_tokens, remaining_ctx);
+    const std::string cmpl_id = next_completion_id();
+    const int64_t created_ts = unix_timestamp_now();
+
+    std::lock_guard<std::mutex> lock(inference_mtx_);
+    size_t cached_prefix = 0;
+    if (cfg_.prefix_cache) {
+        cached_prefix = pipeline_.match_kv_prefix(prompt_ids);
+        if (cached_prefix > 0) {
+            pipeline_.truncate_kv_cache(cached_prefix);
+        } else {
+            pipeline_.reset_kv_cache();
+        }
+    } else {
+        pipeline_.reset_kv_cache();
+    }
+    const size_t eval_tokens = prompt_ids.size() - cached_prefix;
+    std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
+              << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
+
+    bool client_alive = true;
+    if (stream) {
+        const std::string sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n" +
+            cors_headers() +
+            "Connection: close\r\n\r\n";
+        client_alive = send_all(fd, sse_hdr);
+    }
+
+    std::vector<float> logits;
+    TelemetryReport rep;
+    int32_t pos = static_cast<int32_t>(cached_prefix);
+    for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
+        if (!running_.load(std::memory_order_acquire)) {
+            client_alive = false;
+            break;
+        }
+        pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+    }
+
+    Sampler sampler(samp_cfg);
+    std::string generated_text;
+    std::string finish_reason = "length";
+    int completion_tokens = 0;
+
+    for (int step = 0; step < gen_limit && client_alive; ++step) {
+        if (!running_.load(std::memory_order_acquire)) {
+            client_alive = false;
+            break;
+        }
+        const int32_t next_tok = sampler.sample(logits);
+        if (!tokenizer_.empty() && tokenizer_.is_stop_token(next_tok)) {
+            finish_reason = "stop";
+            break;
+        }
+        const std::string piece = !tokenizer_.empty()
+                                      ? tokenizer_.decode_token(next_tok, true)
+                                      : ("<tok" + std::to_string(next_tok) + ">");
+        generated_text += piece;
+        ++completion_tokens;
+
+        bool hit_stop_seq = false;
+        for (const auto& s : stop_seqs) {
+            const size_t found = generated_text.find(s);
+            if (found != std::string::npos) {
+                generated_text.resize(found);
+                finish_reason = "stop";
+                hit_stop_seq = true;
+                break;
+            }
+        }
+        if (hit_stop_seq) break;
+
+        if (stream && !piece.empty()) {
+            const std::string chunk =
+                "data: {\"id\":\"" + cmpl_id +
+                "\",\"object\":\"text_completion\",\"created\":" + std::to_string(created_ts) +
+                ",\"model\":\"" + json_escape(cfg_.model_id) +
+                "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(piece) +
+                "\",\"finish_reason\":null}]}\n\n";
+            client_alive = send_all(fd, chunk);
+            if (!client_alive) break;
+        }
+        if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
+            pipeline_.run_token_step(next_tok, pos++, logits, rep);
+        }
+    }
+
+    if (stream) {
+        if (client_alive) {
+            const std::string fin =
+                "data: {\"id\":\"" + cmpl_id +
+                "\",\"object\":\"text_completion\",\"created\":" + std::to_string(created_ts) +
+                ",\"model\":\"" + json_escape(cfg_.model_id) +
+                "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" +
+                finish_reason + "\"}]}\n\ndata: [DONE]\n\n";
+            send_all(fd, fin);
+        }
+        return;
+    }
+
+    const int prompt_tokens = static_cast<int>(prompt_ids.size());
+    const int total_tokens = prompt_tokens + completion_tokens;
+    const std::string json =
+        "{\"id\":\"" + cmpl_id +
+        "\",\"object\":\"text_completion\",\"created\":" + std::to_string(created_ts) +
+        ",\"model\":\"" + json_escape(cfg_.model_id) +
+        "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(generated_text) +
+        "\",\"finish_reason\":\"" + finish_reason +
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +

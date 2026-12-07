@@ -513,7 +513,7 @@ int main(int argc, char** argv) {
             server.start();
             std::cout << "Server     : http://" << srv_cfg.host << ":" << server.bound_port()
                       << " (model_id=" << srv_cfg.model_id << ")\n"
-                      << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions\n"
+                      << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
                       << "Press Ctrl+C (SIGINT/SIGTERM) to stop.\n"
                       << std::flush;
             while (!g_shutdown_requested.load(std::memory_order_acquire) && server.is_running()) {
