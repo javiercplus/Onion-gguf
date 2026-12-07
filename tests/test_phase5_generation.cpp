@@ -323,6 +323,87 @@ void test_cuda_backend_and_q8_fast_path() {
               << ") verified.\n";
 }
 
+void test_flash_attn_and_ram_kv_offload() {
+    const std::string fa_path = "/tmp/onion_gguf_synth_phase8_fa_ram.gguf";
+    TempFileGuard fa_guard{fa_path};
+    // n_layers=4, n_embd=256, n_head=4, n_head_kv=2 -> head_dim=64 (FlashAttention supported on CUDA0)
+    write_test_qwen2_gguf(fa_path, 4, 256, 512, 8);
+
+    // 1. FlashAttention ON vs OFF parity for F16 and Q8_0
+    for (ggml_type kv_t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        onion_gguf::PipelineConfig cfg_fa;
+        cfg_fa.model_path = fa_path;
+        cfg_fa.ctx_size = 64;
+        cfg_fa.kv_type = kv_t;
+        cfg_fa.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
+        cfg_fa.flash_attn = true;
+
+        onion_gguf::PipelineConfig cfg_nofa = cfg_fa;
+        cfg_nofa.flash_attn = false;
+
+        onion_gguf::DoubleBufferedPipeline p_fa(cfg_fa);
+        onion_gguf::DoubleBufferedPipeline p_nofa(cfg_nofa);
+
+        CHECK(!p_nofa.is_flash_attn_active());
+#if defined(ONION_GGUF_HAS_CUDA)
+        if (p_fa.is_cuda_backend()) {
+            CHECK(p_fa.is_flash_attn_active());
+        }
+#endif
+        for (int pos = 0; pos < 5; ++pos) {
+            std::vector<float> l_fa, l_nofa;
+            onion_gguf::TelemetryReport r_fa, r_nofa;
+            p_fa.run_token_step(pos + 1, pos, l_fa, r_fa);
+            p_nofa.run_token_step(pos + 1, pos, l_nofa, r_nofa);
+            CHECK(l_fa.size() == l_nofa.size());
+            for (size_t i = 0; i < l_fa.size(); ++i) {
+                CHECK(std::isfinite(l_fa[i]));
+                CHECK(std::fabs(l_fa[i] - l_nofa[i]) < 5e-2f);
+            }
+        }
+    }
+
+    // 2. Pinned Host RAM KV offload vs Full VRAM KV parity (with FlashAttention + Q8_0)
+    onion_gguf::PipelineConfig cfg_vram;
+    cfg_vram.model_path = fa_path;
+    cfg_vram.ctx_size = 64;
+    cfg_vram.kv_type = GGML_TYPE_Q8_0;
+    cfg_vram.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
+    cfg_vram.flash_attn = true;
+
+    onion_gguf::PipelineConfig cfg_ram = cfg_vram;
+    cfg_ram.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+
+    onion_gguf::DoubleBufferedPipeline p_vram(cfg_vram);
+    onion_gguf::DoubleBufferedPipeline p_ram(cfg_ram);
+
+    CHECK(p_ram.kv_offload_mode() == onion_gguf::KvOffloadMode::Ram);
+    CHECK(p_ram.kv_cache_vram_bytes() < p_vram.kv_cache_vram_bytes());
+    CHECK(p_ram.kv_cache_ram_bytes() > 0);
+#if defined(ONION_GGUF_HAS_CUDA)
+    if (p_ram.is_cuda_backend()) {
+        CHECK(p_ram.is_kv_ram_pinned());
+    }
+#endif
+
+    for (int pos = 0; pos < 5; ++pos) {
+        std::vector<float> l_vram, l_ram;
+        onion_gguf::TelemetryReport r_vram, r_ram;
+        p_vram.run_token_step(pos + 1, pos, l_vram, r_vram);
+        p_ram.run_token_step(pos + 1, pos, l_ram, r_ram);
+        CHECK(l_vram.size() == l_ram.size());
+        for (size_t i = 0; i < l_vram.size(); ++i) {
+            CHECK(std::isfinite(l_ram[i]));
+            CHECK(std::fabs(l_vram[i] - l_ram[i]) < 1e-4f);
+        }
+    }
+
+    std::cout << "[PASS] Test 4c: FlashAttention (ON=" << (p_ram.is_flash_attn_active() ? "YES" : "NO")
+              << ") & pinned RAM KV offload (" << (p_ram.kv_cache_vram_bytes() / 1024) << " KiB VRAM, "
+              << (p_ram.kv_cache_ram_bytes() / 1024) << " KiB "
+              << (p_ram.is_kv_ram_pinned() ? "pinned " : "") << "RAM) parity verified.\n";
+}
+
 void test_phase5_leak_audit(const std::string& path) {
     auto run_pair = [&]() {
         for (int m = 0; m < 2; ++m) {
@@ -392,6 +473,7 @@ int main() {
     test_q8_0_kv_and_nvme_offload(tmp_path);
     test_tokenizer_and_sampler(tmp_path);
     test_cuda_backend_and_q8_fast_path();
+    test_flash_attn_and_ram_kv_offload();
     test_phase5_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 5 TESTS PASSED.\n";
