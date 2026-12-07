@@ -14,10 +14,16 @@
 
 namespace onion_gguf {
 
+enum class KvOffloadMode {
+    Vram = 0,
+    Ram,
+    Disk,
+};
+
 /**
  * Persistent per-layer KV cache (F16 or Q8_0) for autoregressive decoding.
- * Move-only RAII: owns ggml_backend_buffer_t, ggml_context, and (in Phase 5.4)
- * optional O_DIRECT NVMe spill UniqueFd + bounce buffer.
+ * Supports full VRAM residency, pinned host RAM offload (PCIe DMA), and
+ * O_DIRECT NVMe/disk spill. Move-only RAII.
  */
 class KvCache {
 public:
@@ -27,8 +33,22 @@ public:
             int64_t kv_dim,
             size_t ctx_size,
             ggml_type kv_type,
-            bool offload_nvme = false,
+            KvOffloadMode offload_mode,
             std::string offload_dir = "/tmp");
+    KvCache(ggml_backend_t backend,
+            int n_layers,
+            int64_t kv_dim,
+            size_t ctx_size,
+            ggml_type kv_type,
+            bool offload_nvme = false,
+            std::string offload_dir = "/tmp")
+        : KvCache(backend,
+                  n_layers,
+                  kv_dim,
+                  ctx_size,
+                  kv_type,
+                  offload_nvme ? KvOffloadMode::Disk : KvOffloadMode::Vram,
+                  std::move(offload_dir)) {}
     ~KvCache() = default;
 
     KvCache(const KvCache&) = delete;
@@ -50,25 +70,43 @@ public:
     [[nodiscard]] ggml_tensor* v_tensor(int layer_idx) const;
 
     [[nodiscard]] size_t vram_bytes() const noexcept { return vram_bytes_; }
+    [[nodiscard]] size_t ram_bytes() const noexcept { return ram_bytes_; }
     [[nodiscard]] size_t ctx_size() const noexcept { return ctx_size_; }
     [[nodiscard]] int64_t kv_dim() const noexcept { return kv_dim_; }
     [[nodiscard]] ggml_type kv_type() const noexcept { return kv_type_; }
-    [[nodiscard]] bool is_offloaded() const noexcept { return offload_nvme_; }
+    [[nodiscard]] KvOffloadMode offload_mode() const noexcept { return offload_mode_; }
+    [[nodiscard]] bool is_offloaded() const noexcept { return offload_mode_ != KvOffloadMode::Vram; }
+    [[nodiscard]] bool is_ram_pinned() const noexcept { return ram_store_.is_pinned(); }
 
     static size_t estimate_vram_bytes(ggml_backend_t backend,
                                       int n_layers,
                                       int64_t kv_dim,
                                       size_t ctx_size,
                                       ggml_type kv_type,
-                                      bool offload_nvme);
+                                      KvOffloadMode offload_mode);
+    static size_t estimate_vram_bytes(ggml_backend_t backend,
+                                      int n_layers,
+                                      int64_t kv_dim,
+                                      size_t ctx_size,
+                                      ggml_type kv_type,
+                                      bool offload_nvme) {
+        return estimate_vram_bytes(backend, n_layers, kv_dim, ctx_size, kv_type,
+                                   offload_nvme ? KvOffloadMode::Disk : KvOffloadMode::Vram);
+    }
 
 private:
+    [[nodiscard]] uint8_t* ram_layer_ptr(int layer_idx, int is_v) noexcept {
+        const size_t idx = static_cast<size_t>(layer_idx * 2 + is_v);
+        return ram_store_.data() + idx * layer_aligned_bytes_;
+    }
+
     int n_layers_ = 0;
     int64_t kv_dim_ = 0;
     size_t ctx_size_ = 0;
     ggml_type kv_type_ = GGML_TYPE_F16;
-    bool offload_nvme_ = false;
+    KvOffloadMode offload_mode_ = KvOffloadMode::Vram;
     size_t vram_bytes_ = 0;
+    size_t ram_bytes_ = 0;
     size_t row_bytes_ = 0;
     size_t layer_tensor_bytes_ = 0;
     size_t layer_aligned_bytes_ = 0;
@@ -78,7 +116,10 @@ private:
     std::vector<ggml_tensor*> k_caches_;
     std::vector<ggml_tensor*> v_caches_;
 
-    // Used when offload_nvme_ == true (Milestone 5.4)
+    // Used when offload_mode_ == KvOffloadMode::Ram (pinned host RAM DMA)
+    AlignedHostBuffer ram_store_;
+
+    // Used when offload_mode_ == KvOffloadMode::Disk (O_DIRECT spill)
     UniqueFd spill_fd_;
     bool spill_o_direct_ = false;
     AlignedHostBuffer bounce_buf_;

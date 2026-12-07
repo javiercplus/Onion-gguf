@@ -52,7 +52,7 @@ size_t KvCache::estimate_vram_bytes(ggml_backend_t backend,
                                     int64_t kv_dim,
                                     size_t ctx_size,
                                     ggml_type kv_type,
-                                    bool offload_nvme) {
+                                    KvOffloadMode offload_mode) {
     if (n_layers <= 0 || kv_dim <= 0 || ctx_size == 0) {
         return 0;
     }
@@ -64,7 +64,8 @@ size_t KvCache::estimate_vram_bytes(ggml_backend_t backend,
         raw_bytes += ggml_row_size(kv_type, kCudaMatrixRowPadding - (kv_dim % kCudaMatrixRowPadding));
     }
     const size_t per_tensor = align_up_size(raw_bytes, align);
-    const size_t active_layers = offload_nvme ? 1ULL : static_cast<size_t>(n_layers);
+    const size_t active_layers =
+        (offload_mode != KvOffloadMode::Vram) ? 1ULL : static_cast<size_t>(n_layers);
     return active_layers * 2ULL * per_tensor;
 }
 
@@ -73,13 +74,13 @@ KvCache::KvCache(ggml_backend_t backend,
                  int64_t kv_dim,
                  size_t ctx_size,
                  ggml_type kv_type,
-                 bool offload_nvme,
+                 KvOffloadMode offload_mode,
                  std::string offload_dir)
     : n_layers_(n_layers)
     , kv_dim_(kv_dim)
     , ctx_size_(ctx_size)
     , kv_type_(kv_type)
-    , offload_nvme_(offload_nvme) {
+    , offload_mode_(offload_mode) {
     if (n_layers_ <= 0 || kv_dim_ <= 0 || ctx_size_ == 0) {
         return;
     }
@@ -91,7 +92,8 @@ KvCache::KvCache(ggml_backend_t backend,
     row_bytes_ = ggml_row_size(kv_type_, kv_dim_);
     layer_tensor_bytes_ = row_bytes_ * ctx_size_;
     layer_aligned_bytes_ = align_up_size(layer_tensor_bytes_, kDirectIoBlockSize);
-    const size_t num_pairs = offload_nvme_ ? 1ULL : static_cast<size_t>(n_layers_);
+    const size_t num_pairs =
+        (offload_mode_ != KvOffloadMode::Vram) ? 1ULL : static_cast<size_t>(n_layers_);
 
     const size_t ctx_mem = ggml_tensor_overhead() * (num_pairs * 2ULL + 8ULL);
     meta_ctx_.reset(ggml_init({ctx_mem, nullptr, true}));
@@ -146,7 +148,17 @@ KvCache::KvCache(ggml_backend_t backend,
         bind_kv_tensor(v_caches_[i]);
     }
 
-    if (offload_nvme_) {
+    bool pin_host = false;
+#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
+    pin_host = (backend != nullptr && ggml_backend_is_cuda(backend));
+#endif
+
+    if (offload_mode_ == KvOffloadMode::Ram) {
+        const size_t total_ram = static_cast<size_t>(n_layers_) * 2ULL * layer_aligned_bytes_;
+        ram_store_ = AlignedHostBuffer(total_ram, pin_host);
+        ram_bytes_ = ram_store_.capacity();
+        std::memset(ram_store_.data(), 0, ram_store_.capacity());
+    } else if (offload_mode_ == KvOffloadMode::Disk) {
         if (offload_dir.empty()) {
             offload_dir = "/tmp";
         }
@@ -173,11 +185,7 @@ KvCache::KvCache(ggml_backend_t backend,
             throw std::runtime_error(std::string("KvCache: ftruncate failed: ") + std::strerror(errno));
         }
 
-        bool pin_bounce = false;
-#if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
-        pin_bounce = (backend != nullptr && ggml_backend_is_cuda(backend));
-#endif
-        bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, pin_bounce);
+        bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, pin_host);
         std::memset(bounce_buf_.data(), 0, bounce_buf_.capacity());
     }
 }
@@ -229,12 +237,18 @@ void KvCache::record_token(int32_t token_id, int32_t pos) {
 }
 
 void KvCache::prepare_layer_kv(int layer_idx, int32_t pos) {
-    if (!offload_nvme_ || pos <= 0) {
+    if (offload_mode_ == KvOffloadMode::Vram || pos <= 0) {
         return;
     }
     const size_t used_bytes = static_cast<size_t>(pos) * row_bytes_;
-    const size_t aligned_read = align_up_size(used_bytes, kDirectIoBlockSize);
 
+    if (offload_mode_ == KvOffloadMode::Ram) {
+        ggml_backend_tensor_set(k_caches_[0], ram_layer_ptr(layer_idx, 0), 0, used_bytes);
+        ggml_backend_tensor_set(v_caches_[0], ram_layer_ptr(layer_idx, 1), 0, used_bytes);
+        return;
+    }
+
+    const size_t aligned_read = align_up_size(used_bytes, kDirectIoBlockSize);
     const uint64_t k_off = static_cast<uint64_t>(layer_idx * 2) * layer_aligned_bytes_;
     const uint64_t v_off = static_cast<uint64_t>(layer_idx * 2 + 1) * layer_aligned_bytes_;
 
@@ -246,10 +260,17 @@ void KvCache::prepare_layer_kv(int layer_idx, int32_t pos) {
 }
 
 void KvCache::commit_layer_kv(int layer_idx, int32_t pos) {
-    if (!offload_nvme_ || pos < 0) {
+    if (offload_mode_ == KvOffloadMode::Vram || pos < 0) {
         return;
     }
     const size_t row_off = static_cast<size_t>(pos) * row_bytes_;
+
+    if (offload_mode_ == KvOffloadMode::Ram) {
+        ggml_backend_tensor_get(k_caches_[0], ram_layer_ptr(layer_idx, 0) + row_off, row_off, row_bytes_);
+        ggml_backend_tensor_get(v_caches_[0], ram_layer_ptr(layer_idx, 1) + row_off, row_off, row_bytes_);
+        return;
+    }
+
     const uint64_t blk_start = align_down(row_off, kDirectIoBlockSize);
     const size_t blk_end = align_up_size(row_off + row_bytes_, kDirectIoBlockSize);
     const size_t blk_len = blk_end - static_cast<size_t>(blk_start);
@@ -276,7 +297,7 @@ ggml_tensor* KvCache::k_tensor(int layer_idx) const {
     if (k_caches_.empty()) {
         return nullptr;
     }
-    const size_t idx = offload_nvme_ ? 0ULL : static_cast<size_t>(layer_idx);
+    const size_t idx = (offload_mode_ != KvOffloadMode::Vram) ? 0ULL : static_cast<size_t>(layer_idx);
     return k_caches_.at(idx);
 }
 
@@ -284,7 +305,7 @@ ggml_tensor* KvCache::v_tensor(int layer_idx) const {
     if (v_caches_.empty()) {
         return nullptr;
     }
-    const size_t idx = offload_nvme_ ? 0ULL : static_cast<size_t>(layer_idx);
+    const size_t idx = (offload_mode_ != KvOffloadMode::Vram) ? 0ULL : static_cast<size_t>(layer_idx);
     return v_caches_.at(idx);
 }
 

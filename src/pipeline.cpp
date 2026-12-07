@@ -260,6 +260,31 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     return AttentionResult{attn_out, k_write, v_write};
 }
 
+KvOffloadMode resolve_kv_offload_mode(const PipelineConfig& config,
+                                      ggml_backend_t backend,
+                                      const GgufIndex& idx,
+                                      size_t ring_slot_bytes) {
+    if (config.kv_offload_nvme || config.kv_offload_mode == KvOffloadMode::Disk) {
+        return KvOffloadMode::Disk;
+    }
+    if (config.kv_offload_mode == KvOffloadMode::Ram) {
+        return KvOffloadMode::Ram;
+    }
+    const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
+    if (budget_bytes > 0) {
+        const size_t kv_vram = KvCache::estimate_vram_bytes(
+            backend, idx.hparams().n_layers, infer_kv_dim(idx),
+            config.ctx_size, config.kv_type, KvOffloadMode::Vram);
+        const size_t moe_vram = idx.max_moe_active_vram_bytes();
+        const size_t min_other = 2 * ring_slot_bytes + moe_vram + idx.resident_vram_bytes();
+        // Auto-fallback to pinned RAM KV if full VRAM KV would exceed budget
+        if (min_other + kv_vram > budget_bytes) {
+            return KvOffloadMode::Ram;
+        }
+    }
+    return KvOffloadMode::Vram;
+}
+
 }  // namespace
 
 ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& config) {
@@ -375,7 +400,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                 infer_kv_dim(index_),
                 config.ctx_size,
                 config.kv_type,
-                config.kv_offload_nvme,
+                resolve_kv_offload_mode(config, compute_backend_.get(), index_, vram_ring_.slot_bytes()),
                 config.kv_offload_dir)
     , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
                         ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), is_cuda_)

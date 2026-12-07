@@ -54,6 +54,7 @@ struct PipelineConfig {
     size_t vram_budget_mb = 3500;
     size_t ctx_size = 4096;
     ggml_type kv_type = GGML_TYPE_F16;
+    KvOffloadMode kv_offload_mode = KvOffloadMode::Vram;
     bool kv_offload_nvme = false;
     std::string kv_offload_dir = "/tmp";
     bool use_gpu = true;
@@ -106,6 +107,9 @@ public:
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
     [[nodiscard]] size_t kv_cache_vram_bytes() const noexcept { return kv_cache_.vram_bytes(); }
+    [[nodiscard]] size_t kv_cache_ram_bytes() const noexcept { return kv_cache_.ram_bytes(); }
+    [[nodiscard]] KvOffloadMode kv_offload_mode() const noexcept { return kv_cache_.offload_mode(); }
+    [[nodiscard]] bool is_kv_ram_pinned() const noexcept { return kv_cache_.is_ram_pinned(); }
     [[nodiscard]] size_t ctx_size() const noexcept { return kv_cache_.ctx_size(); }
     [[nodiscard]] bool is_embed_on_cpu() const noexcept { return embed_on_cpu_; }
     [[nodiscard]] bool is_output_on_cpu() const noexcept { return output_on_cpu_; }
