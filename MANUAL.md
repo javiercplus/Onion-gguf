@@ -22,8 +22,16 @@ cmake --build build -j
 
 **NVIDIA CUDA build (defaults to Turing `sm_75`, overrideable via `-DCMAKE_CUDA_ARCHITECTURES`):**
 ```bash
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF -DCMAKE_CUDA_ARCHITECTURES=75
 cmake --build build-cuda -j
+```
+> *Note for GCC 14/15 hosts:* If `nvcc` reports an unsupported host GCC version, pass `-DCMAKE_CUDA_HOST_COMPILER=/path/to/g++-13`.
+
+**CPU-only build:**
+```bash
+cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=OFF -DONION_GGUF_VULKAN=OFF
+cmake --build build-cpu -j
 ```
 
 ### CMake Options
@@ -46,11 +54,20 @@ cmake --build build-cuda -j
 | `-m, --model <path>` | *(required)* | Path to `.gguf` model file |
 | `-p, --prompt <text>` | `"Hello onion-gguf"` | Input prompt for CLI generation |
 | `-n, --n-predict <N>` | `64` | Maximum tokens to generate |
-| `--vram-budget <MB>` | `3500` | Maximum VRAM budget in MiB; pins layers `0..K-1` and streams `K..N-1` |
+| `--vram-budget <MB>` | `3500` | Hard GPU VRAM cap in MiB (e.g., `3200` on 4 GB cards) |
+| `--ram-budget <MB\|auto>` | `auto` | Hard pinned host RAM cap (`0` disables RAM preloading; `auto` uses up to 50% of `MemAvailable` from `/proc/meminfo`) |
+| `--weights-tier <mode>` | `auto` | Non-expert layer placement (`attn`/`norm`/`router`/`embd`): `auto`, `vram`, `ram`, or `disk` |
+| `--experts-preload <mode>` | `auto` | MoE expert preload tier: `auto` (VRAM → pinned RAM → Disk), `vram`, `ram`, `disk`, or `none` |
+| `--experts-preload-cap <MB>` | `0` *(uncapped)* | Optional explicit cap on total preloaded expert memory across tiers |
 | `--ctx-size <N>` | `4096` | KV cache context window length (tested up to `32768+`) |
-| `--kv-type <f16\|q8_0>` | `f16` | KV cache storage format (`q8_0` halves KV size; uses native `Q8_0` FlashAttention on CUDA, casts to `F32` on Vulkan) |
-| `--kv-offload-disk` | `off` | Spill per-layer KV cache to an unlinked `O_DIRECT` disk file (`--kv-offload-nvme` accepted as alias) |
+| `--kv-type <f16\|q8_0\|q4_0>` | `f16` | KV cache storage format (`q8_0`/`q4_0` run natively inside CUDA `ggml_flash_attn_ext`) |
+| `--kv-offload <mode>` | `auto` | Unified KV cache placement: `auto` (VRAM → pinned RAM → Disk), `vram`, `ram`, or `disk` |
+| `--kv-offload-ram` | `off` | Alias for `--kv-offload ram` (`cudaHostRegister` pinned host RAM + 1-layer VRAM staging) |
+| `--kv-offload-disk` | `off` | Alias for `--kv-offload disk` (`O_DIRECT` disk spill; `--kv-offload-nvme` accepted as alias) |
 | `--kv-offload-dir <path>` | `/tmp` | Mount directory for disk KV offload (e.g., `/mnt/nvme/tmp`) |
+| `-fa, --flash-attn` | `ON` *(auto)* | Enable fused FlashAttention (`ggml_flash_attn_ext`) with native GQA & quantized KV |
+| `--no-flash-attn` | `off` | Disable FlashAttention (force standard `ggml_mul_mat` + `ggml_soft_max_ext`) |
+| `--pinned-dma` / `--no-pinned-dma` | `ON` | Enable or disable `cudaHostRegister` page-locked host DMA buffers |
 | `--temp <float>` | `0.7` | Sampling temperature |
 | `--top-k <int>` | `40` | Top-k sampling cutoff |
 | `--top-p <float>` | `0.9` | Top-p nucleus sampling threshold |
@@ -92,29 +109,40 @@ cmake --build build-cuda -j
   --kv-offload-disk --kv-offload-dir /tmp --chat -n 32 --greedy --benchmark
 ```
 
-### 4 GB NVIDIA GPU Tuning (Quadro T2000 / Turing `sm_75`)
-Leave ~800 MiB headroom for the display compositor and CUDA scratch buffers (`--vram-budget 3200`), and pair `--kv-type q8_0` to activate the native CUDA `Q8_0` FlashAttention fast-path plus `cudaHostRegister` pinned PCIe DMA:
+### 4 GB NVIDIA GPU Tuning & Hardware Profile Recipes (Quadro T2000 / Turing `sm_75`)
+Leave ~800 MiB headroom for the display compositor and CUDA scratch buffers (`--vram-budget 3200`), and choose the profile matching your host RAM and storage:
 ```bash
-# 100% VRAM pinning for <= 3B Q4_K_M models:
-./build-cuda/onion-gguf-cli \
-  -m /path/to/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
-  -p "Write a C++20 prime check:" \
-  --backend cuda --vram-budget 3200 --ctx-size 4096 --kv-type q8_0 --chat -n 64 --greedy --benchmark
-
-# Hybrid NVMe/SSD streaming for 7B+ / 30B MoE models on 4 GB VRAM:
+# 1. Low-VRAM + High-RAM Turbo Profile (4 GB VRAM + 32–46 GB RAM -> 7.444 tok/s on 30B MoE):
 ./build-cuda/onion-gguf-cli \
   -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
   -p "Explain Linux io_uring:" \
-  --backend cuda --vram-budget 3200 --ctx-size 8192 --kv-type q8_0 --kv-offload-disk --chat -n 32 --greedy --benchmark
+  --vram-budget 3200 --ram-budget 20000 --experts-preload auto \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
+
+# 2. Long-Context 32k–64k Profile on 4 GB VRAM (34 MiB KV VRAM + pinned RAM DMA):
+./build-cuda/onion-gguf-cli \
+  -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
+  -p "Summarize this document:" \
+  --vram-budget 3200 --ctx-size 32768 --kv-offload ram --kv-type q8_0 --flash-attn --chat -n 64 --benchmark
+
+# 3. Zero-RAM / Pure NVMe Streaming Profile (8–16 GB RAM systems -> 1.021 tok/s on 30B MoE):
+./build-cuda/onion-gguf-cli \
+  -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
+  -p "Explain Linux io_uring:" \
+  --vram-budget 3200 --ram-budget 0 --experts-preload vram \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
 ```
 
-**Measured on NVIDIA Quadro T2000 (4 GB VRAM, `sm_75`) — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` I/O savings):**
+**Measured on NVIDIA Quadro T2000 (4 GB VRAM, `sm_75`) — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` I/O savings, `FlashAttn=ON`, `q8_0`):**
 
-| Configuration | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
+| Engine / Profile | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
-| **Vulkan0 + HDD (`/dev/sda1`)** | `12033.289 ms` | `833.292 ms` | `650.846 ms` | **0.073 tok/s** |
-| **CUDA0 (`PinnedDMA=ON`) + HDD** | `14172.437 ms` | `8.714 ms` | `193.373 ms` | **0.069 tok/s** |
-| **CUDA0 (`PinnedDMA=ON`) + NVMe** | `1023.359 ms` | `3.876 ms` | `170.435 ms` | **0.810 tok/s** |
+| **AirLLM** *(PyTorch layer-by-layer baseline)* | — | — | — | `~0.02–0.05 tok/s` |
+| **LM Studio / `llama.cpp`** *(35B MoE partial offload ref)* | — | — | — | `3.83 tok/s` |
+| **`onion-gguf` Vulkan0 + HDD (`/dev/sda1`)** | `12033.29 ms` | `833.29 ms` | `650.85 ms` | `0.073 tok/s` |
+| **`onion-gguf` CUDA0 + NVMe Zero-RAM** (`--ram-budget 0 --experts-preload vram`) | `840.50 ms` | `3.18 ms` | `128.01 ms` | **1.021 tok/s** |
+| **`onion-gguf` CUDA0 + 32k RAM KV** (`--ctx-size 32768 --kv-offload ram`) | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
+| **`onion-gguf` CUDA0 + Pinned RAM Turbo** (`--ram-budget 20000 --experts-preload auto`) | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** |
 
 ### Hybrid Layer Streaming (4 GB VRAM Simulation)
 ```bash

@@ -15,6 +15,7 @@ flowchart TD
     PIPE --> POOL["PinnedHostPool / AlignedHostBuffer (memory_pool.hpp)"]
     PIPE --> RING["VramRingBuffer (vram_ring_buffer.hpp)"]
     PIPE --> CACHE["VramLayerCache (vram_layer_cache.hpp)"]
+    PIPE --> EXPCACHE["ExpertTierCache (expert_tier_cache.hpp)"]
     PIPE --> KV["KvCache (kv_cache.hpp)"]
     PIPE --> MOE["evaluate_moe_router (moe_router.hpp)"]
 

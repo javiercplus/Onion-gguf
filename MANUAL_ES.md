@@ -22,8 +22,16 @@ cmake --build build -j
 
 **Compilación NVIDIA CUDA (arquitectura Turing `sm_75` por defecto, ajustable con `-DCMAKE_CUDA_ARCHITECTURES`):**
 ```bash
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DONION_GGUF_CUDA=ON -DONION_GGUF_VULKAN=OFF -DCMAKE_CUDA_ARCHITECTURES=75
 cmake --build build-cuda -j
+```
+> *Nota para sistemas con GCC 14/15:* Si `nvcc` rechaza la versión de GCC del sistema, agrega `-DCMAKE_CUDA_HOST_COMPILER=/ruta/a/g++-13`.
+
+**Compilación solo CPU:**
+```bash
+cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DONION_GGUF_CUDA=OFF -DONION_GGUF_VULKAN=OFF
+cmake --build build-cpu -j
 ```
 
 ### Opciones de CMake
@@ -46,11 +54,20 @@ cmake --build build-cuda -j
 | `-m, --model <ruta>` | *(obligatorio)* | Ruta al archivo `.gguf` |
 | `-p, --prompt <texto>` | `"Hello onion-gguf"` | Prompt de entrada para inferencia CLI |
 | `-n, --n-predict <N>` | `64` | Número máximo de tokens a generar |
-| `--vram-budget <MB>` | `3500` | Presupuesto máximo de VRAM en MiB; fija capas `0..K-1` y transmite `K..N-1` |
+| `--vram-budget <MB>` | `3500` | Límite estricto de VRAM en MiB (ej. `3200` en GPUs de 4 GB) |
+| `--ram-budget <MB\|auto>` | `auto` | Límite de RAM fijada (`0` desactiva precarga en RAM; `auto` usa hasta 50% de `MemAvailable` de `/proc/meminfo`) |
+| `--weights-tier <modo>` | `auto` | Ubicación de capas no-expertas (`attn`/`norm`/`router`/`embd`): `auto`, `vram`, `ram` o `disk` |
+| `--experts-preload <modo>` | `auto` | Precarga de expertos MoE: `auto` (VRAM → RAM fijada → Disco), `vram`, `ram`, `disk` o `none` |
+| `--experts-preload-cap <MB>` | `0` *(sin tope)* | Tope explícito opcional para memoria total de expertos precargados |
 | `--ctx-size <N>` | `4096` | Tamaño de ventana de contexto KV (probado hasta `32768+`) |
-| `--kv-type <f16\|q8_0>` | `f16` | Tipo de cuantización de la caché KV (`q8_0` reduce VRAM/disco a la mitad; ruta rápida nativa `Q8_0` en CUDA) |
-| `--kv-offload-disk` | `off` | Vuelca bloques KV por capa a un archivo temporal `O_DIRECT` (`--kv-offload-nvme` alias compatible) |
+| `--kv-type <f16\|q8_0\|q4_0>` | `f16` | Cuantización de caché KV (`q8_0`/`q4_0` nativos en `ggml_flash_attn_ext` sobre CUDA) |
+| `--kv-offload <modo>` | `auto` | Ubicación unificada de caché KV: `auto` (VRAM → RAM fijada → Disco), `vram`, `ram` o `disk` |
+| `--kv-offload-ram` | `off` | Alias de `--kv-offload ram` (RAM fijada con `cudaHostRegister` + 1 capa staging en VRAM) |
+| `--kv-offload-disk` | `off` | Alias de `--kv-offload disk` (volcado `O_DIRECT` a disco; `--kv-offload-nvme` aceptado) |
 | `--kv-offload-dir <ruta>` | `/tmp` | Directorio/punto de montaje para volcado KV en disco (ej. `/mnt/nvme/tmp`) |
+| `-fa, --flash-attn` | `ON` *(auto)* | Habilita FlashAttention fusionado (`ggml_flash_attn_ext`) con GQA y KV cuantizado |
+| `--no-flash-attn` | `off` | Desactiva FlashAttention (usa `ggml_mul_mat` + `ggml_soft_max_ext` estándar) |
+| `--pinned-dma` / `--no-pinned-dma` | `ON` | Activa o desactiva buffers fijados (`cudaHostRegister`) para DMA PCIe |
 | `--temp <float>` | `0.7` | Temperatura de muestreo |
 | `--top-k <int>` | `40` | Límite top-k |
 | `--top-p <float>` | `0.9` | Umbral nucleus top-p |
@@ -92,29 +109,40 @@ cmake --build build-cuda -j
   --kv-offload-disk --kv-offload-dir /tmp --chat -n 32 --greedy --benchmark
 ```
 
-### Ajuste para GPU NVIDIA de 4 GB (Quadro T2000 / Turing `sm_75`)
-Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-budget 3200`), y usa `--kv-type q8_0` para activar la ruta rápida nativa `Q8_0` FlashAttention en CUDA junto con DMA PCIe sin copias (`cudaHostRegister`):
+### Ajuste y Perfiles para GPU NVIDIA de 4 GB (Quadro T2000 / Turing `sm_75`)
+Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-budget 3200`), eligiendo el perfil según tu RAM y almacenamiento:
 ```bash
-# Fijado 100% en VRAM para modelos <= 3B Q4_K_M:
-./build-cuda/onion-gguf-cli \
-  -m /ruta/al/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
-  -p "Escribe una función en C++20 para verificar números primos:" \
-  --backend cuda --vram-budget 3200 --ctx-size 4096 --kv-type q8_0 --chat -n 64 --greedy --benchmark
-
-# Streaming híbrido NVMe/SSD para modelos 7B+ / 30B MoE en 4 GB de VRAM:
+# 1. Perfil Turbo VRAM + RAM Fijada (4 GB VRAM + 32–46 GB RAM -> 7.444 tok/s en 30B MoE):
 ./build-cuda/onion-gguf-cli \
   -m /ruta/al/Qwen3-30B-A3B-Q4_K_M.gguf \
   -p "Explica cómo funciona io_uring en Linux:" \
-  --backend cuda --vram-budget 3200 --ctx-size 8192 --kv-type q8_0 --kv-offload-disk --chat -n 32 --greedy --benchmark
+  --vram-budget 3200 --ram-budget 20000 --experts-preload auto \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
+
+# 2. Perfil Contexto Largo 32k–64k en 4 GB VRAM (34 MiB VRAM para KV + DMA RAM fijada):
+./build-cuda/onion-gguf-cli \
+  -m /ruta/al/Qwen3-30B-A3B-Q4_K_M.gguf \
+  -p "Resume este documento:" \
+  --vram-budget 3200 --ctx-size 32768 --kv-offload ram --kv-type q8_0 --flash-attn --chat -n 64 --benchmark
+
+# 3. Perfil Cero-RAM / Streaming NVMe Puro (equipos con 8–16 GB RAM -> 1.021 tok/s en 30B MoE):
+./build-cuda/onion-gguf-cli \
+  -m /ruta/al/Qwen3-30B-A3B-Q4_K_M.gguf \
+  -p "Explica cómo funciona io_uring en Linux:" \
+  --vram-budget 3200 --ram-budget 0 --experts-preload vram \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
 ```
 
-**Resultados en NVIDIA Quadro T2000 (4 GB VRAM, `sm_75`) — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` ahorro I/O):**
+**Resultados en NVIDIA Quadro T2000 (4 GB VRAM, `sm_75`) — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` ahorro I/O, `FlashAttn=ON`, `q8_0`):**
 
-| Configuración | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
+| Motor / Perfil | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
-| **Vulkan0 + HDD (`/dev/sda1`)** | `12033.289 ms` | `833.292 ms` | `650.846 ms` | **0.073 tok/s** |
-| **CUDA0 (`PinnedDMA=ON`) + HDD** | `14172.437 ms` | `8.714 ms` | `193.373 ms` | **0.069 tok/s** |
-| **CUDA0 (`PinnedDMA=ON`) + NVMe** | `1023.359 ms` | `3.876 ms` | `170.435 ms` | **0.810 tok/s** |
+| **AirLLM** *(línea base PyTorch capa por capa)* | — | — | — | `~0.02–0.05 tok/s` |
+| **LM Studio / `llama.cpp`** *(referencia MoE 35B offload parcial)* | — | — | — | `3.83 tok/s` |
+| **`onion-gguf` Vulkan0 + HDD (`/dev/sda1`)** | `12033.29 ms` | `833.29 ms` | `650.85 ms` | `0.073 tok/s` |
+| **`onion-gguf` CUDA0 + NVMe Cero-RAM** (`--ram-budget 0 --experts-preload vram`) | `840.50 ms` | `3.18 ms` | `128.01 ms` | **1.021 tok/s** |
+| **`onion-gguf` CUDA0 + KV RAM 32k** (`--ctx-size 32768 --kv-offload ram`) | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
+| **`onion-gguf` CUDA0 + Turbo RAM Fijada** (`--ram-budget 20000 --experts-preload auto`) | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** |
 
 ### Streaming Híbrido por Capas (Simulación de GPU de 4 GB)
 ```bash
