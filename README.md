@@ -4,7 +4,7 @@
 
 > **[github.com/javiercplus/onion-gguf](https://github.com/javiercplus/onion-gguf)**
 
-Zero-copy C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA / Vulkan**, built to run large dense and MoE models on modest GPUs and tiered storage by peeling and streaming layers like an onion.
+C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA / Vulkan**, built to run large dense and MoE models on modest GPUs and tiered storage by peeling and streaming layers like an onion.
 
 ## Highlights
 
@@ -78,20 +78,28 @@ ctest --test-dir build-cpu --output-on-failure
 
 ## Quick Start — Hardware Profile Recipes
 
-**1. Low-VRAM + High-RAM Turbo Profile (4 GB Quadro T2000 + 32–46 GB RAM, `7.444 tok/s` on 30B MoE):**
+**1. Qwen4-35B-A3B Hybrid + Zero-VRAM PLE Profile (4 GB Quadro T2000, `12.384 tok/s`, 3.23× vs LM Studio):**
+```bash
+./build-cuda/onion-gguf-cli -m Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
+  -p "Define io_uring in one clear sentence:" \
+  --vram-budget 3200 --ram-budget 20000 --experts-preload auto \
+  --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
+```
+
+**2. Low-VRAM + High-RAM Turbo Profile (4 GB Quadro T2000 + 32–46 GB RAM, `7.444 tok/s` on 30B MoE):**
 ```bash
 ./build-cuda/onion-gguf-cli -m Qwen3-30B-A3B-Q4_K_M.gguf -p "Explain Linux io_uring:" \
   --vram-budget 3200 --ram-budget 20000 --experts-preload auto \
   --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
 ```
 
-**2. Long-Context 32k–64k Profile on 4 GB VRAM (`34 MiB` KV VRAM staging + pinned RAM DMA):**
+**3. Long-Context 32k–64k Profile on 4 GB VRAM (`34 MiB` KV VRAM staging + pinned RAM DMA):**
 ```bash
 ./build-cuda/onion-gguf-cli -m Qwen3-30B-A3B-Q4_K_M.gguf -p "Summarize this document:" \
   --vram-budget 3200 --ctx-size 32768 --kv-offload ram --kv-type q8_0 --flash-attn --chat -n 64 --benchmark
 ```
 
-**3. Zero-RAM / Pure NVMe Streaming Profile (8–16 GB RAM systems, `1.021 tok/s` on 30B MoE):**
+**4. Zero-RAM / Pure NVMe Streaming Profile (8–16 GB RAM systems, `1.021 tok/s` on 30B MoE):**
 ```bash
 ./build-cuda/onion-gguf-cli -m Qwen3-30B-A3B-Q4_K_M.gguf -p "Explain Linux io_uring:" \
   --vram-budget 3200 --ram-budget 0 --experts-preload vram \

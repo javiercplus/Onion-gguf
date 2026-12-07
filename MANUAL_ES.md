@@ -86,6 +86,7 @@ cmake --build build-cpu -j
 | `--draft-steps <K>` | `4` | Tokens borrador verificados en paralelo por ronda |
 | `--draft-vram-budget <MB>` | `auto` | Reserva de VRAM para el modelo borrador especulativo |
 | `--gpu-device <idx>` | `0` | Índice del dispositivo GPU |
+| `-t, --threads <N>` | `0` *(auto)* | Límite de hilos CPU (`0` = detecta núcleos físicos para evitar saturar SMT) |
 | `--backend <modo>` | `auto` | Selección de backend: `auto` (`CUDA0` → `Vulkan0` → `CPU`), `cuda`, `vulkan` o `cpu` |
 | `--cpu` | `off` | Fuerza ejecución en CPU `ggml` (alias de `--backend cpu`) |
 | `--benchmark` | `off` | Muestra telemetría por token y resumen agregado (Disco/PCIe/GPU) |
@@ -151,16 +152,17 @@ Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-
   --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
 ```
 
-**Resultados en NVIDIA Quadro T2000 (4 GB VRAM, `sm_75`) — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` ahorro I/O, `FlashAttn=ON`, `q8_0`):**
+**Resultados en NVIDIA Quadro T2000 (4 GB VRAM, `sm_75`) — Modelos MoE e Híbridos Grandes (`--vram-budget 3200`, `FlashAttn=ON`, `q8_0`):**
 
 | Motor / Perfil | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
 | **AirLLM** *(línea base PyTorch capa por capa)* | — | — | — | `~0.02–0.05 tok/s` |
 | **LM Studio / `llama.cpp`** *(referencia MoE 35B offload parcial)* | — | — | — | `3.83 tok/s` |
-| **`onion-gguf` Vulkan0 + HDD (`/dev/sda1`)** | `12033.29 ms` | `833.29 ms` | `650.85 ms` | `0.073 tok/s` |
-| **`onion-gguf` CUDA0 + NVMe Cero-RAM** (`--ram-budget 0 --experts-preload vram`) | `840.50 ms` | `3.18 ms` | `128.01 ms` | **1.021 tok/s** |
-| **`onion-gguf` CUDA0 + KV RAM 32k** (`--ctx-size 32768 --kv-offload ram`) | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
-| **`onion-gguf` CUDA0 + Turbo RAM Fijada** (`--ram-budget 20000 --experts-preload auto`) | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** |
+| **`onion-gguf` Vulkan0 + HDD** (`Qwen3-30B-A3B-Q4_K_M`) | `12033.29 ms` | `833.29 ms` | `650.85 ms` | `0.073 tok/s` |
+| **`onion-gguf` CUDA0 + NVMe Cero-RAM** (`Qwen3-30B-A3B`, `--ram-budget 0`) | `840.50 ms` | `3.18 ms` | `128.01 ms` | **1.021 tok/s** |
+| **`onion-gguf` CUDA0 + KV RAM 32k** (`Qwen3-30B-A3B`, `--ctx-size 32768 --kv-offload ram`) | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
+| **`onion-gguf` CUDA0 + Turbo RAM Fijada** (`Qwen3-30B-A3B-Q4_K_M`, 18 GB) | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94× vs LM Studio)* |
+| **`onion-gguf` CUDA0 + PLE Cero-VRAM** (`Qwen4-35B-A3B-AD-IQ2_XS`, 256 expertos + 11 GiB PLE en disco) | **`0.389 ms`** *(PLE `io_uring`)* | **`1.68 ms`** | **`73.49 ms`** | **12.384 tok/s** *(**3.23× vs LM Studio**)* |
 
 ### Streaming Híbrido por Capas (Simulación de GPU de 4 GB)
 ```bash
