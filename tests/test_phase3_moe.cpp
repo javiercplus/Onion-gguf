@@ -464,6 +464,75 @@ void test_independent_expert_tiers(const std::string& path) {
               << ") + exact logit parity verified.\n";
 }
 
+void test_hot_expert_profiling_and_map_persistence(const std::string& path) {
+    const std::string map_path = "/tmp/onion_gguf_test_hot_experts.json";
+    TempFileGuard map_guard{map_path};
+
+    onion_gguf::PipelineConfig cfg;
+    cfg.model_path = path;
+    cfg.vram_budget_mb = 512;
+    cfg.ram_budget_mb = 0;
+    cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Vram;
+    cfg.experts_preload_cap_mb = 1;  // Partial VRAM cap (~13 of 32 experts fit in 1 MiB)
+    cfg.expert_map_save_path = map_path;
+
+    onion_gguf::DoubleBufferedPipeline p(cfg);
+    if (p.expert_vram_count() == 0 || p.expert_vram_count() >= p.expert_total_count()) {
+        throw std::runtime_error("Expected partial VRAM preload for hot-expert calibration test");
+    }
+
+    std::vector<float> logits_ref;
+    onion_gguf::TelemetryReport rep0;
+    p.run_token_step(3, 0, logits_ref, rep0);
+    for (int t = 1; t < 4; ++t) {
+        std::vector<float> tmp;
+        onion_gguf::TelemetryReport r;
+        p.run_token_step(3, t, tmp, r);
+    }
+
+    if (!p.promote_hot_experts() || p.calibrated_tokens() != 4) {
+        throw std::runtime_error("promote_hot_experts failed or calibrated_tokens mismatch");
+    }
+
+    p.reset_kv_cache();
+    std::vector<float> logits_post;
+    onion_gguf::TelemetryReport rep_post;
+    p.run_token_step(3, 0, logits_post, rep_post);
+    if (rep_post.expert_vram_hits != rep_post.experts_loaded || rep_post.expert_disk_misses != 0) {
+        throw std::runtime_error("Promoted hot experts did not achieve 100% VRAM hit rate on calibrated token");
+    }
+    for (size_t i = 0; i < logits_ref.size(); ++i) {
+        if (std::fabs(logits_ref[i] - logits_post[i]) > 1e-4f) {
+            throw std::runtime_error("Logit parity mismatch after promote_hot_experts()");
+        }
+    }
+
+    // Load persisted map into a fresh pipeline and verify instant hot-expert hits + parity
+    onion_gguf::PipelineConfig cfg_load = cfg;
+    cfg_load.expert_map_save_path.clear();
+    cfg_load.expert_map_load_path = map_path;
+
+    onion_gguf::DoubleBufferedPipeline p_loaded(cfg_load);
+    if (!p_loaded.expert_map_loaded() || p_loaded.calibrated_tokens() != 4) {
+        throw std::runtime_error("Loaded expert map metadata mismatch");
+    }
+    std::vector<float> logits_loaded;
+    onion_gguf::TelemetryReport rep_loaded;
+    p_loaded.run_token_step(3, 0, logits_loaded, rep_loaded);
+    if (rep_loaded.expert_vram_hits != rep_loaded.experts_loaded || rep_loaded.expert_disk_misses != 0) {
+        throw std::runtime_error("Loaded expert map did not achieve 100% VRAM hit rate on token 0");
+    }
+    for (size_t i = 0; i < logits_ref.size(); ++i) {
+        if (std::fabs(logits_ref[i] - logits_loaded[i]) > 1e-4f) {
+            throw std::runtime_error("Logit parity mismatch with loaded expert map");
+        }
+    }
+
+    std::cout << "[PASS] Test 6: Hot-expert profiling (" << rep0.expert_vram_hits << "/" << rep0.experts_loaded
+              << " -> " << rep_post.expert_vram_hits << "/" << rep_post.experts_loaded
+              << " VRAM hits) + JSON map save/load parity verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -484,6 +553,7 @@ int main() {
     test_moe_leak_audit(tmp_path);
     test_qwen3_moe_and_low_vram_budget();
     test_independent_expert_tiers(tmp_path);
+    test_hot_expert_profiling_and_map_persistence(tmp_path);
 
     std::cout << "ALL PHASE 3 MOE TESTS PASSED.\n";
     return 0;
