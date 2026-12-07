@@ -6,7 +6,10 @@
 #include "onion_gguf/tokenizer.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -81,13 +84,15 @@ struct ServerConfig {
     std::string model_id = "onion-gguf";
     std::string cors_origin = "*";
     bool prefix_cache = true;
-    bool unified_kv = true;     // Unified KV cache pool in RAM (LM Studio parity)
-    size_t max_concurrent = 2;  // Logical concurrent sequence slots sharing unified KV pool
-    size_t kv_slots = 2;        // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
-    size_t kv_checkpoints = 32; // Context checkpoint stride in tokens (0 disables)
+    bool unified_kv = true;      // Unified KV cache pool in RAM (LM Studio parity)
+    size_t max_concurrent = 2;   // Concurrent inference slots (1..16)
+    size_t max_queue_size = 32;  // Max FIFO waiting requests before HTTP 429
+    size_t queue_timeout_ms = 60000;  // Max wait time in FIFO queue before HTTP 503
+    size_t kv_slots = 2;         // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
+    size_t kv_checkpoints = 32;  // Context checkpoint stride in tokens (0 disables)
     bool verbose = false;
     ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
-    int backlog = 16;
+    int backlog = 64;
 };
 
 struct HttpRequest {
@@ -119,10 +124,12 @@ public:
 
 private:
     void accept_loop(std::stop_token stoken);
+    void worker_loop(std::stop_token stoken);
     void handle_connection(UniqueFd client_fd);
 
     bool read_http_request(int fd, HttpRequest& req);
     bool check_auth(const HttpRequest& req) const;
+    [[nodiscard]] static bool is_client_disconnected(int fd) noexcept;
 
     void handle_health(int fd);
     void handle_models(int fd);
@@ -138,10 +145,46 @@ private:
         std::vector<uint8_t> recurrent_data;
     };
 
+    struct QueuedRequest {
+        UniqueFd client_fd;
+        HttpRequest req;
+        uint64_t req_id = 0;
+        std::chrono::steady_clock::time_point enqueued_at;
+    };
+
+    class RequestScheduler {
+    public:
+        void configure(size_t max_concurrent, size_t max_queue_size);
+        bool try_enqueue(QueuedRequest&& item, size_t& out_active, size_t& out_queued);
+        bool dequeue(std::stop_token stoken, QueuedRequest& out_item);
+        void release_slot();
+        void shutdown();
+        void reset();
+
+        [[nodiscard]] size_t active_count() const;
+        [[nodiscard]] size_t queued_count() const;
+        [[nodiscard]] size_t max_concurrent() const noexcept { return max_concurrent_; }
+        [[nodiscard]] size_t max_queue_size() const noexcept { return max_queue_size_; }
+
+    private:
+        mutable std::mutex mtx_;
+        std::condition_variable cv_;
+        std::deque<QueuedRequest> queue_;
+        size_t active_ = 0;
+        size_t max_concurrent_ = 2;
+        size_t max_queue_size_ = 32;
+        bool stopped_ = false;
+    };
+
     [[nodiscard]] std::string cors_headers() const;
     static bool send_all(int fd, std::string_view data) noexcept;
     void send_json_response(int fd, int status_code, std::string_view status_text, std::string_view json_body) const;
     void send_error(int fd, int status_code, std::string_view status_text, std::string_view message) const;
+    void send_error_with_type(int fd,
+                              int status_code,
+                              std::string_view status_text,
+                              std::string_view message,
+                              std::string_view err_type) const;
 
     ServerConfig cfg_;
     DoubleBufferedPipeline& pipeline_;
@@ -152,11 +195,14 @@ private:
     uint16_t bound_port_ = 0;
 
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> next_req_id_{1};
+    RequestScheduler scheduler_;
     std::mutex inference_mtx_;
     std::vector<int32_t> cached_prompt_tokens_;
     KvSnapshot pinned_slot_;              // Slot 0: auto-anchored IDE system+tools prefix (immune to LRU eviction)
     std::vector<ContextCheckpoint> context_checkpoints_;
     std::vector<KvSnapshot> prefix_slots_;
+    std::vector<std::jthread> worker_threads_;
     std::jthread accept_thread_;
 };
 

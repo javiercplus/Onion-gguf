@@ -809,6 +809,110 @@ HttpServer::~HttpServer() {
     stop();
 }
 
+void HttpServer::RequestScheduler::configure(size_t max_concurrent, size_t max_queue_size) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    max_concurrent_ = std::clamp<size_t>(max_concurrent, 1, 16);
+    max_queue_size_ = max_queue_size;
+    stopped_ = false;
+    active_ = 0;
+    queue_.clear();
+}
+
+bool HttpServer::RequestScheduler::try_enqueue(QueuedRequest&& item, size_t& out_active, size_t& out_queued) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (stopped_) {
+        out_active = active_;
+        out_queued = queue_.size();
+        return false;
+    }
+    if (queue_.size() >= max_queue_size_) {
+        out_active = active_;
+        out_queued = queue_.size();
+        return false;
+    }
+    queue_.push_back(std::move(item));
+    out_active = active_;
+    out_queued = queue_.size();
+    cv_.notify_one();
+    return true;
+}
+
+bool HttpServer::RequestScheduler::dequeue(std::stop_token stoken, QueuedRequest& out_item) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    cv_.wait(lock, [&] {
+        return stopped_ || stoken.stop_requested() || (!queue_.empty() && active_ < max_concurrent_);
+    });
+    if (stopped_ || stoken.stop_requested() || queue_.empty()) {
+        return false;
+    }
+    out_item = std::move(queue_.front());
+    queue_.pop_front();
+    ++active_;
+    return true;
+}
+
+void HttpServer::RequestScheduler::release_slot() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (active_ > 0) {
+        --active_;
+    }
+    cv_.notify_one();
+}
+
+void HttpServer::RequestScheduler::shutdown() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    stopped_ = true;
+    queue_.clear();
+    cv_.notify_all();
+}
+
+void HttpServer::RequestScheduler::reset() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    stopped_ = false;
+    queue_.clear();
+    active_ = 0;
+}
+
+size_t HttpServer::RequestScheduler::active_count() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return active_;
+}
+
+size_t HttpServer::RequestScheduler::queued_count() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return queue_.size();
+}
+
+bool HttpServer::is_client_disconnected(int fd) noexcept {
+    if (fd < 0) {
+        return true;
+    }
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLRDHUP | POLLERR | POLLHUP;
+    const int rc = ::poll(&pfd, 1, 0);
+    if (rc < 0) {
+        return errno != EINTR;
+    }
+    if (rc == 0) {
+        return false;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLRDHUP)) {
+        return true;
+    }
+    if (pfd.revents & POLLIN) {
+        char peek_byte = 0;
+        const ssize_t n = ::recv(fd, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) {
+            return true;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void HttpServer::start() {
     if (running_.load(std::memory_order_acquire)) {
         return;
@@ -871,7 +975,17 @@ void HttpServer::start() {
 
     listen_fd_ = std::move(listen_fd);
     wakeup_fd_ = std::move(wakeup);
+    const size_t n_workers = std::clamp<size_t>(cfg_.max_concurrent, 1, 16);
+    scheduler_.configure(n_workers, cfg_.max_queue_size);
     running_.store(true, std::memory_order_release);
+
+    worker_threads_.clear();
+    worker_threads_.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        worker_threads_.emplace_back([this](std::stop_token stoken) {
+            worker_loop(stoken);
+        });
+    }
 
     accept_thread_ = std::jthread([this](std::stop_token stoken) {
         accept_loop(stoken);
@@ -880,10 +994,18 @@ void HttpServer::start() {
 
 void HttpServer::stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        scheduler_.shutdown();
         if (accept_thread_.joinable()) {
             accept_thread_.request_stop();
             accept_thread_.join();
         }
+        for (auto& wt : worker_threads_) {
+            if (wt.joinable()) {
+                wt.request_stop();
+                wt.join();
+            }
+        }
+        worker_threads_.clear();
         listen_fd_.reset();
         wakeup_fd_.reset();
         return;
@@ -900,8 +1022,51 @@ void HttpServer::stop() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    scheduler_.shutdown();
+    for (auto& wt : worker_threads_) {
+        if (wt.joinable()) {
+            wt.request_stop();
+            wt.join();
+        }
+    }
+    worker_threads_.clear();
     listen_fd_.reset();
     wakeup_fd_.reset();
+}
+
+void HttpServer::worker_loop(std::stop_token stoken) {
+    while (!stoken.stop_requested() && running_.load(std::memory_order_acquire)) {
+        QueuedRequest item;
+        if (!scheduler_.dequeue(stoken, item)) {
+            break;
+        }
+        struct SlotGuard {
+            RequestScheduler& sched;
+            ~SlotGuard() { sched.release_slot(); }
+        } slot_guard{scheduler_};
+
+        if (cfg_.queue_timeout_ms > 0) {
+            const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - item.enqueued_at).count();
+            if (static_cast<size_t>(std::max<int64_t>(0, waited_ms)) > cfg_.queue_timeout_ms) {
+                send_error_with_type(item.client_fd.get(), 503, "Service Unavailable",
+                                     "Request timed out waiting in queue", "timeout_error");
+                continue;
+            }
+        }
+        if (is_client_disconnected(item.client_fd.get())) {
+            if (cfg_.verbose) {
+                std::cerr << "[Queue] dropped id=" << item.req_id << " (client disconnected while queued)\n" << std::flush;
+            }
+            continue;
+        }
+
+        if (item.req.path == "/v1/chat/completions") {
+            handle_chat_completions(item.client_fd.get(), item.req);
+        } else if (item.req.path == "/v1/completions") {
+            handle_completions(item.client_fd.get(), item.req);
+        }
+    }
 }
 
 void HttpServer::accept_loop(std::stop_token stoken) {
@@ -1074,10 +1239,27 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
         handle_health(client_fd.get());
     } else if (req.method == "GET" && req.path == "/v1/models") {
         handle_models(client_fd.get());
-    } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
-        handle_chat_completions(client_fd.get(), req);
-    } else if (req.method == "POST" && req.path == "/v1/completions") {
-        handle_completions(client_fd.get(), req);
+    } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
+        const uint64_t rid = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+        const int raw_fd = client_fd.get();
+        QueuedRequest item{std::move(client_fd), std::move(req), rid, std::chrono::steady_clock::now()};
+        size_t active_now = 0;
+        size_t queued_now = 0;
+        if (!scheduler_.try_enqueue(std::move(item), active_now, queued_now)) {
+            if (cfg_.verbose) {
+                std::cerr << "[Queue] rejected id=" << rid << " (429 queue full: active=" << active_now
+                          << "/" << scheduler_.max_concurrent() << ", queued=" << queued_now
+                          << "/" << scheduler_.max_queue_size() << ")\n" << std::flush;
+            }
+            send_error_with_type(raw_fd, 429, "Too Many Requests", "Server queue full", "rate_limit_error");
+            return;
+        }
+        if (cfg_.verbose) {
+            std::cerr << "[Queue] enqueued id=" << rid
+                      << " | active=" << active_now << "/" << scheduler_.max_concurrent()
+                      << " | queued=" << queued_now << "/" << scheduler_.max_queue_size() << "\n"
+                      << std::flush;
+        }
     } else {
         send_error(client_fd.get(), 404, "Not Found", "Unknown endpoint: " + req.path);
     }
@@ -1088,7 +1270,13 @@ void HttpServer::handle_health(int fd) {
         std::string("{\"status\":\"ok\",\"backend\":\"") +
         json_escape(pipeline_.backend_name()) +
         "\",\"pinned_layers\":" + std::to_string(pipeline_.pinned_layers()) +
-        ",\"total_layers\":" + std::to_string(pipeline_.index().hparams().n_layers) + "}";
+        ",\"total_layers\":" + std::to_string(pipeline_.index().hparams().n_layers) +
+        ",\"active_requests\":" + std::to_string(scheduler_.active_count()) +
+        ",\"max_concurrent\":" + std::to_string(scheduler_.max_concurrent()) +
+        ",\"queued_requests\":" + std::to_string(scheduler_.queued_count()) +
+        ",\"max_queue_size\":" + std::to_string(scheduler_.max_queue_size()) +
+        ",\"unified_kv\":" + (cfg_.unified_kv ? "true" : "false") +
+        ",\"kv_checkpoints\":" + std::to_string(cfg_.kv_checkpoints) + "}";
     send_json_response(fd, 200, "OK", json);
 }
 
@@ -1626,8 +1814,12 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         std::vector<std::vector<float>> batch_logits;
         size_t i = cached_prefix;
         while (i < prompt_ids.size() && client_alive) {
-            if (!running_.load(std::memory_order_acquire)) {
+            if (!running_.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
                 client_alive = false;
+                if (cfg_.verbose) {
+                    std::cerr << "[Abort] client disconnected during prefill; preserved "
+                              << cached_prompt_tokens_.size() << " cached tokens\n" << std::flush;
+                }
                 break;
             }
             size_t chunk = std::min(prefill_chunk, prompt_ids.size() - i);
@@ -1678,8 +1870,12 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
     } else {
         for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
-            if (!running_.load(std::memory_order_acquire)) {
+            if (!running_.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
                 client_alive = false;
+                if (cfg_.verbose) {
+                    std::cerr << "[Abort] client disconnected during prefill; preserved "
+                              << cached_prompt_tokens_.size() << " cached tokens\n" << std::flush;
+                }
                 break;
             }
             pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
@@ -1748,8 +1944,12 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     };
 
     for (int step = 0; step < gen_limit && client_alive; ++step) {
-        if (!running_.load(std::memory_order_acquire)) {
+        if (!running_.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
             client_alive = false;
+            if (cfg_.verbose) {
+                std::cerr << "[Abort] client disconnected during decode; preserved "
+                          << cached_prompt_tokens_.size() << " cached tokens\n" << std::flush;
+            }
             break;
         }
         if (!tokenizer_.empty() && tokenizer_.is_stop_token(next_tok)) {
@@ -1996,8 +2196,12 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
         std::vector<std::vector<float>> batch_logits;
         size_t i = cached_prefix;
         while (i < prompt_ids.size() && client_alive) {
-            if (!running_.load(std::memory_order_acquire)) {
+            if (!running_.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
                 client_alive = false;
+                if (cfg_.verbose) {
+                    std::cerr << "[Abort] client disconnected during prefill; preserved "
+                              << cached_prompt_tokens_.size() << " cached tokens\n" << std::flush;
+                }
                 break;
             }
             size_t chunk = std::min(prefill_chunk, prompt_ids.size() - i);
@@ -2048,8 +2252,12 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
         }
     } else {
         for (size_t i = cached_prefix; i < prompt_ids.size() && client_alive; ++i) {
-            if (!running_.load(std::memory_order_acquire)) {
+            if (!running_.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
                 client_alive = false;
+                if (cfg_.verbose) {
+                    std::cerr << "[Abort] client disconnected during prefill; preserved "
+                              << cached_prompt_tokens_.size() << " cached tokens\n" << std::flush;
+                }
                 break;
             }
             pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
@@ -2092,8 +2300,12 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     const auto decode_t0 = std::chrono::steady_clock::now();
 
     for (int step = 0; step < gen_limit && client_alive; ++step) {
-        if (!running_.load(std::memory_order_acquire)) {
+        if (!running_.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
             client_alive = false;
+            if (cfg_.verbose) {
+                std::cerr << "[Abort] client disconnected during decode; preserved "
+                          << cached_prompt_tokens_.size() << " cached tokens\n" << std::flush;
+            }
             break;
         }
         if (!tokenizer_.empty() && tokenizer_.is_stop_token(next_tok)) {
@@ -2229,9 +2441,17 @@ void HttpServer::send_error(int fd,
                             int status_code,
                             std::string_view status_text,
                             std::string_view message) const {
+    send_error_with_type(fd, status_code, status_text, message, "invalid_request_error");
+}
+
+void HttpServer::send_error_with_type(int fd,
+                                      int status_code,
+                                      std::string_view status_text,
+                                      std::string_view message,
+                                      std::string_view err_type) const {
     const std::string body =
         std::string("{\"error\":{\"message\":\"") + json_escape(message) +
-        "\",\"type\":\"invalid_request_error\"}}";
+        "\",\"type\":\"" + json_escape(err_type) + "\"}}";
     send_json_response(fd, status_code, status_text, body);
 }
 

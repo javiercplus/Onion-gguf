@@ -159,7 +159,9 @@ void print_usage(const char* argv0) {
               << "  --no-prefix-cache        Disable longest-common-prefix KV caching in server\n"
               << "  --unified-kv             Share a single unified KV cache pool in RAM (default: ON)\n"
               << "  --no-unified-kv          Disable unified KV cache pool\n"
-              << "  --max-concurrent <N>     Max concurrent logical KV slots in unified pool (default: 2)\n"
+              << "  --max-concurrent, --parallel <N> Concurrent inference slots 1..16 (default: 2)\n"
+              << "  --max-queue-size <N>     Max FIFO waiting requests before HTTP 429 (default: 32)\n"
+              << "  --queue-timeout-ms <ms>  Max FIFO queue wait time before HTTP 503 (default: 60000)\n"
               << "  --kv-slots <N>           Multi-slot RAM KV prefix cache slots in server (default: 2; 0/1=single)\n"
               << "  --kv-checkpoints <N>     Context checkpoint stride in tokens (default: 32; 0=off)\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
@@ -275,8 +277,16 @@ int main(int argc, char** argv) {
                 srv_cfg.unified_kv = true;
             } else if (arg == "--no-unified-kv") {
                 srv_cfg.unified_kv = false;
-            } else if (arg == "--max-concurrent") {
-                srv_cfg.max_concurrent = std::max<size_t>(1, std::stoull(next_arg("--max-concurrent")));
+            } else if (arg == "--max-concurrent" || arg == "--parallel") {
+                const size_t mc = std::stoull(next_arg(arg.c_str()));
+                if (mc < 1 || mc > 16) {
+                    throw std::invalid_argument("--max-concurrent/--parallel must be between 1 and 16");
+                }
+                srv_cfg.max_concurrent = mc;
+            } else if (arg == "--max-queue-size") {
+                srv_cfg.max_queue_size = std::stoull(next_arg("--max-queue-size"));
+            } else if (arg == "--queue-timeout-ms") {
+                srv_cfg.queue_timeout_ms = std::stoull(next_arg("--queue-timeout-ms"));
             } else if (arg == "--kv-slots") {
                 srv_cfg.kv_slots = std::stoull(next_arg("--kv-slots"));
             } else if (arg == "--kv-checkpoints") {
@@ -592,6 +602,7 @@ int main(int argc, char** argv) {
                       << " (model_id=" << srv_cfg.model_id
                       << ", unified_kv=" << (srv_cfg.unified_kv ? "ON" : "OFF")
                       << ", max_concurrent=" << srv_cfg.max_concurrent
+                      << ", max_queue=" << srv_cfg.max_queue_size
                       << ", kv_slots=" << srv_cfg.kv_slots
                       << ", checkpoints=" << srv_cfg.kv_checkpoints << ")\n"
                       << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
