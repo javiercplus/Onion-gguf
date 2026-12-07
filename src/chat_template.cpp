@@ -26,8 +26,10 @@ ChatTemplateFamily parse_chat_template_name(std::string_view name) {
     if (low == "mistral" || low == "mixtral") return ChatTemplateFamily::Mistral;
     if (low == "deepseek") return ChatTemplateFamily::DeepSeek;
     if (low == "harmony" || low == "gpt-oss") return ChatTemplateFamily::Harmony;
+    if (low == "granite") return ChatTemplateFamily::Granite;
+    if (low == "ling" || low == "bailing") return ChatTemplateFamily::Ling;
     throw std::invalid_argument("Unsupported --chat-template: " + std::string(name) +
-                                " (expected auto|chatml|llama3|gemma|mistral|deepseek|harmony)");
+                                " (expected auto|chatml|llama3|gemma|mistral|deepseek|harmony|granite|ling)");
 }
 
 const char* chat_template_name(ChatTemplateFamily family) noexcept {
@@ -39,6 +41,8 @@ const char* chat_template_name(ChatTemplateFamily family) noexcept {
         case ChatTemplateFamily::Mistral:  return "mistral";
         case ChatTemplateFamily::DeepSeek: return "deepseek";
         case ChatTemplateFamily::Harmony:  return "harmony";
+        case ChatTemplateFamily::Granite:  return "granite";
+        case ChatTemplateFamily::Ling:     return "ling";
     }
     return "chatml";
 }
@@ -49,6 +53,13 @@ ChatTemplateFamily detect_chat_template(std::string_view gguf_template,
         if (gguf_template.find("<|start|>") != std::string_view::npos ||
             gguf_template.find("<|channel|>") != std::string_view::npos) {
             return ChatTemplateFamily::Harmony;
+        }
+        if (gguf_template.find("<|start_of_role|>") != std::string_view::npos) {
+            return ChatTemplateFamily::Granite;
+        }
+        if (gguf_template.find("<role>HUMAN</role>") != std::string_view::npos ||
+            gguf_template.find("<role>ASSISTANT</role>") != std::string_view::npos) {
+            return ChatTemplateFamily::Ling;
         }
         if (gguf_template.find("<|im_start|>") != std::string_view::npos) {
             return ChatTemplateFamily::ChatML;
@@ -71,6 +82,12 @@ ChatTemplateFamily detect_chat_template(std::string_view gguf_template,
     const std::string a = to_lower_copy(arch);
     if (a.find("gpt-oss") != std::string::npos) {
         return ChatTemplateFamily::Harmony;
+    }
+    if (a.find("granite") != std::string::npos) {
+        return ChatTemplateFamily::Granite;
+    }
+    if (a.find("bailing") != std::string::npos) {
+        return ChatTemplateFamily::Ling;
     }
     if (a.find("gemma") != std::string::npos) {
         return ChatTemplateFamily::Gemma;
@@ -203,6 +220,38 @@ std::string format_chat_messages(ChatTemplateFamily family,
             }
             if (add_generation_prompt) {
                 out += "<|start|>assistant<|channel|>final<|message|>";
+            }
+            break;
+        }
+
+        case ChatTemplateFamily::Granite: {
+            for (const auto& m : messages) {
+                out += "<|start_of_role|>";
+                out += m.role;
+                out += "<|end_of_role|>";
+                out += m.content;
+                out += "<|end_of_text|>\n";
+            }
+            if (add_generation_prompt) {
+                out += "<|start_of_role|>assistant<|end_of_role|>";
+            }
+            break;
+        }
+
+        case ChatTemplateFamily::Ling: {
+            for (const auto& m : messages) {
+                if (m.role == "system") {
+                    out += "<role>SYSTEM</role>";
+                } else if (m.role == "assistant") {
+                    out += "<role>ASSISTANT</role>";
+                } else {
+                    out += "<role>HUMAN</role>";
+                }
+                out += m.content;
+                out += "<|role_end|>";
+            }
+            if (add_generation_prompt) {
+                out += "<role>ASSISTANT</role>";
             }
             break;
         }
