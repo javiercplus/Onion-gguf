@@ -329,8 +329,8 @@ void test_flash_attn_and_ram_kv_offload() {
     // n_layers=4, n_embd=256, n_head=4, n_head_kv=2 -> head_dim=64 (FlashAttention supported on CUDA0)
     write_test_qwen2_gguf(fa_path, 4, 256, 512, 8);
 
-    // 1. FlashAttention ON vs OFF parity for F16 and Q8_0
-    for (ggml_type kv_t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+    // 1. FlashAttention ON vs OFF parity for F16, Q8_0, and Q4_0
+    for (ggml_type kv_t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         onion_gguf::PipelineConfig cfg_fa;
         cfg_fa.model_path = fa_path;
         cfg_fa.ctx_size = 64;

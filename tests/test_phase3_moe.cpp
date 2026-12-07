@@ -392,6 +392,78 @@ void test_qwen3_moe_and_low_vram_budget() {
               << ", aux isolated) + tight VRAM CPU fallback parity verified.\n";
 }
 
+void test_independent_expert_tiers(const std::string& path) {
+    // 1. Disk-only reference (zero expert preload)
+    onion_gguf::PipelineConfig cfg_disk;
+    cfg_disk.model_path = path;
+    cfg_disk.vram_budget_mb = 512;
+    cfg_disk.ram_budget_mb = 0;
+    cfg_disk.experts_preload = onion_gguf::ExpertPreloadPolicy::Disk;
+    cfg_disk.kv_offload = onion_gguf::TierPolicy::Vram;
+
+    // 2. VRAM expert preload (zero RAM)
+    onion_gguf::PipelineConfig cfg_vram = cfg_disk;
+    cfg_vram.experts_preload = onion_gguf::ExpertPreloadPolicy::Vram;
+
+    // 3. Pinned RAM-only expert preload (zero VRAM experts)
+    onion_gguf::PipelineConfig cfg_ram = cfg_disk;
+    cfg_ram.ram_budget_mb = 128;
+    cfg_ram.experts_preload = onion_gguf::ExpertPreloadPolicy::Ram;
+
+    // 4. RAM expert preload with --no-pinned-dma
+    onion_gguf::PipelineConfig cfg_nopinned = cfg_ram;
+    cfg_nopinned.pinned_dma = false;
+
+    onion_gguf::DoubleBufferedPipeline p_disk(cfg_disk);
+    onion_gguf::DoubleBufferedPipeline p_vram(cfg_vram);
+    onion_gguf::DoubleBufferedPipeline p_ram(cfg_ram);
+    onion_gguf::DoubleBufferedPipeline p_nopinned(cfg_nopinned);
+
+    if (p_disk.expert_vram_count() != 0 || p_disk.expert_ram_count() != 0) {
+        throw std::runtime_error("Disk policy unexpectedly preloaded experts");
+    }
+    if (p_vram.expert_vram_count() != p_vram.expert_total_count() || p_vram.expert_ram_count() != 0) {
+        throw std::runtime_error("VRAM policy did not preload experts into VRAM");
+    }
+    if (p_ram.expert_vram_count() != 0 || p_ram.expert_ram_count() != p_ram.expert_total_count()) {
+        throw std::runtime_error("RAM policy did not preload experts into RAM");
+    }
+    if (p_nopinned.is_host_dma_pinned() || p_nopinned.expert_ram_pinned()) {
+        throw std::runtime_error("--no-pinned-dma did not disable CUDA host pinning");
+    }
+
+    std::vector<float> l_disk, l_vram, l_ram, l_nopinned;
+    onion_gguf::TelemetryReport r_disk, r_vram, r_ram, r_nopinned;
+    p_disk.run_token_step(3, 0, l_disk, r_disk);
+    p_vram.run_token_step(3, 0, l_vram, r_vram);
+    p_ram.run_token_step(3, 0, l_ram, r_ram);
+    p_nopinned.run_token_step(3, 0, l_nopinned, r_nopinned);
+
+    if (r_disk.expert_disk_misses != r_disk.experts_loaded || r_disk.expert_vram_hits != 0 || r_disk.expert_ram_hits != 0) {
+        throw std::runtime_error("Disk policy hit/miss telemetry mismatch");
+    }
+    if (r_vram.expert_vram_hits != r_vram.experts_loaded || r_vram.bytes_read_nvme != 0) {
+        throw std::runtime_error("VRAM policy hit telemetry mismatch");
+    }
+    if (r_ram.expert_ram_hits != r_ram.experts_loaded || r_ram.expert_disk_misses != 0 || r_ram.bytes_read_nvme != 0) {
+        throw std::runtime_error("RAM policy hit telemetry mismatch");
+    }
+
+    for (size_t i = 0; i < l_disk.size(); ++i) {
+        if (std::fabs(l_disk[i] - l_vram[i]) > 1e-4f ||
+            std::fabs(l_disk[i] - l_ram[i]) > 1e-4f ||
+            std::fabs(l_disk[i] - l_nopinned[i]) > 1e-4f) {
+            throw std::runtime_error("Logit parity mismatch across expert preload tiers");
+        }
+    }
+
+    std::cout << "[PASS] Test 5: Independent 3-tier expert policies (VRAM=" << p_vram.expert_vram_count()
+              << ", RAM=" << p_ram.expert_ram_count()
+              << ", pinned=" << (p_ram.expert_ram_pinned() ? "ON" : "OFF")
+              << ", Disk misses=" << r_disk.expert_disk_misses
+              << ") + exact logit parity verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -411,6 +483,7 @@ int main() {
     test_moe_streaming_pipeline(tmp_path, kLayers, kExperts, kTopK);
     test_moe_leak_audit(tmp_path);
     test_qwen3_moe_and_low_vram_budget();
+    test_independent_expert_tiers(tmp_path);
 
     std::cout << "ALL PHASE 3 MOE TESTS PASSED.\n";
     return 0;
