@@ -158,8 +158,11 @@ void print_usage(const char* argv0) {
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
+              << "  --kv-offload-ram         Offload KV cache to pinned host RAM (PCIe DMA)\n"
               << "  --kv-offload-disk        Offload KV cache blocks to disk via O_DIRECT\n"
               << "  --kv-offload-dir <path>  Directory for disk KV offload (default: /tmp)\n"
+              << "  -fa, --flash-attn        Enable fused FlashAttention (default: auto/ON)\n"
+              << "  --no-flash-attn          Disable fused FlashAttention (use standard matmul)\n"
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
@@ -236,10 +239,18 @@ int main(int argc, char** argv) {
                 if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
                 else if (kv == "q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
                 else throw std::invalid_argument("Unsupported --kv-type: " + kv);
+            } else if (arg == "--kv-offload-ram") {
+                cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+                cfg.kv_offload_nvme = false;
             } else if (arg == "--kv-offload-disk" || arg == "--kv-offload-nvme") {
+                cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk;
                 cfg.kv_offload_nvme = true;
             } else if (arg == "--kv-offload-dir") {
                 cfg.kv_offload_dir = next_arg("--kv-offload-dir");
+            } else if (arg == "-fa" || arg == "--flash-attn") {
+                cfg.flash_attn = true;
+            } else if (arg == "--no-flash-attn") {
+                cfg.flash_attn = false;
             } else if (arg == "-n" || arg == "--n-predict") {
                 n_predict = std::stoi(next_arg("-n"));
             } else if (arg == "--temp") {
@@ -309,12 +320,18 @@ int main(int argc, char** argv) {
 
         const auto& hp = pipeline.index().hparams();
 
+        const auto kv_mode = pipeline.kv_offload_mode();
+        const char* kv_mode_str =
+            kv_mode == onion_gguf::KvOffloadMode::Ram ? "RAM" :
+            (kv_mode == onion_gguf::KvOffloadMode::Disk ? "Disk" : "VRAM");
+
         std::cout << "=== onion-gguf-cli ===\n"
                   << "Model      : " << cfg.model_path << "\n"
                   << "Arch       : " << hp.arch << " (layers=" << hp.n_layers
                   << ", embd=" << hp.n_embd << ", ff=" << hp.n_ff
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
                   << "Backend    : " << pipeline.backend_device_info() << "\n"
+                  << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n"
                   << "I/O Engine : " << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
                   << " (O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF")
                   << ", PinnedDMA=" << (pipeline.is_host_dma_pinned() ? "ON" : "OFF") << ")\n"
@@ -322,9 +339,15 @@ int main(int argc, char** argv) {
                   << "KV Cache   : ctx=" << pipeline.ctx_size()
                   << ", type=" << ggml_type_name(cfg.kv_type)
                   << (pipeline.is_q8_kv_fast_path() ? " (native CUDA)" : "")
-                  << ", offload=" << (cfg.kv_offload_nvme ? "Disk" : "VRAM")
+                  << ", offload=" << kv_mode_str
                   << " (" << std::fixed << std::setprecision(2)
-                  << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB)\n"
+                  << (static_cast<double>(pipeline.kv_cache_vram_bytes()) / (1024.0 * 1024.0)) << " MiB VRAM"
+                  << (kv_mode == onion_gguf::KvOffloadMode::Ram
+                          ? (", " + std::to_string(static_cast<size_t>(
+                                        pipeline.kv_cache_ram_bytes() / (1024ULL * 1024ULL))) +
+                             " MiB " + (pipeline.is_kv_ram_pinned() ? "pinned " : "") + "RAM")
+                          : std::string(""))
+                  << ")\n"
                   << "VRAM Usage : "
                   << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
                   << " MiB / " << cfg.vram_budget_mb << " MiB budget"
