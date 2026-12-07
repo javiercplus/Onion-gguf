@@ -60,7 +60,7 @@ cmake --build build-cpu -j
 | `--experts-preload <mode>` | `auto` | MoE expert preload tier: `auto` (VRAM → pinned RAM → Disk), `vram`, `ram`, `disk`, or `none` |
 | `--experts-preload-cap <MB>` | `0` *(uncapped)* | Optional explicit cap on total preloaded expert memory across tiers |
 | `--ctx-size <N>` | `4096` | KV cache context window length (tested up to `32768+`) |
-| `--kv-type <f16\|q8_0\|q4_0>` | `f16` | KV cache storage format (`q8_0`/`q4_0` run natively inside CUDA `ggml_flash_attn_ext`) |
+| `--kv-type <auto\|f16\|q8_0\|q4_0>` | `auto` | KV cache storage format (`auto` picks `f16` on Vulkan without `int_dot` when budget allows, else `q8_0`; native `q8_0`/`q4_0` on CUDA) |
 | `--kv-offload <mode>` | `auto` | Unified KV cache placement: `auto` (VRAM → pinned RAM → Disk), `vram`, `ram`, or `disk` |
 | `--kv-offload-ram` | `off` | Alias for `--kv-offload ram` (`cudaHostRegister` pinned host RAM + 1-layer VRAM staging) |
 | `--kv-offload-disk` | `off` | Alias for `--kv-offload disk` (`O_DIRECT` disk spill; `--kv-offload-nvme` accepted as alias) |

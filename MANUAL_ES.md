@@ -60,7 +60,7 @@ cmake --build build-cpu -j
 | `--experts-preload <modo>` | `auto` | Precarga de expertos MoE: `auto` (VRAM → RAM fijada → Disco), `vram`, `ram`, `disk` o `none` |
 | `--experts-preload-cap <MB>` | `0` *(sin tope)* | Tope explícito opcional para memoria total de expertos precargados |
 | `--ctx-size <N>` | `4096` | Tamaño de ventana de contexto KV (probado hasta `32768+`) |
-| `--kv-type <f16\|q8_0\|q4_0>` | `f16` | Cuantización de caché KV (`q8_0`/`q4_0` nativos en `ggml_flash_attn_ext` sobre CUDA) |
+| `--kv-type <auto\|f16\|q8_0\|q4_0>` | `auto` | Cuantización de caché KV (`auto` elige `f16` en Vulkan sin `int_dot` si cabe en VRAM, si no `q8_0`; `q8_0`/`q4_0` nativos en CUDA) |
 | `--kv-offload <modo>` | `auto` | Ubicación unificada de caché KV: `auto` (VRAM → RAM fijada → Disco), `vram`, `ram` o `disk` |
 | `--kv-offload-ram` | `off` | Alias de `--kv-offload ram` (RAM fijada con `cudaHostRegister` + 1 capa staging en VRAM) |
 | `--kv-offload-disk` | `off` | Alias de `--kv-offload disk` (volcado `O_DIRECT` a disco; `--kv-offload-nvme` aceptado) |

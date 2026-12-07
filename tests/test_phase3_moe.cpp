@@ -354,6 +354,7 @@ void test_qwen3_moe_and_low_vram_budget() {
     onion_gguf::PipelineConfig cfg_full;
     cfg_full.model_path = q3_path;
     cfg_full.ctx_size = 32;
+    cfg_full.kv_type = GGML_TYPE_F16;
     cfg_full.vram_budget_mb = 512;
     cfg_full.use_gpu = true;
 

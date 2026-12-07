@@ -169,7 +169,7 @@ void print_usage(const char* argv0) {
               << "  --draft-steps <K>        Speculative tokens drafted per target pass (default: 4)\n"
               << "  --draft-vram-budget <MB|auto> VRAM carved out for draft model (default: auto)\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
-              << "  --kv-type <f16|q8_0|q4_0> KV cache quantization type (default: f16)\n"
+              << "  --kv-type <auto|f16|q8_0|q4_0> KV cache quantization type (default: auto)\n"
               << "  --kv-offload <mode>      KV cache tier: auto|vram|ram|disk (default: auto)\n"
               << "  --kv-offload-ram         Alias for --kv-offload ram (pinned host RAM PCIe DMA)\n"
               << "  --kv-offload-disk        Alias for --kv-offload disk (O_DIRECT disk spill)\n"
@@ -299,7 +299,8 @@ int main(int argc, char** argv) {
                 cfg.ctx_size = std::stoull(next_arg("--ctx-size"));
             } else if (arg == "--kv-type") {
                 const std::string kv = next_arg("--kv-type");
-                if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
+                if (kv == "auto") cfg.kv_type = GGML_TYPE_COUNT;
+                else if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
                 else if (kv == "q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
                 else if (kv == "q4_0") cfg.kv_type = GGML_TYPE_Q4_0;
                 else throw std::invalid_argument("Unsupported --kv-type: " + kv);
@@ -469,7 +470,9 @@ int main(int argc, char** argv) {
         std::cout << "PinnedDMA  : " << (pipeline.is_host_dma_pinned() ? "ON" : "OFF")
                   << " (I/O=" << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
                   << ", O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
-                  << "Weights    : " << pipeline.pinned_layers() << " / " << hp.n_layers << " non-expert layers in VRAM\n";
+                  << "Weights    : " << pipeline.pinned_layers() << " / " << hp.n_layers << " non-expert layers in VRAM"
+                  << (pipeline.is_static_decode_active() ? " [Static Graph: ON]" : "")
+                  << "\n";
         if (pipeline.expert_total_count() > 0) {
             const size_t disk_exps = pipeline.expert_total_count() -
                                      pipeline.expert_vram_count() - pipeline.expert_ram_count();
@@ -486,7 +489,8 @@ int main(int argc, char** argv) {
                       << "\n";
         }
         std::cout << "KV Cache   : ctx=" << pipeline.ctx_size()
-                  << ", type=" << ggml_type_name(cfg.kv_type)
+                  << ", type=" << ggml_type_name(pipeline.kv_type())
+                  << (pipeline.is_kv_type_auto() ? " (auto)" : "")
                   << (pipeline.is_q8_kv_fast_path() ? " (native CUDA)" : "")
                   << ", offload=" << kv_mode_str
                   << " (" << std::fixed << std::setprecision(2)

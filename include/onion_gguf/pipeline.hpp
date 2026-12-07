@@ -79,7 +79,7 @@ struct PipelineConfig {
     ExpertPreloadPolicy experts_preload = ExpertPreloadPolicy::Auto;
     size_t experts_preload_cap_mb = 0;  // 0 = uncapped within VRAM/RAM budgets
     size_t ctx_size = 4096;
-    ggml_type kv_type = GGML_TYPE_F16;
+    ggml_type kv_type = GGML_TYPE_COUNT;  // GGML_TYPE_COUNT = auto hardware-aware selection
     TierPolicy kv_offload = TierPolicy::Auto;
     KvOffloadMode kv_offload_mode = KvOffloadMode::Vram;  // Legacy/explicit override
     bool kv_offload_nvme = false;                         // Legacy alias for Disk
@@ -157,6 +157,13 @@ public:
     [[nodiscard]] size_t ram_layers() const noexcept { return vram_cache_.ram_layer_count(); }
     [[nodiscard]] size_t ram_layers_bytes() const noexcept { return vram_cache_.ram_bytes(); }
     [[nodiscard]] size_t kv_cache_vram_bytes() const noexcept { return kv_cache_.vram_bytes(); }
+    [[nodiscard]] ggml_type kv_type() const noexcept { return kv_cache_.kv_type(); }
+    [[nodiscard]] bool is_kv_type_auto() const noexcept { return kv_type_auto_; }
+    [[nodiscard]] bool is_static_decode_active() const noexcept { return static_decode_.active; }
+    [[nodiscard]] static ggml_type resolve_kv_type(const PipelineConfig& config,
+                                                   ggml_backend_t backend,
+                                                   const GgufIndex& idx,
+                                                   size_t ring_slot_bytes) noexcept;
     [[nodiscard]] size_t recurrent_state_vram_bytes() const noexcept { return recurrent_state_.vram_bytes(); }
     [[nodiscard]] size_t kv_cache_ram_bytes() const noexcept { return kv_cache_.ram_bytes(); }
     [[nodiscard]] KvOffloadMode kv_offload_mode() const noexcept { return kv_cache_.offload_mode(); }
@@ -220,6 +227,7 @@ private:
     ggml_backend_ptr compute_backend_;
     ggml_backend_ptr transfer_backend_;
     bool is_cuda_ = false;
+    bool kv_type_auto_ = false;
     bool flash_attn_active_ = false;
     int gpu_device_ = 0;
     int n_threads_ = 1;
@@ -269,7 +277,30 @@ private:
     ggml_backend_buffer_ptr cpu_resident_buf_;
     std::unordered_map<std::string, ggml_tensor*> cpu_resident_tensors_;
 
+    struct StaticDecodeGraph {
+        bool active = false;
+        ggml_context_ptr ctx;
+        ggml_gallocr_ptr allocr;
+        ggml_cgraph* graph = nullptr;
+
+        ggml_tensor* tok_id_t = nullptr;
+        ggml_tensor* pos_t = nullptr;
+        ggml_tensor* kq_mask_t = nullptr;
+        ggml_tensor* kq_mask_swa_t = nullptr;
+        ggml_tensor* logits_t = nullptr;
+
+        std::vector<ggml_fp16_t> mask_host;
+        std::vector<ggml_fp16_t> mask_swa_host;
+    };
+
+    void build_static_decode_graph();
+    void run_static_decode_step(int32_t token_id,
+                                int32_t pos,
+                                std::vector<float>& out_logits,
+                                TelemetryReport& telemetry);
+
     ggml_gallocr_ptr graph_allocr_;
+    StaticDecodeGraph static_decode_;
 
     std::mutex io_mtx_;
     std::condition_variable io_cv_;

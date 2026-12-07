@@ -172,4 +172,4 @@ ctest --test-dir build-cpu --output-on-failure
 
 ## License
 
-`onion-gguf` is released under the **WTFPL v2** — see [LICENSE](LICENSE) for full terms and upstream third-party notices (`ggml`/`llama.cpp` MIT, `AirLLM` Apache-2.0 inspiration).
+`onion-gguf` is released under the **WTFPL-BABE** — see [LICENSE](LICENSE) for full terms and upstream third-party notices (`ggml`/`llama.cpp` MIT, `AirLLM` Apache-2.0 inspiration).

@@ -4,6 +4,9 @@
 #include "ggml-cpp.h"
 #include "ggml.h"
 #include "gguf.h"
+#if defined(ONION_GGUF_HAS_VULKAN)
+#include "ggml-vulkan.h"
+#endif
 
 #include <cmath>
 #include <filesystem>
@@ -451,6 +454,115 @@ void test_phase5_leak_audit(const std::string& path) {
               << mi_after.uordblks << " bytes) verified.\n";
 }
 
+void test_static_decode_and_kv_auto(const std::string& path) {
+    // 1. Static decode graph parity vs dynamic path
+    onion_gguf::PipelineConfig cfg_static;
+    cfg_static.model_path = path;
+    cfg_static.ctx_size = 32;
+    cfg_static.vram_budget_mb = 3500;
+    cfg_static.kv_type = GGML_TYPE_F16;
+    cfg_static.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
+    cfg_static.use_gpu = true;
+
+    onion_gguf::PipelineConfig cfg_dyn = cfg_static;
+    cfg_dyn.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+
+    onion_gguf::DoubleBufferedPipeline p_static(cfg_static);
+    onion_gguf::DoubleBufferedPipeline p_dyn(cfg_dyn);
+
+    CHECK(p_static.is_static_decode_active());
+    CHECK(!p_dyn.is_static_decode_active());
+
+    for (int pos = 0; pos < 5; ++pos) {
+        std::vector<float> ls, ld;
+        onion_gguf::TelemetryReport rs, rd;
+        p_static.run_token_step((pos % 4) + 1, pos, ls, rs);
+        p_dyn.run_token_step((pos % 4) + 1, pos, ld, rd);
+        CHECK(ls.size() == ld.size());
+        for (size_t i = 0; i < ls.size(); ++i) {
+            CHECK(std::isfinite(ls[i]));
+            CHECK(std::fabs(ls[i] - ld[i]) < 1e-4f);
+        }
+    }
+
+    // Verify rewind/truncate parity on static graph
+    p_static.truncate_kv_cache(2);
+    p_dyn.truncate_kv_cache(2);
+    for (int pos = 2; pos < 4; ++pos) {
+        std::vector<float> ls, ld;
+        onion_gguf::TelemetryReport rs, rd;
+        p_static.run_token_step(pos + 2, pos, ls, rs);
+        p_dyn.run_token_step(pos + 2, pos, ld, rd);
+        for (size_t i = 0; i < ls.size(); ++i) {
+            CHECK(std::fabs(ls[i] - ld[i]) < 1e-4f);
+        }
+    }
+
+    // 2. --kv-type auto resolution logic
+    {
+        onion_gguf::PipelineConfig cfg_auto;
+        cfg_auto.model_path = path;
+        cfg_auto.ctx_size = 32;
+        cfg_auto.vram_budget_mb = 3500;
+        cfg_auto.use_gpu = true;
+        onion_gguf::DoubleBufferedPipeline p_auto(cfg_auto);
+        CHECK(p_auto.is_kv_type_auto());
+        if (std::string_view(p_auto.backend_name()).starts_with("Vulkan") &&
+            !p_auto.is_q8_kv_fast_path()) {
+            CHECK(p_auto.kv_type() == GGML_TYPE_F16);
+        }
+
+        // Tight budget check via resolve_kv_type (without needing to allocate)
+        const auto& idx = p_auto.index();
+        const size_t ring_bytes = idx.max_layer_vram_bytes();
+        ggml_backend_ptr vk_be;
+#if defined(ONION_GGUF_HAS_VULKAN)
+        if (ggml_backend_vk_get_device_count() > 0) {
+            vk_be.reset(ggml_backend_vk_init(0));
+        }
+#endif
+        if (vk_be) {
+            onion_gguf::PipelineConfig tight_auto = cfg_auto;
+            tight_auto.ctx_size = 4096;
+            tight_auto.vram_budget_mb = 4;  // Tight budget: f16 KV (~2 MiB + mandatory) > 4 MiB - headroom
+            const ggml_type resolved_tight =
+                onion_gguf::DoubleBufferedPipeline::resolve_kv_type(tight_auto, vk_be.get(), idx, ring_bytes);
+            CHECK(resolved_tight == GGML_TYPE_Q8_0);
+
+            onion_gguf::PipelineConfig explicit_f16 = tight_auto;
+            explicit_f16.kv_type = GGML_TYPE_F16;
+            CHECK(onion_gguf::DoubleBufferedPipeline::resolve_kv_type(explicit_f16, vk_be.get(), idx, ring_bytes) ==
+                  GGML_TYPE_F16);
+        }
+    }
+
+    // 3. Static decode FD & heap leak audit
+    auto run_static_cycle = [&]() {
+        onion_gguf::DoubleBufferedPipeline p(cfg_static);
+        CHECK(p.is_static_decode_active());
+        std::vector<float> logits;
+        onion_gguf::TelemetryReport rep;
+        for (int pos = 0; pos < 4; ++pos) {
+            p.run_token_step((pos % 4) + 1, pos, logits, rep);
+        }
+    };
+    run_static_cycle();
+    ::malloc_trim(0);
+    const size_t fds_before = count_open_fds();
+    const struct mallinfo2 mi_before = ::mallinfo2();
+    for (int i = 0; i < 3; ++i) {
+        run_static_cycle();
+    }
+    ::malloc_trim(0);
+    const size_t fds_after = count_open_fds();
+    const struct mallinfo2 mi_after = ::mallinfo2();
+    CHECK(fds_after == fds_before);
+    CHECK(mi_after.uordblks <= mi_before.uordblks + 2ULL * 1024ULL * 1024ULL);
+
+    std::cout << "[PASS] Test 6: Static decode graph parity + kv-type auto + leak audit ("
+              << fds_before << " -> " << fds_after << " FDs) verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +584,7 @@ int main() {
     test_cuda_backend_and_q8_fast_path();
     test_flash_attn_and_ram_kv_offload();
     test_phase5_leak_audit(tmp_path);
+    test_static_decode_and_kv_auto(tmp_path);
 
     std::cout << "ALL PHASE 5 TESTS PASSED.\n";
     return 0;
