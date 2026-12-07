@@ -19,7 +19,15 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
                                  : 0;
     const int64_t hc_width = static_cast<int64_t>(hp.n_embd) * static_cast<int64_t>(std::max(1, hp.hc_count));
 
-    const bool has_ssm = (hp.ssm_state_size > 0 && hp.ssm_time_step_rank > 0 && hp.ssm_conv_kernel > 1);
+    const bool is_kda = hp.is_bailingmoe3();
+    const int64_t kda_head_dim =
+        hp.kda_head_dim > 0
+            ? static_cast<int64_t>(hp.kda_head_dim)
+            : (hp.key_length > 0 ? static_cast<int64_t>(hp.key_length)
+                                 : (hp.n_head > 0 ? static_cast<int64_t>(hp.n_embd / hp.n_head) : 0));
+    const int64_t kda_d_inner = static_cast<int64_t>(hp.n_head) * kda_head_dim;
+    const bool has_kda = is_kda && kda_head_dim > 0 && hp.n_head > 0;
+    const bool has_ssm = has_kda || (hp.ssm_state_size > 0 && hp.ssm_time_step_rank > 0 && hp.ssm_conv_kernel > 1);
     for (const auto& l : layers) {
         if (l.is_nextn) {
             continue;
@@ -35,14 +43,17 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
         return;
     }
 
-    const int64_t d_conv_hist = static_cast<int64_t>(std::max(1, hp.ssm_conv_kernel - 1));
+    const int64_t conv_kernel = hp.ssm_conv_kernel > 1 ? static_cast<int64_t>(hp.ssm_conv_kernel) : 4;
+    const int64_t d_conv_hist = std::max<int64_t>(1, conv_kernel - 1);
     const int64_t conv_channels =
-        2LL * static_cast<int64_t>(hp.ssm_group_count) * static_cast<int64_t>(hp.ssm_state_size) +
-        static_cast<int64_t>(hp.ssm_inner_size);
-    const int64_t s_v = static_cast<int64_t>(hp.ssm_state_size);
-    const int64_t h_v = static_cast<int64_t>(hp.ssm_time_step_rank);
-    // Mamba-2 (granitemoehybrid): ssm_state is [d_state, head_dim, n_head, 1]; Gated-DeltaNet: [s_v, s_v, h_v, 1]
-    const int64_t s_dim1 = (hp.is_mamba2_hybrid() && h_v > 0 && hp.ssm_inner_size > 0)
+        has_kda
+            ? (3LL * kda_d_inner)
+            : (2LL * static_cast<int64_t>(hp.ssm_group_count) * static_cast<int64_t>(hp.ssm_state_size) +
+               static_cast<int64_t>(hp.ssm_inner_size));
+    const int64_t s_v = has_kda ? kda_head_dim : static_cast<int64_t>(hp.ssm_state_size);
+    const int64_t h_v = has_kda ? static_cast<int64_t>(hp.n_head) : static_cast<int64_t>(hp.ssm_time_step_rank);
+    // Mamba-2 (granitemoehybrid): ssm_state is [d_state, head_dim, n_head, 1]; Gated-DeltaNet/KDA: [s_v, s_v, h_v, 1]
+    const int64_t s_dim1 = (!has_kda && hp.is_mamba2_hybrid() && h_v > 0 && hp.ssm_inner_size > 0)
                                ? (static_cast<int64_t>(hp.ssm_inner_size) / h_v)
                                : s_v;
 

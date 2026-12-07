@@ -64,7 +64,8 @@ struct MoeExpertTable {
 
 struct LayerPlan {
     int layer_idx = -1;
-    bool is_recurrent = false;            // True for Gated-DeltaNet / SSM linear-attention layers
+    bool is_recurrent = false;            // True for Gated-DeltaNet / SSM / KDA linear-attention layers
+    bool is_mla = false;                  // True for Multi-Head Latent Attention (MLA) layers (e.g. bailingmoe3)
     bool is_nextn = false;                // True for MTP next-N prediction layers (skipped in decode)
     bool is_ple = false;                  // True for Per-Layer n-gram Embedding (PLE) layers
     bool is_swa = false;                  // True for Sliding Window Attention (SWA) layers (e.g. gpt-oss even layers)
@@ -100,7 +101,7 @@ struct ModelHyperparams {
     int rope_orig_ctx = 0;
     float swiglu_limit = 7.0f;
 
-    // Ling (bailingmoe / bailingmoe2) & Granite (granitemoe / granitemoehybrid) metadata
+    // Ling (bailingmoe / bailingmoe2 / bailingmoe3) & Granite (granitemoe / granitemoehybrid) metadata
     int n_experts_shared = 0;
     bool use_qk_norm = false;
     bool rope_none = false;
@@ -108,6 +109,18 @@ struct ModelHyperparams {
     float residual_scale = 1.0f;
     float attention_scale = 0.0f;
     float logit_scale = 1.0f;
+
+    // Ling 3.0 (bailingmoe3) Hybrid KDA + MLA metadata
+    int key_length_mla = 0;
+    int value_length_mla = 0;
+    int kv_lora_rank = 0;
+    int q_lora_rank = 0;
+    int kda_head_dim = 0;
+    float kda_gate_lower_bound = -5.0f;
+    int leading_dense_block_count = 0;
+    float expert_weights_scale = 1.0f;
+    bool expert_weights_norm = true;
+    int expert_gating_func = 0;  // 0=auto, 1=softmax, 2=sigmoid
 
     // Hybrid SSM (Gated-DeltaNet) + Hyper-Connections (qwen4exp)
     int ssm_conv_kernel = 0;
@@ -152,8 +165,11 @@ struct ModelHyperparams {
     [[nodiscard]] bool is_gpt_oss() const noexcept {
         return arch == "gpt-oss";
     }
+    [[nodiscard]] bool is_bailingmoe3() const noexcept {
+        return arch == "bailingmoe3";
+    }
     [[nodiscard]] bool is_bailingmoe() const noexcept {
-        return arch == "bailingmoe" || arch == "bailingmoe2";
+        return arch == "bailingmoe" || arch == "bailingmoe2" || arch == "bailingmoe3";
     }
     [[nodiscard]] bool is_granite() const noexcept {
         return arch == "granitemoe" || arch == "granitemoehybrid" ||

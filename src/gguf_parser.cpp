@@ -159,12 +159,27 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         index.hparams_.rope_scaling_type = gguf_get_val_str(ctx.get(), rst_id);
     }
 
-    // Ling (bailingmoe / bailingmoe2) & Granite (granitemoe / granitemoehybrid) metadata
+    // Ling (bailingmoe / bailingmoe2 / bailingmoe3) & Granite (granitemoe / granitemoehybrid) metadata
     index.hparams_.n_experts_shared = get_int_kv(ctx.get(), arch + ".expert_shared_count", 0);
     index.hparams_.embedding_scale  = get_float_kv(ctx.get(), arch + ".embedding_scale", 1.0f);
     index.hparams_.residual_scale   = get_float_kv(ctx.get(), arch + ".residual_scale", 1.0f);
     index.hparams_.attention_scale  = get_float_kv(ctx.get(), arch + ".attention.scale", 0.0f);
     index.hparams_.logit_scale      = get_float_kv(ctx.get(), arch + ".logit_scale", 1.0f);
+
+    // Ling 3.0 (bailingmoe3) Hybrid KDA + MLA metadata
+    index.hparams_.key_length_mla            = get_int_kv(ctx.get(), arch + ".attention.key_length_mla", 0);
+    index.hparams_.value_length_mla          = get_int_kv(ctx.get(), arch + ".attention.value_length_mla", 0);
+    index.hparams_.kv_lora_rank              = get_int_kv(ctx.get(), arch + ".attention.kv_lora_rank", 0);
+    index.hparams_.q_lora_rank               = get_int_kv(ctx.get(), arch + ".attention.q_lora_rank", 0);
+    index.hparams_.kda_head_dim              = get_int_kv(ctx.get(), arch + ".kda.head_dim", 0);
+    index.hparams_.kda_gate_lower_bound      = get_float_kv(ctx.get(), arch + ".kda.gate_lower_bound", -5.0f);
+    index.hparams_.leading_dense_block_count = get_int_kv(ctx.get(), arch + ".leading_dense_block_count", 0);
+    index.hparams_.expert_weights_scale      = get_float_kv(ctx.get(), arch + ".expert_weights_scale", 1.0f);
+    index.hparams_.expert_gating_func        = get_int_kv(ctx.get(), arch + ".expert_gating_func", 0);
+    if (const int64_t ewn_id = gguf_find_key(ctx.get(), (arch + ".expert_weights_norm").c_str());
+        ewn_id >= 0 && gguf_get_kv_type(ctx.get(), ewn_id) == GGUF_TYPE_BOOL) {
+        index.hparams_.expert_weights_norm = gguf_get_val_bool(ctx.get(), ewn_id);
+    }
     if (const int64_t qkn_id = gguf_find_key(ctx.get(), (arch + ".use_qk_norm").c_str());
         qkn_id >= 0 && gguf_get_kv_type(ctx.get(), qkn_id) == GGUF_TYPE_BOOL) {
         index.hparams_.use_qk_norm = gguf_get_val_bool(ctx.get(), qkn_id);
@@ -363,8 +378,17 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
             }
         } else {
             auto& layer = index.layers_[static_cast<size_t>(blk)];
-            if (loc.name.ends_with("ssm_in.weight") && !layer.is_nextn) {
-                layer.is_recurrent = true;
+            if (!layer.is_nextn) {
+                if (loc.name.ends_with("ssm_in.weight") ||
+                    loc.name.ends_with("ssm_f_a.weight") ||
+                    loc.name.ends_with("ssm_conv1d_q.weight") ||
+                    loc.name.ends_with("ssm_q_conv1d.weight") ||
+                    loc.name.ends_with("ssm_q_conv.weight")) {
+                    layer.is_recurrent = true;
+                }
+                if (loc.name.ends_with("attn_kv_a_mqa.weight")) {
+                    layer.is_mla = true;
+                }
             }
             layer.total_aligned_io_bytes += loc.aligned_size;
             layer.total_vram_bytes += padded_tensor_vram_bytes(loc.type, loc.ne[0], loc.raw_size, vram_alignment);
