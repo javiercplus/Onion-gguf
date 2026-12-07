@@ -99,6 +99,30 @@ void VramRingBuffer::upload_slot_async(size_t slot_idx,
     }
 }
 
+void VramRingBuffer::upload_slot_async_ptrs(size_t slot_idx,
+                                            ggml_backend_t transfer_backend,
+                                            const LayerPlan& plan,
+                                            const std::vector<const void*>& src_ptrs) {
+    Slot& slot = slots_.at(slot_idx);
+    if (src_ptrs.size() != plan.tensors.size()) {
+        throw std::invalid_argument("VramRingBuffer::upload_slot_async_ptrs: src_ptrs size mismatch");
+    }
+
+    for (size_t i = 0; i < plan.tensors.size(); ++i) {
+        const auto& tloc = plan.tensors[i];
+        ggml_tensor* tensor = get_tensor(slot_idx, tloc.name);
+        if (supports_async_ && transfer_backend != nullptr) {
+            ggml_backend_tensor_set_async(transfer_backend, tensor, src_ptrs[i], 0, tloc.raw_size);
+        } else {
+            ggml_backend_tensor_set(tensor, src_ptrs[i], 0, tloc.raw_size);
+        }
+    }
+
+    if (supports_events_ && slot.dma_done_event && transfer_backend != nullptr) {
+        ggml_backend_event_record(slot.dma_done_event.get(), transfer_backend);
+    }
+}
+
 void VramRingBuffer::wait_dma_done(size_t slot_idx, ggml_backend_t compute_backend) {
     Slot& slot = slots_.at(slot_idx);
     if (supports_events_ && slot.dma_done_event && compute_backend != nullptr) {

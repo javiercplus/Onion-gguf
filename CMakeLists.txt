@@ -55,6 +55,7 @@ add_library(onion_gguf STATIC
     src/memory_pool.cpp
     src/vram_ring_buffer.cpp
     src/vram_layer_cache.cpp
+    src/expert_tier_cache.cpp
     src/kv_cache.cpp
     src/moe_router.cpp
     src/tokenizer.cpp

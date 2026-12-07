@@ -37,6 +37,11 @@ public:
                            const std::vector<size_t>& host_offsets);
 
     void wait_dma_done(size_t slot_idx, ggml_backend_t compute_backend);
+    void upload_slot_async_ptrs(size_t slot_idx,
+                                ggml_backend_t transfer_backend,
+                                const LayerPlan& plan,
+                                const std::vector<const void*>& src_ptrs);
+
     void record_compute_done(size_t slot_idx, ggml_backend_t compute_backend);
     void wait_compute_done(size_t slot_idx);
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "onion_gguf/expert_tier_cache.hpp"
 #include "onion_gguf/gguf_parser.hpp"
 #include "onion_gguf/io_uring_reader.hpp"
 #include "onion_gguf/kv_cache.hpp"
@@ -179,6 +180,7 @@ private:
     VramRingBuffer vram_ring_;
     KvCache kv_cache_;
     VramLayerCache vram_cache_;
+    ExpertTierCache expert_cache_;
 
     // Phase 3: Dedicated MoE active-expert staging (allocated only if model has MoE layers)
     AlignedHostBuffer moe_host_buf_;

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 
 namespace onion_gguf {
@@ -260,16 +261,46 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
     return AttentionResult{attn_out, k_write, v_write};
 }
 
+size_t detect_available_ram_bytes() noexcept {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    size_t kb = 0;
+    std::string unit;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemAvailable:") {
+            return kb * 1024ULL;
+        }
+    }
+    return 0;
+}
+
+size_t resolve_ram_budget_bytes_cfg(const PipelineConfig& config) noexcept {
+    if (config.ram_budget_mb == 0) {
+        return 0;
+    }
+    if (config.ram_budget_mb > 0) {
+        return static_cast<size_t>(config.ram_budget_mb) * 1024ULL * 1024ULL;
+    }
+    // auto: up to 50% of available host RAM
+    return detect_available_ram_bytes() / 2ULL;
+}
+
 KvOffloadMode resolve_kv_offload_mode(const PipelineConfig& config,
                                       ggml_backend_t backend,
                                       const GgufIndex& idx,
-                                      size_t ring_slot_bytes) {
-    if (config.kv_offload_nvme || config.kv_offload_mode == KvOffloadMode::Disk) {
+                                      size_t ring_slot_bytes,
+                                      size_t ram_budget_bytes) {
+    if (config.kv_offload_nvme || config.kv_offload == TierPolicy::Disk ||
+        config.kv_offload_mode == KvOffloadMode::Disk) {
         return KvOffloadMode::Disk;
     }
-    if (config.kv_offload_mode == KvOffloadMode::Ram) {
+    if (config.kv_offload == TierPolicy::Ram || config.kv_offload_mode == KvOffloadMode::Ram) {
         return KvOffloadMode::Ram;
     }
+    if (config.kv_offload == TierPolicy::Vram) {
+        return KvOffloadMode::Vram;
+    }
+    // TierPolicy::Auto: VRAM if fits in vram_budget, else pinned RAM if fits in ram_budget, else Disk
     const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
     if (budget_bytes > 0) {
         const size_t kv_vram = KvCache::estimate_vram_bytes(
@@ -277,9 +308,11 @@ KvOffloadMode resolve_kv_offload_mode(const PipelineConfig& config,
             config.ctx_size, config.kv_type, KvOffloadMode::Vram);
         const size_t moe_vram = idx.max_moe_active_vram_bytes();
         const size_t min_other = 2 * ring_slot_bytes + moe_vram + idx.resident_vram_bytes();
-        // Auto-fallback to pinned RAM KV if full VRAM KV would exceed budget
         if (min_other + kv_vram > budget_bytes) {
-            return KvOffloadMode::Ram;
+            if (ram_budget_bytes == 0 || kv_vram <= ram_budget_bytes) {
+                return KvOffloadMode::Ram;
+            }
+            return KvOffloadMode::Disk;
         }
     }
     return KvOffloadMode::Vram;
@@ -393,17 +426,18 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     , index_(GgufIndex::load(config.model_path,
                              std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment)))
     , reader_(config.model_path, 64)
-    , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), is_cuda_)
+    , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), is_cuda_ && config.pinned_dma)
     , vram_ring_(compute_backend_.get(), 2, std::max<size_t>(index_.max_layer_vram_bytes(), 4096))
     , kv_cache_(compute_backend_.get(),
                 index_.hparams().n_layers,
                 infer_kv_dim(index_),
                 config.ctx_size,
                 config.kv_type,
-                resolve_kv_offload_mode(config, compute_backend_.get(), index_, vram_ring_.slot_bytes()),
+                resolve_kv_offload_mode(config, compute_backend_.get(), index_, vram_ring_.slot_bytes(),
+                                        resolve_ram_budget_bytes_cfg(config)),
                 config.kv_offload_dir)
     , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
-                        ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), is_cuda_)
+                        ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), is_cuda_ && config.pinned_dma)
                         : AlignedHostBuffer())
     , moe_vram_buf_(compute_backend_.get(),
                     index_.max_moe_active_vram_bytes() > 0 ? 1 : 0,
@@ -470,13 +504,68 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
         }
     }
 
+    resolved_ram_budget_bytes_ = resolve_ram_budget_bytes_cfg(config);
+
     // Reserve ~256 MiB (or remaining headroom) for ggml_gallocr scratch
     const size_t scratch_headroom = std::min<size_t>(256ULL * 1024ULL * 1024ULL, budget_bytes / 8);
-    const size_t pin_budget = (budget_bytes > base_vram + scratch_headroom)
-                                  ? (budget_bytes - base_vram - scratch_headroom)
-                                  : 0;
-    vram_cache_ = VramLayerCache(compute_backend_.get(), index_, reader_, pin_budget);
-    total_vram_bytes_ = base_vram + vram_cache_.vram_bytes();
+    const size_t leftover_vram = (budget_bytes > base_vram + scratch_headroom)
+                                     ? (budget_bytes - base_vram - scratch_headroom)
+                                     : 0;
+
+    // Non-expert layer pinning policy (--weights-tier)
+    const size_t weights_pin_budget =
+        (config.weights_tier == TierPolicy::Disk || config.weights_tier == TierPolicy::Ram)
+            ? 0
+            : leftover_vram;
+    vram_cache_ = VramLayerCache(compute_backend_.get(), index_, reader_, weights_pin_budget);
+
+    // 3-tier MoE expert preloading (--experts-preload + --experts-preload-cap)
+    const size_t vram_after_weights =
+        (leftover_vram > vram_cache_.vram_bytes()) ? (leftover_vram - vram_cache_.vram_bytes()) : 0;
+    const size_t ram_after_kv =
+        (resolved_ram_budget_bytes_ > kv_cache_.ram_bytes())
+            ? (resolved_ram_budget_bytes_ - kv_cache_.ram_bytes())
+            : 0;
+
+    size_t exp_vram_budget = 0;
+    size_t exp_ram_budget = 0;
+    switch (config.experts_preload) {
+        case ExpertPreloadPolicy::Auto:
+            exp_vram_budget = vram_after_weights;
+            exp_ram_budget = ram_after_kv;
+            break;
+        case ExpertPreloadPolicy::Vram:
+            exp_vram_budget = vram_after_weights;
+            exp_ram_budget = 0;
+            break;
+        case ExpertPreloadPolicy::Ram:
+            exp_vram_budget = 0;
+            exp_ram_budget = ram_after_kv;
+            break;
+        case ExpertPreloadPolicy::Disk:
+        case ExpertPreloadPolicy::None:
+            exp_vram_budget = 0;
+            exp_ram_budget = 0;
+            break;
+    }
+
+    const size_t exp_cap_bytes = config.experts_preload_cap_mb * 1024ULL * 1024ULL;
+    expert_cache_ = ExpertTierCache(compute_backend_.get(),
+                                    index_,
+                                    reader_,
+                                    exp_vram_budget,
+                                    exp_ram_budget,
+                                    exp_cap_bytes,
+                                    is_cuda_ && config.pinned_dma);
+
+    expert_total_count_ = expert_cache_.total_expert_count();
+    expert_vram_count_  = expert_cache_.vram_expert_count();
+    expert_ram_count_   = expert_cache_.ram_expert_count();
+    expert_vram_bytes_  = expert_cache_.vram_bytes();
+    expert_ram_bytes_   = expert_cache_.ram_bytes();
+    expert_ram_pinned_  = expert_cache_.ram_pinned();
+
+    total_vram_bytes_ = base_vram + vram_cache_.vram_bytes() + expert_cache_.vram_bytes();
 
     load_resident_tensors();
 
@@ -847,19 +936,17 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     const auto gpu_attn_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_attn_t0, gpu_attn_t1);
 
-    // Step 3: Build scattered io_uring readv requests exclusively for top-k active experts
-    LayerPlan active_plan;
-    active_plan.layer_idx = layer_idx;
+    // Step 3: Resolve each active top-k expert via 3-tier hierarchy (VRAM -> Pinned RAM -> Disk io_uring)
+    LayerPlan dma_plan;
+    dma_plan.layer_idx = layer_idx;
     std::vector<ReadvRequest> readv_reqs;
-    std::vector<size_t> host_offsets;
-    readv_reqs.reserve(sel.expert_ids.size() * 3);
-    host_offsets.reserve(sel.expert_ids.size() * 3);
-    active_plan.tensors.reserve(sel.expert_ids.size() * 3);
+    std::vector<const void*> dma_src_ptrs;
+    std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
 
     size_t host_cursor = 0;
     uint8_t* moe_host_base = moe_host_buf_.data();
 
-    auto append_expert_slice = [&](const TensorLocation& packed, int eid, const std::string& sname) {
+    auto append_disk_slice = [&](const TensorLocation& packed, int eid, const std::string& sname) {
         TensorLocation slice = plan.moe.slice_for_expert(packed, eid, sname);
         if (host_cursor + slice.aligned_size > moe_host_buf_.capacity()) {
             throw std::runtime_error("execute_moe_layer: moe_host_buf_ capacity exceeded");
@@ -868,37 +955,59 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         r.aligned_offset = slice.aligned_offset;
         r.iovs.push_back(iovec{moe_host_base + host_cursor, slice.aligned_size});
         readv_reqs.push_back(std::move(r));
-        host_offsets.push_back(host_cursor);
+        dma_src_ptrs.push_back(moe_host_base + host_cursor + slice.head_pad);
         host_cursor += slice.aligned_size;
-        active_plan.tensors.push_back(std::move(slice));
+        dma_plan.tensors.push_back(std::move(slice));
+    };
+
+    auto append_ram_slice = [&](const TensorLocation& packed, int eid, const std::string& sname, const uint8_t* ram_ptr) {
+        TensorLocation slice = plan.moe.slice_for_expert(packed, eid, sname);
+        dma_src_ptrs.push_back(ram_ptr);
+        dma_plan.tensors.push_back(std::move(slice));
     };
 
     for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
         const int eid = sel.expert_ids[k];
-        const std::string ep = "exp." + std::to_string(eid) + ".";
-        append_expert_slice(plan.moe.gate_exps, eid, ep + "gate");
-        append_expert_slice(plan.moe.up_exps,   eid, ep + "up");
-        append_expert_slice(plan.moe.down_exps, eid, ep + "down");
+        if (const auto* ve = expert_cache_.find_vram(layer_idx, eid)) {
+            vram_hits[k] = ve;
+            ++telemetry.expert_vram_hits;
+        } else if (const auto* re = expert_cache_.find_ram(layer_idx, eid)) {
+            const std::string ep = "exp." + std::to_string(eid) + ".";
+            append_ram_slice(plan.moe.gate_exps, eid, ep + "gate", re->gate);
+            append_ram_slice(plan.moe.up_exps,   eid, ep + "up",   re->up);
+            append_ram_slice(plan.moe.down_exps, eid, ep + "down", re->down);
+            ++telemetry.expert_ram_hits;
+        } else {
+            const std::string ep = "exp." + std::to_string(eid) + ".";
+            append_disk_slice(plan.moe.gate_exps, eid, ep + "gate");
+            append_disk_slice(plan.moe.up_exps,   eid, ep + "up");
+            append_disk_slice(plan.moe.down_exps, eid, ep + "down");
+            ++telemetry.expert_disk_misses;
+        }
     }
 
-    const auto io_t0 = Clock::now();
-    reader_.readv_batch(readv_reqs);
-    const auto io_t1 = Clock::now();
-    telemetry.nvme_read_ms += elapsed_ms(io_t0, io_t1);
-    telemetry.bytes_read_nvme += host_cursor;
-
-    // Step 4: Upload only the active top-k experts to moe_vram_buf_
-    moe_vram_buf_.wait_compute_done(0);
-    moe_vram_buf_.bind_layer(0, active_plan);
-    const auto dma_t0 = Clock::now();
-    ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
-    moe_vram_buf_.upload_slot_async(0, xfer, active_plan, moe_host_base, host_offsets);
-    const auto dma_t1 = Clock::now();
-    telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
-    for (const auto& t : active_plan.tensors) {
-        telemetry.bytes_transferred_pcie += t.raw_size;
+    if (!readv_reqs.empty()) {
+        const auto io_t0 = Clock::now();
+        reader_.readv_batch(readv_reqs);
+        const auto io_t1 = Clock::now();
+        telemetry.nvme_read_ms += elapsed_ms(io_t0, io_t1);
+        telemetry.bytes_read_nvme += host_cursor;
     }
-    moe_vram_buf_.wait_dma_done(0, compute_backend_.get());
+
+    // Step 4: Upload only RAM-hit + Disk-miss experts to moe_vram_buf_
+    if (!dma_plan.tensors.empty()) {
+        moe_vram_buf_.wait_compute_done(0);
+        moe_vram_buf_.bind_layer(0, dma_plan);
+        const auto dma_t0 = Clock::now();
+        ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+        moe_vram_buf_.upload_slot_async_ptrs(0, xfer, dma_plan, dma_src_ptrs);
+        const auto dma_t1 = Clock::now();
+        telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+        for (const auto& t : dma_plan.tensors) {
+            telemetry.bytes_transferred_pcie += t.raw_size;
+        }
+        moe_vram_buf_.wait_dma_done(0, compute_backend_.get());
+    }
 
     // Step 5: Weighted SwiGLU sum over active top-k experts
     const auto gpu_moe_t0 = Clock::now();
@@ -916,11 +1025,20 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
 
         ggml_tensor* moe_sum = nullptr;
         for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
-            const int eid = sel.expert_ids[k];
-            const std::string ep = "exp." + std::to_string(eid) + ".";
-            ggml_tensor* w_gate = moe_vram_buf_.get_tensor(0, ep + "gate");
-            ggml_tensor* w_up   = moe_vram_buf_.get_tensor(0, ep + "up");
-            ggml_tensor* w_down = moe_vram_buf_.get_tensor(0, ep + "down");
+            ggml_tensor* w_gate = nullptr;
+            ggml_tensor* w_up   = nullptr;
+            ggml_tensor* w_down = nullptr;
+            if (vram_hits[k] != nullptr) {
+                w_gate = vram_hits[k]->gate;
+                w_up   = vram_hits[k]->up;
+                w_down = vram_hits[k]->down;
+            } else {
+                const int eid = sel.expert_ids[k];
+                const std::string ep = "exp." + std::to_string(eid) + ".";
+                w_gate = moe_vram_buf_.get_tensor(0, ep + "gate");
+                w_up   = moe_vram_buf_.get_tensor(0, ep + "up");
+                w_down = moe_vram_buf_.get_tensor(0, ep + "down");
+            }
 
             ggml_tensor* gate = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), w_gate, ffn_in_t));
             ggml_tensor* up   = ggml_mul_mat(ctx.get(), w_up, ffn_in_t);
@@ -950,7 +1068,9 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     const auto gpu_moe_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_moe_t0, gpu_moe_t1);
 
-    moe_vram_buf_.record_compute_done(0, compute_backend_.get());
+    if (!dma_plan.tensors.empty()) {
+        moe_vram_buf_.record_compute_done(0, compute_backend_.get());
+    }
     if (!pinned) {
         vram_ring_.record_compute_done(vram_slot, compute_backend_.get());
     }
