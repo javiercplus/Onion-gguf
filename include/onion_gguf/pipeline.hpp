@@ -91,7 +91,9 @@ struct PipelineConfig {
     bool pinned_dma = true;
     bool use_mmap = true;
     size_t hybrid_prefill_threshold = 32;  // >= N tokens runs RAM-resident MoE experts on CPU-AVX2
-    size_t prefill_batch_size = 256;       // Massive prefill batch size (256-512) to amortize MoE RAM weights
+    size_t prefill_batch_size = 512;       // Physical prefill batch size (LM Studio parity: 512)
+    size_t eval_batch_size = 2048;         // Logical evaluation batch size (LM Studio parity: 2048)
+    size_t kv_checkpoints = 32;            // Context checkpoint stride in tokens (0 disables)
     bool verbose = false;
     int n_threads = 0;                   // 0 = auto-detect physical CPU cores (fallback: hw_concurrency / 2)
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
@@ -152,6 +154,15 @@ public:
     [[nodiscard]] bool has_recurrent_state() const noexcept {
         return recurrent_state_.vram_bytes() > 0;
     }
+    [[nodiscard]] std::vector<uint8_t> export_recurrent_state() const {
+        return recurrent_state_.export_snapshot();
+    }
+    void restore_recurrent_checkpoint(size_t pos, const std::vector<uint8_t>& rec_data) {
+        kv_cache_.truncate_to(pos);
+        if (recurrent_state_.vram_bytes() > 0) {
+            recurrent_state_.import_snapshot(rec_data);
+        }
+    }
     [[nodiscard]] bool supports_kv_snapshot() const noexcept {
         return true;
     }
@@ -192,6 +203,8 @@ public:
     [[nodiscard]] bool expert_ram_mapped() const noexcept { return expert_cache_.ram_mapped(); }
     [[nodiscard]] size_t hybrid_prefill_threshold() const noexcept { return hybrid_prefill_threshold_; }
     [[nodiscard]] size_t prefill_batch_size() const noexcept { return prefill_batch_size_; }
+    [[nodiscard]] size_t eval_batch_size() const noexcept { return eval_batch_size_; }
+    [[nodiscard]] size_t kv_checkpoints() const noexcept { return kv_checkpoints_; }
     [[nodiscard]] bool is_verbose() const noexcept { return verbose_; }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
@@ -312,7 +325,9 @@ private:
     size_t expert_cap_bytes_ = 0;
     bool allow_pinned_dma_ = true;
     size_t hybrid_prefill_threshold_ = 32;
-    size_t prefill_batch_size_ = 256;
+    size_t prefill_batch_size_ = 512;
+    size_t eval_batch_size_ = 2048;
+    size_t kv_checkpoints_ = 32;
     bool verbose_ = false;
 
     // Reusable 64B-aligned L3 scratchpad for Decompress-Once batch MoE weights (F16)

@@ -34,35 +34,46 @@ double elapsed_ms(Clock::time_point start, Clock::time_point end) noexcept {
 }
 
 // Decompress-Once L3 scratchpad helper: for quantized RAM-resident experts receiving U >= 4 tokens
-// in a prefill batch, dequantizes the 2D weight matrix once into a 64B-aligned F16 L3 buffer so
-// ggml-cpu runs dense AVX2/FMA GEMM instead of decoding IQ2/Q2 codebooks U times.
+// in a physical prefill batch, dequantizes the 2D weight matrix once into a 64B-aligned Q8_0 L3
+// scratchpad (falling back to F16 if ne0 % QK8_0 != 0) so ggml-cpu runs vectorized AVX2
+// ggml_vec_dot_q8_0_q8_0 instead of decoding IQ2_XS/IQ2_XXS codebooks U times.
 ggml_tensor* make_cpu_expert_weight(ggml_context* ctx,
                                     const TensorLocation& loc,
                                     const uint8_t* raw_ptr,
-                                    bool decompress_to_f16,
+                                    bool decompress_to_l3,
                                     AlignedHostBuffer& l3_buf,
                                     std::vector<float>& row_tmp) {
-    if (decompress_to_f16 && ggml_is_quantized(loc.type) && loc.n_dims == 2) {
+    if (decompress_to_l3 && ggml_is_quantized(loc.type) && loc.type != GGML_TYPE_Q8_0 && loc.n_dims == 2) {
         const auto* traits = ggml_get_type_traits(loc.type);
         if (traits && traits->to_float) {
             const int64_t ne0 = loc.ne[0];
             const int64_t ne1 = loc.ne[1];
             const size_t src_row_bytes = ggml_row_size(loc.type, ne0);
-            const size_t dst_bytes =
-                static_cast<size_t>(ne0) * static_cast<size_t>(ne1) * sizeof(ggml_fp16_t);
+            const auto* q8_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+            const bool use_q8_0 = (q8_cpu && q8_cpu->from_float &&
+                                   (ne0 % ggml_blck_size(GGML_TYPE_Q8_0) == 0));
+            const ggml_type dst_type = use_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            const size_t dst_row_bytes = ggml_row_size(dst_type, ne0);
+            const size_t dst_bytes = dst_row_bytes * static_cast<size_t>(ne1);
             if (l3_buf.capacity() < dst_bytes) {
                 l3_buf = AlignedHostBuffer(align_up_size(dst_bytes, kDirectIoBlockSize), false);
             }
             if (row_tmp.size() < static_cast<size_t>(ne0)) {
                 row_tmp.resize(static_cast<size_t>(ne0));
             }
-            auto* dst_f16 = reinterpret_cast<ggml_fp16_t*>(l3_buf.data());
+            uint8_t* dst_base = l3_buf.data();
             for (int64_t r = 0; r < ne1; ++r) {
                 traits->to_float(raw_ptr + static_cast<size_t>(r) * src_row_bytes, row_tmp.data(), ne0);
-                ggml_fp32_to_fp16_row(row_tmp.data(),
-                                      dst_f16 + static_cast<size_t>(r) * static_cast<size_t>(ne0), ne0);
+                if (use_q8_0) {
+                    q8_cpu->from_float(row_tmp.data(), dst_base + static_cast<size_t>(r) * dst_row_bytes, ne0);
+                } else {
+                    ggml_fp32_to_fp16_row(
+                        row_tmp.data(),
+                        reinterpret_cast<ggml_fp16_t*>(dst_base + static_cast<size_t>(r) * dst_row_bytes),
+                        ne0);
+                }
             }
-            ggml_tensor* t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne0, ne1);
+            ggml_tensor* t = ggml_new_tensor_2d(ctx, dst_type, ne0, ne1);
             t->data = l3_buf.data();
             return t;
         }
@@ -1215,6 +1226,8 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     allow_pinned_dma_         = config.pinned_dma;
     hybrid_prefill_threshold_ = config.hybrid_prefill_threshold;
     prefill_batch_size_       = std::max<size_t>(1, config.prefill_batch_size);
+    eval_batch_size_          = std::max<size_t>(prefill_batch_size_, config.eval_batch_size);
+    kv_checkpoints_           = config.kv_checkpoints;
     verbose_                  = config.verbose;
     expert_map_save_path_     = config.expert_map_save_path;
 
@@ -2354,7 +2367,7 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
             }
 
             // Decompress-Once into reusable L3 F16 scratchpad when B >= 64 and U >= 4
-            const bool decompress_l3 = (B >= 128 && U >= 32);
+            const bool decompress_l3 = (B >= 128 && U >= 8);
             ggml_tensor* w_gate = make_cpu_expert_weight(
                 ctx.get(), g_loc, re->gate, decompress_l3, moe_l3_gate_, moe_dequant_row_tmp_);
             ggml_tensor* w_up   = make_cpu_expert_weight(
@@ -3730,7 +3743,7 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer_batch(int layer_idx,
             ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
             if (!ctx) throw std::runtime_error("execute_qwen4exp_layer_batch(hybrid-cpu): ggml_init failed");
 
-            const bool decompress_l3 = (B >= 128 && U >= 32);
+            const bool decompress_l3 = (B >= 128 && U >= 8);
             ggml_tensor* w_gate = make_cpu_expert_weight(
                 ctx.get(), g_loc, re->gate, decompress_l3, moe_l3_gate_, moe_dequant_row_tmp_);
             ggml_tensor* w_up   = make_cpu_expert_weight(
