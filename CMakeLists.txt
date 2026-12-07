@@ -138,6 +138,11 @@ target_link_libraries(test_phase7_prefix_cache PRIVATE onion_gguf)
 target_compile_options(test_phase7_prefix_cache PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase7_prefix_cache COMMAND test_phase7_prefix_cache)
 
+add_executable(test_phase8_speculative tests/test_phase8_speculative.cpp)
+target_link_libraries(test_phase8_speculative PRIVATE onion_gguf)
+target_compile_options(test_phase8_speculative PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase8_speculative COMMAND test_phase8_speculative)
+
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)
