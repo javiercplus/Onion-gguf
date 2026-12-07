@@ -621,6 +621,109 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
     std::cout << "[PASS] Test 4: Reasoning (<think>) and Tool Calling (tools/tool_calls) verified.\n";
 }
 
+void test_multiturn_prefix_cache_and_zero_delay_stream(const std::string& model_path) {
+    // 1. Zero-delay token flushing in AssistantStreamParser
+    for (bool tools_active : {false, true}) {
+        onion_gguf::AssistantStreamParser parser(tools_active);
+        const auto ev1 = parser.feed("Hello");
+        CHECK(ev1.size() == 1);
+        CHECK(ev1[0].kind == onion_gguf::StreamDeltaEvent::Kind::Content);
+        CHECK(ev1[0].text == "Hello");
+
+        const auto ev2 = parser.feed(" world!");
+        CHECK(ev2.size() == 1);
+        CHECK(ev2[0].kind == onion_gguf::StreamDeltaEvent::Kind::Content);
+        CHECK(ev2[0].text == " world!");
+
+        CHECK(parser.finish().empty());
+    }
+
+    // 2. Multi-turn /v1/chat/completions KV prefix cache reuse + output parity
+    auto post_chat = [&](uint16_t port, const std::string& body) -> std::string {
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        return http_exchange(port, req);
+    };
+
+    const std::string turn1_body =
+        "{\"messages\":["
+        "{\"role\":\"system\",\"content\":\"You are helpful.\"},"
+        "{\"role\":\"user\",\"content\":\"Hi\"}"
+        "],\"max_tokens\":2,\"temperature\":0.0}";
+    const std::string turn2_body =
+        "{\"messages\":["
+        "{\"role\":\"system\",\"content\":\"You are helpful.\"},"
+        "{\"role\":\"user\",\"content\":\"Hi\"},"
+        "{\"role\":\"assistant\",\"content\":\"Hello!\"},"
+        "{\"role\":\"user\",\"content\":\"Next\"}"
+        "],\"max_tokens\":2,\"temperature\":0.0}";
+
+    std::string cached_turn2_resp;
+    {
+        onion_gguf::PipelineConfig pcfg;
+        pcfg.model_path = model_path;
+        pcfg.ctx_size = 512;
+        pcfg.use_gpu = false;
+        onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+        onion_gguf::GgufTokenizer tokenizer;
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.prefix_cache = true;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        const std::string r1 = post_chat(port, turn1_body);
+        CHECK(r1.find("200 OK") != std::string::npos);
+        CHECK(r1.find("\"cached_tokens\":0") != std::string::npos);
+
+        cached_turn2_resp = post_chat(port, turn2_body);
+        CHECK(cached_turn2_resp.find("200 OK") != std::string::npos);
+        CHECK(cached_turn2_resp.find("\"cached_tokens\":0") == std::string::npos);
+        CHECK(cached_turn2_resp.find("\"cached_tokens\":") != std::string::npos);
+
+        server.stop();
+    }
+
+    std::string uncached_turn2_resp;
+    {
+        onion_gguf::PipelineConfig pcfg;
+        pcfg.model_path = model_path;
+        pcfg.ctx_size = 512;
+        pcfg.use_gpu = false;
+        onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+        onion_gguf::GgufTokenizer tokenizer;
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.prefix_cache = false;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        uncached_turn2_resp = post_chat(port, turn2_body);
+        CHECK(uncached_turn2_resp.find("200 OK") != std::string::npos);
+        CHECK(uncached_turn2_resp.find("\"cached_tokens\":0") != std::string::npos);
+
+        server.stop();
+    }
+
+    auto extract_content = [](const std::string& resp) -> std::string {
+        const std::string key = "\"content\":\"";
+        const size_t p = resp.find(key);
+        CHECK(p != std::string::npos);
+        const size_t start = p + key.size();
+        const size_t end = resp.find("\"", start);
+        CHECK(end != std::string::npos);
+        return resp.substr(start, end - start);
+    };
+    CHECK(extract_content(cached_turn2_resp) == extract_content(uncached_turn2_resp));
+
+    std::cout << "[PASS] Test 5: Multi-turn KV prefix cache reuse, output parity, and zero-delay streaming verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -631,6 +734,7 @@ int main() {
     test_endpoints_and_streaming(tmp_path);
     test_cors_preflight_and_headers(tmp_path);
     test_reasoning_and_tool_calling(tmp_path);
+    test_multiturn_prefix_cache_and_zero_delay_stream(tmp_path);
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
