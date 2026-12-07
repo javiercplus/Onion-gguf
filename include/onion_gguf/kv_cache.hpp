@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace onion_gguf {
@@ -149,5 +150,38 @@ private:
     // Phase 7: Longest-common-prefix tracking for prompt KV cache reuse
     std::vector<int32_t> cached_tokens_;
 };
+
+/**
+ * Probes sequential read speed (MB/s) of `dir` using a temporary 4 MiB aligned
+ * file (O_DIRECT when supported, pread fallback on tmpfs/dev/shm). Returns 0.0
+ * if `dir` is inaccessible or has less than `min_free_bytes` available.
+ */
+[[nodiscard]] double probe_storage_read_mbps(
+    const std::string& dir,
+    size_t min_free_bytes = 64ULL * 1024ULL * 1024ULL);
+
+/**
+ * Computes a 64-bit FNV-1a hash over `model_key` and `tokens`.
+ */
+[[nodiscard]] uint64_t compute_kv_snapshot_hash(
+    std::span<const int32_t> tokens,
+    std::string_view model_key) noexcept;
+
+/**
+ * Atomically serializes `snap` to `<dir>/pinned_<model_hash>.kvsnap` with
+ * 4096-byte alignment and prefix-hash validation.
+ */
+bool save_kv_snapshot_file(const std::string& dir,
+                           const KvSnapshot& snap,
+                           std::string_view model_key,
+                           std::string* out_path = nullptr);
+
+/**
+ * Restores a persisted `KvSnapshot` via IoUringReader (io_uring + O_DIRECT with
+ * pread fallback) and validates magic, version, and prefix hash.
+ */
+bool load_kv_snapshot_file(const std::string& dir,
+                           std::string_view model_key,
+                           KvSnapshot& out_snap);
 
 }  // namespace onion_gguf
