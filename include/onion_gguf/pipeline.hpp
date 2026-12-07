@@ -88,6 +88,9 @@ struct PipelineConfig {
     BackendPreference backend = BackendPreference::Auto;
     bool flash_attn = true;
     bool pinned_dma = true;
+    size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
+    std::string expert_map_load_path;
+    std::string expert_map_save_path;
 };
 
 /**
@@ -147,6 +150,13 @@ public:
     [[nodiscard]] size_t expert_vram_bytes() const noexcept { return expert_vram_bytes_; }
     [[nodiscard]] size_t expert_ram_bytes() const noexcept { return expert_ram_bytes_; }
     [[nodiscard]] bool expert_ram_pinned() const noexcept { return expert_ram_pinned_; }
+    [[nodiscard]] size_t profiled_tokens() const noexcept { return profiled_tokens_; }
+    [[nodiscard]] size_t calibrated_tokens() const noexcept { return calibrated_tokens_; }
+    [[nodiscard]] bool expert_map_loaded() const noexcept { return expert_map_loaded_; }
+
+    // Re-populates ExpertTierCache VRAM/RAM slots in descending order of observed router activations.
+    bool promote_hot_experts();
+    void save_expert_map(const std::string& path) const;
 
 private:
     struct IoTask {
@@ -193,6 +203,16 @@ private:
     size_t expert_vram_bytes_ = 0;
     size_t expert_ram_bytes_ = 0;
     bool expert_ram_pinned_ = false;
+    size_t base_vram_bytes_ = 0;
+    size_t expert_vram_budget_ = 0;
+    size_t expert_ram_budget_ = 0;
+    size_t expert_cap_bytes_ = 0;
+    bool allow_pinned_dma_ = true;
+    std::string expert_map_save_path_;
+    std::vector<std::vector<uint64_t>> expert_freq_;
+    size_t profiled_tokens_ = 0;
+    size_t calibrated_tokens_ = 0;
+    bool expert_map_loaded_ = false;
 
     ggml_context_ptr resident_meta_ctx_;
     ggml_backend_buffer_ptr resident_buf_;

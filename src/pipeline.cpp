@@ -553,13 +553,35 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     }
 
     const size_t exp_cap_bytes = config.experts_preload_cap_mb * 1024ULL * 1024ULL;
+    base_vram_bytes_      = base_vram;
+    expert_vram_budget_   = exp_vram_budget;
+    expert_ram_budget_    = exp_ram_budget;
+    expert_cap_bytes_     = exp_cap_bytes;
+    allow_pinned_dma_     = config.pinned_dma;
+    expert_map_save_path_ = config.expert_map_save_path;
+
+    // Initialize router frequency matrix [layer][expert]
+    expert_freq_.resize(index_.layers().size());
+    for (size_t l = 0; l < index_.layers().size(); ++l) {
+        if (index_.layers()[l].moe.is_moe && index_.layers()[l].moe.n_experts > 0) {
+            expert_freq_[l].assign(static_cast<size_t>(index_.layers()[l].moe.n_experts), 0ULL);
+        }
+    }
+
+    std::vector<std::pair<int, int>> initial_priority;
+    if (!config.expert_map_load_path.empty()) {
+        initial_priority = ExpertTierCache::load_frequency_map(config.expert_map_load_path, calibrated_tokens_);
+        expert_map_loaded_ = !initial_priority.empty();
+    }
+
     expert_cache_ = ExpertTierCache(compute_backend_.get(),
                                     index_,
                                     reader_,
                                     exp_vram_budget,
                                     exp_ram_budget,
                                     exp_cap_bytes,
-                                    is_cuda_ && config.pinned_dma);
+                                    is_cuda_ && config.pinned_dma,
+                                    initial_priority);
 
     expert_total_count_ = expert_cache_.total_expert_count();
     expert_vram_count_  = expert_cache_.vram_expert_count();
@@ -971,6 +993,10 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
 
     for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
         const int eid = sel.expert_ids[k];
+        if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < expert_freq_.size() &&
+            eid >= 0 && static_cast<size_t>(eid) < expert_freq_[static_cast<size_t>(layer_idx)].size()) {
+            ++expert_freq_[static_cast<size_t>(layer_idx)][static_cast<size_t>(eid)];
+        }
         if (const auto* ve = expert_cache_.find_vram(layer_idx, eid)) {
             vram_hits[k] = ve;
             ++telemetry.expert_vram_hits;
@@ -1200,6 +1226,7 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
 
     compute_logits(hidden, out_logits);
     kv_cache_.record_token(token_id, pos);
+    ++profiled_tokens_;
     const auto wall_end = Clock::now();
 
     telemetry.wall_token_ms = elapsed_ms(wall_start, wall_end);
@@ -1217,6 +1244,80 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
         telemetry.moe_io_savings_pct =
             (static_cast<double>(telemetry.experts_skipped) / static_cast<double>(total_exps)) * 100.0;
     }
+}
+
+void DoubleBufferedPipeline::save_expert_map(const std::string& path) const {
+    std::vector<ExpertFreqEntry> entries;
+    for (size_t l = 0; l < expert_freq_.size(); ++l) {
+        for (size_t e = 0; e < expert_freq_[l].size(); ++e) {
+            entries.push_back(ExpertFreqEntry{static_cast<int>(l), static_cast<int>(e), expert_freq_[l][e]});
+        }
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const ExpertFreqEntry& a, const ExpertFreqEntry& b) {
+        if (a.count != b.count) return a.count > b.count;
+        if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
+        return a.expert_id < b.expert_id;
+    });
+    ExpertTierCache::save_frequency_map(
+        path, index_.hparams().arch, index_.hparams().n_layers, index_.hparams().n_experts,
+        profiled_tokens_, entries);
+}
+
+bool DoubleBufferedPipeline::promote_hot_experts() {
+    if (expert_total_count_ == 0 || profiled_tokens_ == 0 ||
+        (expert_vram_budget_ == 0 && expert_ram_budget_ == 0)) {
+        return false;
+    }
+
+    std::vector<ExpertFreqEntry> entries;
+    entries.reserve(expert_total_count_);
+    for (size_t l = 0; l < expert_freq_.size(); ++l) {
+        for (size_t e = 0; e < expert_freq_[l].size(); ++e) {
+            entries.push_back(ExpertFreqEntry{static_cast<int>(l), static_cast<int>(e), expert_freq_[l][e]});
+        }
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const ExpertFreqEntry& a, const ExpertFreqEntry& b) {
+        if (a.count != b.count) return a.count > b.count;
+        if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
+        return a.expert_id < b.expert_id;
+    });
+
+    std::vector<std::pair<int, int>> priority_order;
+    priority_order.reserve(entries.size());
+    for (const auto& entry : entries) {
+        priority_order.emplace_back(entry.layer_idx, entry.expert_id);
+    }
+
+    // Release old VRAM/RAM buffers BEFORE allocating ranked cache so peak memory never doubles
+    if (compute_backend_) {
+        ggml_backend_synchronize(compute_backend_.get());
+    }
+    expert_cache_ = ExpertTierCache();
+
+    expert_cache_ = ExpertTierCache(compute_backend_.get(),
+                                    index_,
+                                    reader_,
+                                    expert_vram_budget_,
+                                    expert_ram_budget_,
+                                    expert_cap_bytes_,
+                                    is_cuda_ && allow_pinned_dma_,
+                                    priority_order);
+
+    expert_vram_count_ = expert_cache_.vram_expert_count();
+    expert_ram_count_  = expert_cache_.ram_expert_count();
+    expert_vram_bytes_ = expert_cache_.vram_bytes();
+    expert_ram_bytes_  = expert_cache_.ram_bytes();
+    expert_ram_pinned_ = expert_cache_.ram_pinned();
+    total_vram_bytes_  = base_vram_bytes_ + vram_cache_.vram_bytes() + expert_cache_.vram_bytes();
+    calibrated_tokens_ = profiled_tokens_;
+
+    if (!expert_map_save_path_.empty()) {
+        ExpertTierCache::save_frequency_map(
+            expert_map_save_path_, index_.hparams().arch,
+            index_.hparams().n_layers, index_.hparams().n_experts,
+            calibrated_tokens_, entries);
+    }
+    return true;
 }
 
 }  // namespace onion_gguf

@@ -160,6 +160,9 @@ void print_usage(const char* argv0) {
               << "  --weights-tier <mode>    Non-expert layer tier: auto|vram|ram|disk (default: auto)\n"
               << "  --experts-preload <mode> MoE expert preload: auto|vram|ram|disk|none (default: auto)\n"
               << "  --experts-preload-cap <MB> Optional cap on total expert preload memory in MiB\n"
+              << "  --expert-profile-tokens <N> Calibrate hot experts over N tokens (default: 128; 0=off)\n"
+              << "  --expert-map-save <path> Save calibrated hot-expert frequency map (JSON)\n"
+              << "  --expert-map-load <path> Load pre-calibrated hot-expert map at startup\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
               << "  --kv-type <f16|q8_0|q4_0> KV cache quantization type (default: f16)\n"
               << "  --kv-offload <mode>      KV cache tier: auto|vram|ram|disk (default: auto)\n"
@@ -267,6 +270,12 @@ int main(int argc, char** argv) {
                 else throw std::invalid_argument("Unsupported --experts-preload: " + ep);
             } else if (arg == "--experts-preload-cap") {
                 cfg.experts_preload_cap_mb = std::stoull(next_arg("--experts-preload-cap"));
+            } else if (arg == "--expert-profile-tokens") {
+                cfg.expert_profile_tokens = std::stoull(next_arg("--expert-profile-tokens"));
+            } else if (arg == "--expert-map-save") {
+                cfg.expert_map_save_path = next_arg("--expert-map-save");
+            } else if (arg == "--expert-map-load") {
+                cfg.expert_map_load_path = next_arg("--expert-map-load");
             } else if (arg == "--ctx-size") {
                 cfg.ctx_size = std::stoull(next_arg("--ctx-size"));
             } else if (arg == "--kv-type") {
@@ -408,7 +417,11 @@ int main(int argc, char** argv) {
                       << (static_cast<double>(pipeline.expert_vram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
                       << pipeline.expert_ram_count() << (pipeline.expert_ram_pinned() ? " pinned RAM (" : " RAM (")
                       << (static_cast<double>(pipeline.expert_ram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
-                      << disk_exps << " Disk / " << pipeline.expert_total_count() << " total\n";
+                      << disk_exps << " Disk / " << pipeline.expert_total_count() << " total"
+                      << (pipeline.expert_map_loaded()
+                              ? (" [map loaded: " + std::to_string(pipeline.calibrated_tokens()) + " tok]")
+                              : std::string(""))
+                      << "\n";
         }
         std::cout << "KV Cache   : ctx=" << pipeline.ctx_size()
                   << ", type=" << ggml_type_name(cfg.kv_type)
@@ -492,6 +505,11 @@ int main(int argc, char** argv) {
                 sum_disk_misses += rep.expert_disk_misses;
                 ++steps_run;
             }
+            if (!pipeline.expert_map_loaded() && cfg.expert_profile_tokens > 0 &&
+                pipeline.expert_total_count() > 0 &&
+                (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
+                pipeline.promote_hot_experts();
+            }
             next_tok = sampler.sample(logits);
             if (!use_chat) {
                 std::cout << prompt;
@@ -516,7 +534,16 @@ int main(int argc, char** argv) {
                 sum_ram_hits    += rep.expert_ram_hits;
                 sum_disk_misses += rep.expert_disk_misses;
                 ++steps_run;
+                if (!pipeline.expert_map_loaded() && cfg.expert_profile_tokens > 0 &&
+                    pipeline.profiled_tokens() == cfg.expert_profile_tokens &&
+                    pipeline.expert_total_count() > 0 &&
+                    (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
+                    pipeline.promote_hot_experts();
+                }
                 next_tok = sampler.sample(logits);
+            }
+            if (!cfg.expert_map_save_path.empty() && pipeline.expert_total_count() > 0) {
+                pipeline.save_expert_map(cfg.expert_map_save_path);
             }
             std::cout << "\n";
         } else {
@@ -570,6 +597,10 @@ int main(int argc, char** argv) {
                               << "  Expert Tiers    : VRAM hits=" << sum_vram_hits << " (" << vp << "%)"
                               << " | RAM DMA hits=" << sum_ram_hits << " (" << rp << "%)"
                               << " | Disk I/O misses=" << sum_disk_misses << " (" << dp << "%)\n";
+                    if (pipeline.calibrated_tokens() > 0) {
+                        std::cout << "  Expert Profile  : calibrated on " << pipeline.calibrated_tokens()
+                                  << " tokens -> VRAM hit rate " << vp << "%\n";
+                    }
                 }
             }
         }

@@ -9,10 +9,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace onion_gguf {
+
+struct ExpertFreqEntry {
+    int layer_idx = 0;
+    int expert_id = 0;
+    uint64_t count = 0;
+};
 
 /**
  * 3-tier MoE expert preload cache:
@@ -43,8 +51,18 @@ public:
                     size_t vram_budget_bytes,
                     size_t ram_budget_bytes,
                     size_t total_cap_bytes,
-                    bool pin_ram_cuda);
+                    bool pin_ram_cuda,
+                    const std::vector<std::pair<int, int>>& priority_order = {});
     ~ExpertTierCache() = default;
+
+    static void save_frequency_map(const std::string& path,
+                                   const std::string& arch,
+                                   int n_layers,
+                                   int n_experts,
+                                   size_t calibrated_tokens,
+                                   const std::vector<ExpertFreqEntry>& entries);
+    static std::vector<std::pair<int, int>> load_frequency_map(const std::string& path,
+                                                               size_t& out_calibrated_tokens);
 
     ExpertTierCache(const ExpertTierCache&) = delete;
     ExpertTierCache& operator=(const ExpertTierCache&) = delete;

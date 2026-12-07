@@ -2,9 +2,13 @@
 #include "onion_gguf/raii.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace onion_gguf {
 
@@ -27,7 +31,8 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                                  size_t vram_budget_bytes,
                                  size_t ram_budget_bytes,
                                  size_t total_cap_bytes,
-                                 bool pin_ram_cuda) {
+                                 bool pin_ram_cuda,
+                                 const std::vector<std::pair<int, int>>& priority_order) {
     const auto& layers = index.layers();
     for (const auto& layer : layers) {
         if (layer.moe.is_moe && layer.moe.n_experts > 0) {
@@ -51,8 +56,11 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
     size_t planned_ram = 0;
     size_t max_slice_io = kDirectIoBlockSize;
 
-    // Pass 1: Greedily assign experts to Tier 1 (VRAM), then Tier 2 (Pinned RAM)
-    for (const auto& layer : layers) {
+    // Precompute per-layer expert footprints
+    std::vector<size_t> layer_exp_vram(layers.size(), 0);
+    std::vector<size_t> layer_exp_ram(layers.size(), 0);
+    for (size_t l = 0; l < layers.size(); ++l) {
+        const auto& layer = layers[l];
         if (!layer.moe.is_moe || layer.moe.n_experts <= 0) {
             continue;
         }
@@ -61,34 +69,60 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
         const size_t up_sz   = layer.moe.up_exps.raw_size / n_exp;
         const size_t down_sz = layer.moe.down_exps.raw_size / n_exp;
 
-        const size_t exp_vram =
+        layer_exp_vram[l] =
             padded_tensor_vram_bytes(layer.moe.gate_exps.type, layer.moe.gate_exps.ne[0], gate_sz, align) +
             padded_tensor_vram_bytes(layer.moe.up_exps.type, layer.moe.up_exps.ne[0], up_sz, align) +
             padded_tensor_vram_bytes(layer.moe.down_exps.type, layer.moe.down_exps.ne[0], down_sz, align);
-        const size_t exp_ram =
+        layer_exp_ram[l] =
             align_up_size(gate_sz, 64) +
             align_up_size(up_sz, 64) +
             align_up_size(down_sz, 64);
 
         const size_t max_one = std::max({gate_sz, up_sz, down_sz});
         max_slice_io = std::max(max_slice_io, align_up_size(max_one + kDirectIoBlockSize, kDirectIoBlockSize));
+    }
 
+    // Build ordered candidate list: priority_order first, then remaining experts sequentially
+    std::vector<std::pair<int, int>> ordered;
+    ordered.reserve(total_experts_);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(total_experts_);
+
+    for (const auto& [l, e] : priority_order) {
+        if (l < 0 || static_cast<size_t>(l) >= layers.size()) continue;
+        const auto& layer = layers[static_cast<size_t>(l)];
+        if (!layer.moe.is_moe || e < 0 || e >= layer.moe.n_experts) continue;
+        const uint64_t key = make_key(l, e);
+        if (seen.insert(key).second) {
+            ordered.emplace_back(l, e);
+        }
+    }
+    for (const auto& layer : layers) {
+        if (!layer.moe.is_moe || layer.moe.n_experts <= 0) continue;
         for (int e = 0; e < layer.moe.n_experts; ++e) {
-            if (planned_vram + exp_vram <= eff_vram_budget) {
-                vram_plan.push_back(ExpertRef{layer.layer_idx, e, exp_vram, exp_ram});
-                planned_vram += exp_vram;
-            } else {
-                const size_t eff_ram_budget =
-                    (total_cap_bytes > 0)
-                        ? std::min<size_t>(ram_budget_bytes,
-                                           total_cap_bytes > planned_vram ? (total_cap_bytes - planned_vram) : 0U)
-                        : ram_budget_bytes;
-                if (planned_ram + exp_ram <= eff_ram_budget) {
-                    ram_plan.push_back(ExpertRef{layer.layer_idx, e, exp_vram, exp_ram});
-                    planned_ram += exp_ram;
-                } else {
-                    break;  // Remaining experts in this layer (and larger ones) stay on disk
-                }
+            const uint64_t key = make_key(layer.layer_idx, e);
+            if (seen.insert(key).second) {
+                ordered.emplace_back(layer.layer_idx, e);
+            }
+        }
+    }
+
+    // Pass 1: Greedily assign ordered experts to Tier 1 (VRAM), then Tier 2 (Pinned RAM)
+    for (const auto& [l, e] : ordered) {
+        const size_t exp_vram = layer_exp_vram[static_cast<size_t>(l)];
+        const size_t exp_ram  = layer_exp_ram[static_cast<size_t>(l)];
+        if (planned_vram + exp_vram <= eff_vram_budget) {
+            vram_plan.push_back(ExpertRef{l, e, exp_vram, exp_ram});
+            planned_vram += exp_vram;
+        } else {
+            const size_t eff_ram_budget =
+                (total_cap_bytes > 0)
+                    ? std::min<size_t>(ram_budget_bytes,
+                                       total_cap_bytes > planned_vram ? (total_cap_bytes - planned_vram) : 0U)
+                    : ram_budget_bytes;
+            if (planned_ram + exp_ram <= eff_ram_budget) {
+                ram_plan.push_back(ExpertRef{l, e, exp_vram, exp_ram});
+                planned_ram += exp_ram;
             }
         }
     }
@@ -233,6 +267,98 @@ const ExpertTierCache::VramExpert* ExpertTierCache::find_vram(int layer_idx, int
 const ExpertTierCache::RamExpert* ExpertTierCache::find_ram(int layer_idx, int expert_id) const noexcept {
     auto it = ram_map_.find(make_key(layer_idx, expert_id));
     return (it == ram_map_.end()) ? nullptr : &it->second;
+}
+
+void ExpertTierCache::save_frequency_map(const std::string& path,
+                                         const std::string& arch,
+                                         int n_layers,
+                                         int n_experts,
+                                         size_t calibrated_tokens,
+                                         const std::vector<ExpertFreqEntry>& entries) {
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("ExpertTierCache::save_frequency_map: failed to open " + path);
+    }
+    out << "{\n"
+        << "  \"arch\": \"" << arch << "\",\n"
+        << "  \"n_layers\": " << n_layers << ",\n"
+        << "  \"n_experts\": " << n_experts << ",\n"
+        << "  \"calibrated_tokens\": " << calibrated_tokens << ",\n"
+        << "  \"frequencies\": [\n";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        out << "    [" << e.layer_idx << ", " << e.expert_id << ", " << e.count << "]"
+            << (i + 1 < entries.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n}\n";
+    if (!out.good()) {
+        throw std::runtime_error("ExpertTierCache::save_frequency_map: write error on " + path);
+    }
+}
+
+std::vector<std::pair<int, int>> ExpertTierCache::load_frequency_map(const std::string& path,
+                                                                     size_t& out_calibrated_tokens) {
+    std::ifstream in(path);
+    if (!in) {
+        throw std::runtime_error("ExpertTierCache::load_frequency_map: failed to open " + path);
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+
+    out_calibrated_tokens = 0;
+    if (const size_t pos = text.find("\"calibrated_tokens\""); pos != std::string::npos) {
+        const size_t colon = text.find(':', pos);
+        if (colon != std::string::npos) {
+            size_t p = colon + 1;
+            while (p < text.size() && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+            out_calibrated_tokens = static_cast<size_t>(std::strtoull(text.c_str() + p, nullptr, 10));
+        }
+    }
+
+    std::vector<ExpertFreqEntry> parsed;
+    const size_t fpos = text.find("\"frequencies\"");
+    if (fpos != std::string::npos) {
+        size_t p = text.find('[', fpos);
+        if (p != std::string::npos) {
+            ++p;  // enter outer array
+            while (p < text.size()) {
+                while (p < text.size() && text[p] != '[' && text[p] != ']') ++p;
+                if (p >= text.size() || text[p] == ']') break;
+                ++p;  // enter [layer, expert, count]
+                char* end1 = nullptr;
+                long l = std::strtol(text.c_str() + p, &end1, 10);
+                if (!end1) break;
+                p = static_cast<size_t>(end1 - text.c_str());
+                while (p < text.size() && (text[p] == ',' || std::isspace(static_cast<unsigned char>(text[p])))) ++p;
+                char* end2 = nullptr;
+                long e = std::strtol(text.c_str() + p, &end2, 10);
+                if (!end2) break;
+                p = static_cast<size_t>(end2 - text.c_str());
+                while (p < text.size() && (text[p] == ',' || std::isspace(static_cast<unsigned char>(text[p])))) ++p;
+                char* end3 = nullptr;
+                unsigned long long c = std::strtoull(text.c_str() + p, &end3, 10);
+                if (!end3) break;
+                p = static_cast<size_t>(end3 - text.c_str());
+                while (p < text.size() && text[p] != ']') ++p;
+                if (p < text.size()) ++p;
+                parsed.push_back(ExpertFreqEntry{static_cast<int>(l), static_cast<int>(e), static_cast<uint64_t>(c)});
+            }
+        }
+    }
+
+    std::stable_sort(parsed.begin(), parsed.end(), [](const ExpertFreqEntry& a, const ExpertFreqEntry& b) {
+        if (a.count != b.count) return a.count > b.count;
+        if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
+        return a.expert_id < b.expert_id;
+    });
+
+    std::vector<std::pair<int, int>> order;
+    order.reserve(parsed.size());
+    for (const auto& entry : parsed) {
+        order.emplace_back(entry.layer_idx, entry.expert_id);
+    }
+    return order;
 }
 
 }  // namespace onion_gguf
