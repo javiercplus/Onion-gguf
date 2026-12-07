@@ -15,7 +15,17 @@ Zero-copy C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`)
 - **`F16`/`Q8_0` KV Cache + Prefix Reuse & Disk Offload:** Supports GQA, NEOX RoPE (`ggml_rope_ext`), Longest-Common-Prefix (LCP) KV caching, and optional `--kv-offload-disk`.
 - **Zero-Dependency OpenAI Server:** Built-in HTTP/1.1 + SSE server (`onion-gguf-server`) with full CORS preflight and pure C++20 GGUF BPE tokenization.
 
-## Benchmarks (`AMD Radeon RX 580`, `Qwen2.5-Coder-3B-Instruct-Q4_K_M`, `Vulkan0`, `io_uring O_DIRECT=ON`)
+## Benchmarks
+
+### `NVIDIA Quadro T2000 (4 GB VRAM, sm_75)` — `Qwen3-30B-A3B-Q4_K_M` (18 GB MoE, `93.75%` I/O savings, `io_uring O_DIRECT=ON`)
+
+| Configuration (`--vram-budget 3200`, `ctx=8192 q8_0` Disk KV) | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
+| :--- | :--- | :--- | :--- | :--- |
+| **Vulkan0 + HDD (`/dev/sda1`)** | `12033.289 ms` | `833.292 ms` | `650.846 ms` | **0.073 tok/s** |
+| **CUDA0 (`PinnedDMA=ON`) + HDD** | `14172.437 ms` | `8.714 ms` | `193.373 ms` | **0.069 tok/s** |
+| **CUDA0 (`PinnedDMA=ON`) + NVMe** | `1023.359 ms` | `3.876 ms` | `170.435 ms` | **0.810 tok/s** |
+
+### `AMD Radeon RX 580` — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`Vulkan0`, `io_uring O_DIRECT=ON`)
 
 | Configuration | Pinned Layers | KV Cache | VRAM Usage | Latency / tok | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |
