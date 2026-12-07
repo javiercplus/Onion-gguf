@@ -56,6 +56,14 @@ void write_synthetic_qwen4exp_gguf(const std::string& path) {
     constexpr int top_k           = 2;
     constexpr int exp_ff          = 32;
 
+    // PLE (Per-Layer n-gram Embedding) dims on blk.1
+    constexpr int ple_ngram       = 3;   // bigrams + trigrams -> 2 grams
+    constexpr int ple_per_gram    = 2;   // 2 heads/gram -> 4 total PLE heads
+    constexpr int ple_n_heads     = (ple_ngram - 1) * ple_per_gram;  // 4
+    constexpr int ple_head_dim    = 16;  // 4 * 16 = 64 == n_embd
+    constexpr int ple_conv_k      = 4;
+    constexpr int ple_table_rows  = 256;
+
     std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(gguf_init_empty(), &gguf_free);
     assert(gctx != nullptr);
 
@@ -85,7 +93,22 @@ void write_synthetic_qwen4exp_gguf(const std::string& path) {
     gguf_set_val_u32(gctx.get(), "qwen4exp.context_length", 128);
 
     const bool rec_flags[n_total_layers] = {true, true, true, false, false};
-    gguf_set_arr_data(gctx.get(), "qwen4exp.recurrent_layers", GGUF_TYPE_BOOL, rec_flags, n_total_layers);
+    gguf_set_arr_data(gctx.get(), "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, rec_flags, n_total_layers);
+
+    // PLE metadata on blk.1
+    gguf_set_val_u32(gctx.get(), "qwen4exp.ple.ngram_size", ple_ngram);
+    gguf_set_val_u32(gctx.get(), "qwen4exp.ple.heads_per_ngram", ple_per_gram);
+    gguf_set_val_u32(gctx.get(), "qwen4exp.ple.conv_kernel", ple_conv_k);
+    gguf_set_val_u32(gctx.get(), "qwen4exp.ple.eos_token_id", 0);
+    gguf_set_val_u32(gctx.get(), "qwen4exp.embedding_length_per_layer_input", ple_head_dim);
+    const uint32_t ple_layers[1] = {1};
+    gguf_set_arr_data(gctx.get(), "qwen4exp.ple.layers", GGUF_TYPE_UINT32, ple_layers, 1);
+    const uint64_t ple_mults[ple_ngram] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+    gguf_set_arr_data(gctx.get(), "qwen4exp.ple.layer_multipliers", GGUF_TYPE_UINT64, ple_mults, ple_ngram);
+    const uint64_t ple_offsets[ple_n_heads] = {0, 64, 128, 192};
+    const uint64_t ple_vocabs[ple_n_heads]  = {64, 64, 64, 64};
+    gguf_set_arr_data(gctx.get(), "qwen4exp.ple.head_offsets", GGUF_TYPE_UINT64, ple_offsets, ple_n_heads);
+    gguf_set_arr_data(gctx.get(), "qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_UINT64, ple_vocabs, ple_n_heads);
 
     constexpr size_t mem_size = 32ULL * 1024ULL * 1024ULL;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> wctx(
@@ -128,12 +151,13 @@ void write_synthetic_qwen4exp_gguf(const std::string& path) {
         gguf_add_tensor(gctx.get(), t);
     };
 
-    // Non-block resident tensors
+    // Non-block resident tensors + auxiliary PLE table (kept off VRAM/RAM, read on-demand via io_uring)
     add_2d("token_embd.weight", n_embd, n_vocab);
     add_2d("output.weight", n_embd, n_vocab);
     add_1d("output_hc_norm.weight", hc_width, 1.0f, true);
     add_2d("output_hc_down.weight", hc_width, hc_low_rank);
     add_2d("output_hc_up.weight", hc_low_rank, hc_width);
+    add_2d("per_layer_token_embd.weight", ple_head_dim, ple_table_rows);
 
     for (int l = 0; l < n_active_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -162,6 +186,16 @@ void write_synthetic_qwen4exp_gguf(const std::string& path) {
             add_1d(p + "attn_q_norm.weight", head_dim, 1.0f, true);
             add_1d(p + "attn_k_norm.weight", head_dim, 1.0f, true);
             add_2d(p + "attn_output.weight", n_head * head_dim, n_embd);
+        }
+
+        if (l == 1) {
+            // Per-Layer n-gram Embedding (PLE) tensors on blk.1
+            add_2d(p + "ple_key.weight", ple_n_heads * ple_head_dim, hc_width);
+            add_2d(p + "ple_value.weight", ple_n_heads * ple_head_dim, n_embd);
+            add_1d(p + "ple_norm_key.weight", hc_width, 1.0f, true);
+            add_1d(p + "ple_norm_query.weight", hc_width, 1.0f, true);
+            add_1d(p + "ple_norm_conv.weight", hc_width, 1.0f, true);
+            add_2d(p + "ple_conv1d.weight", ple_conv_k, hc_width);
         }
 
         // MoE router + packed experts + shared expert
@@ -260,12 +294,15 @@ int main() {
         assert(hp.ssm_time_step_rank == 4);
         assert(hp.ssm_inner_size == 64);
         assert(idx.layers().size() == 5);
-        assert(idx.layers()[0].is_recurrent && !idx.layers()[0].is_nextn);
-        assert(idx.layers()[1].is_recurrent && !idx.layers()[1].is_nextn);
-        assert(idx.layers()[2].is_recurrent && !idx.layers()[2].is_nextn);
-        assert(!idx.layers()[3].is_recurrent && !idx.layers()[3].is_nextn);
+        assert(idx.layers()[0].is_recurrent && !idx.layers()[0].is_nextn && !idx.layers()[0].is_ple);
+        assert(idx.layers()[1].is_recurrent && !idx.layers()[1].is_nextn && idx.layers()[1].is_ple);
+        assert(idx.layers()[2].is_recurrent && !idx.layers()[2].is_nextn && !idx.layers()[2].is_ple);
+        assert(!idx.layers()[3].is_recurrent && !idx.layers()[3].is_nextn && !idx.layers()[3].is_ple);
         assert(idx.layers()[4].is_nextn);
-        std::cout << "[PASS] qwen4exp GGUF metadata & hybrid layer parsing verified\n";
+        assert(hp.has_ple());
+        assert(hp.ple_n_heads() == 4);
+        assert(idx.find_auxiliary_tensor("per_layer_token_embd.weight") != nullptr);
+        std::cout << "[PASS] qwen4exp GGUF metadata, PLE table indexing & hybrid layer parsing verified\n";
     }
 
     // 2. CPU forward pass + recurrent state reset + FD leak audit
