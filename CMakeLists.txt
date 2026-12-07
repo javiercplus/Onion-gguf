@@ -156,6 +156,11 @@ target_link_libraries(test_phase10_gpt_oss PRIVATE onion_gguf)
 target_compile_options(test_phase10_gpt_oss PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase10_gpt_oss COMMAND test_phase10_gpt_oss)
 
+add_executable(test_phase11_ling_granite tests/test_phase11_ling_granite.cpp)
+target_link_libraries(test_phase11_ling_granite PRIVATE onion_gguf)
+target_compile_options(test_phase11_ling_granite PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase11_ling_granite COMMAND test_phase11_ling_granite)
+
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)

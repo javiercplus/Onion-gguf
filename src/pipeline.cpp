@@ -1109,7 +1109,7 @@ void DoubleBufferedPipeline::execute_dense_layer(int layer_idx,
     if (use_mamba2) {
         const int32_t seq_id = 0;
         ggml_backend_tensor_set(ids_t, &seq_id, 0, sizeof(seq_id));
-    } else {
+    } else if (pos_t != nullptr && pos_t->buffer != nullptr) {
         ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
     }
     if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
@@ -1218,7 +1218,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         if (use_mamba2) {
             const int32_t seq_id = 0;
             ggml_backend_tensor_set(ids_t, &seq_id, 0, sizeof(seq_id));
-        } else {
+        } else if (pos_t != nullptr && pos_t->buffer != nullptr) {
             ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
         }
         if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
@@ -1511,7 +1511,9 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
             throw std::runtime_error("execute_moe_layer_batch(attn): ggml_gallocr_alloc_graph failed");
         }
         ggml_backend_tensor_set(x, hiddens[b].data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-        ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
+        if (pos_t->buffer != nullptr) {
+            ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
+        }
         if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("execute_moe_layer_batch(attn): ggml_backend_graph_compute failed");
         }
