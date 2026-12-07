@@ -12,6 +12,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace onion_gguf {
@@ -29,6 +30,9 @@ struct ParsedAssistantOutput {
  */
 [[nodiscard]] ParsedAssistantOutput parse_assistant_output(std::string_view raw,
                                                            bool tools_active = false);
+[[nodiscard]] ParsedAssistantOutput parse_assistant_output(
+    std::string_view raw,
+    const std::vector<std::string>& allowed_tools);
 
 struct StreamDeltaEvent {
     enum class Kind {
@@ -50,6 +54,7 @@ class AssistantStreamParser {
 public:
     explicit AssistantStreamParser(bool tools_active = false) noexcept
         : tools_active_(tools_active) {}
+    explicit AssistantStreamParser(std::vector<std::string> allowed_tools);
 
     std::vector<StreamDeltaEvent> feed(std::string_view chunk);
     std::vector<StreamDeltaEvent> finish();
@@ -57,8 +62,11 @@ public:
     [[nodiscard]] bool has_tool_calls() const noexcept { return tool_call_count_ > 0; }
 
 private:
+    [[nodiscard]] bool is_allowed_tool_name(std::string_view name) const;
+
     enum class Mode { Content, Reasoning, ToolCall };
     bool tools_active_ = false;
+    std::unordered_set<std::string> allowed_tools_;
     Mode mode_ = Mode::Content;
     std::string buf_;
     int tool_call_count_ = 0;
@@ -130,6 +138,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::mutex inference_mtx_;
+    std::vector<int32_t> cached_prompt_tokens_;
     std::jthread accept_thread_;
 };
 

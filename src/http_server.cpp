@@ -433,6 +433,25 @@ size_t find_balanced_json_end(std::string_view s) noexcept {
 
 }  // namespace
 
+AssistantStreamParser::AssistantStreamParser(std::vector<std::string> allowed_tools)
+    : tools_active_(!allowed_tools.empty()) {
+    for (auto& name : allowed_tools) {
+        if (!name.empty()) {
+            allowed_tools_.insert(std::move(name));
+        }
+    }
+}
+
+bool AssistantStreamParser::is_allowed_tool_name(std::string_view name) const {
+    if (name.empty() || to_lower_ascii(name) == "none") {
+        return false;
+    }
+    if (allowed_tools_.empty()) {
+        return true;
+    }
+    return allowed_tools_.find(std::string(name)) != allowed_tools_.end();
+}
+
 std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk) {
     constexpr std::string_view kThinkOpen = "<think>";
     constexpr std::string_view kThinkClose = "</think>";
@@ -521,12 +540,14 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 buf_.erase(0, end_idx + 1);
                 ToolCall tc;
                 if (try_parse_tool_call(json_str, tc)) {
-                    if (to_lower_ascii(tc.name) != "none") {
+                    if (is_allowed_tool_name(tc.name)) {
                         StreamDeltaEvent ev;
                         ev.kind = StreamDeltaEvent::Kind::ToolCall;
                         ev.tool_index = tool_call_count_++;
                         ev.tool_call = std::move(tc);
                         events.push_back(std::move(ev));
+                    } else if (to_lower_ascii(tc.name) != "none") {
+                        emit_text(StreamDeltaEvent::Kind::Content, json_str);
                     }
                     trim_next_content_ws_ = true;
                 } else {
@@ -580,12 +601,14 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 buf_.erase(0, close_pos + kFence.size());
                 ToolCall tc;
                 if (try_parse_tool_call(inner, tc)) {
-                    if (to_lower_ascii(tc.name) != "none") {
+                    if (is_allowed_tool_name(tc.name)) {
                         StreamDeltaEvent ev;
                         ev.kind = StreamDeltaEvent::Kind::ToolCall;
                         ev.tool_index = tool_call_count_++;
                         ev.tool_call = std::move(tc);
                         events.push_back(std::move(ev));
+                    } else if (to_lower_ascii(tc.name) != "none") {
+                        emit_text(StreamDeltaEvent::Kind::Content, full_block);
                     }
                     trim_next_content_ws_ = true;
                 } else {
@@ -626,11 +649,16 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
 
             ToolCall tc;
             if (try_parse_tool_call(inner, tc)) {
-                StreamDeltaEvent ev;
-                ev.kind = StreamDeltaEvent::Kind::ToolCall;
-                ev.tool_index = tool_call_count_++;
-                ev.tool_call = std::move(tc);
-                events.push_back(std::move(ev));
+                if (is_allowed_tool_name(tc.name)) {
+                    StreamDeltaEvent ev;
+                    ev.kind = StreamDeltaEvent::Kind::ToolCall;
+                    ev.tool_index = tool_call_count_++;
+                    ev.tool_call = std::move(tc);
+                    events.push_back(std::move(ev));
+                } else if (to_lower_ascii(tc.name) != "none") {
+                    emit_text(StreamDeltaEvent::Kind::Content,
+                              std::string(kToolOpen) + inner + std::string(kToolClose));
+                }
             } else {
                 emit_text(StreamDeltaEvent::Kind::Content,
                           std::string(kToolOpen) + inner + std::string(kToolClose));
@@ -654,11 +682,18 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
     } else if (mode_ == Mode::ToolCall) {
         ToolCall tc;
         if (try_parse_tool_call(buf_, tc)) {
-            StreamDeltaEvent ev;
-            ev.kind = StreamDeltaEvent::Kind::ToolCall;
-            ev.tool_index = tool_call_count_++;
-            ev.tool_call = std::move(tc);
-            events.push_back(std::move(ev));
+            if (is_allowed_tool_name(tc.name)) {
+                StreamDeltaEvent ev;
+                ev.kind = StreamDeltaEvent::Kind::ToolCall;
+                ev.tool_index = tool_call_count_++;
+                ev.tool_call = std::move(tc);
+                events.push_back(std::move(ev));
+            } else if (to_lower_ascii(tc.name) != "none") {
+                StreamDeltaEvent ev;
+                ev.kind = StreamDeltaEvent::Kind::Content;
+                ev.text = "<tool_call>" + buf_;
+                events.push_back(std::move(ev));
+            }
         } else {
             StreamDeltaEvent ev;
             ev.kind = StreamDeltaEvent::Kind::Content;
@@ -675,11 +710,13 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
     return events;
 }
 
-ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool tools_active) {
+namespace {
+
+ParsedAssistantOutput parse_assistant_output_impl(std::string_view raw,
+                                                AssistantStreamParser& parser) {
     ParsedAssistantOutput out;
     out.has_reasoning = (raw.find("<think>") != std::string_view::npos);
 
-    AssistantStreamParser parser(tools_active);
     auto evs = parser.feed(raw);
     auto tail = parser.finish();
     evs.insert(evs.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
@@ -698,28 +735,23 @@ ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool tools_ac
         }
     }
 
-    if (tools_active && out.tool_calls.empty()) {
-        std::string candidate = trim_ascii(out.content);
-        if (candidate.starts_with("```")) {
-            const size_t first_nl = candidate.find('\n');
-            const size_t last_fence = candidate.rfind("```");
-            if (first_nl != std::string::npos && last_fence != std::string::npos && last_fence > first_nl) {
-                candidate = trim_ascii(candidate.substr(first_nl + 1, last_fence - first_nl - 1));
-            }
-        }
-        if (candidate.starts_with("{") && candidate.ends_with("}")) {
-            ToolCall tc;
-            if (try_parse_tool_call(candidate, tc)) {
-                out.tool_calls.push_back(std::move(tc));
-                out.content.clear();
-            }
-        }
-    }
-
     if (out.has_reasoning || !out.tool_calls.empty()) {
         out.content = trim_ascii(out.content);
     }
     return out;
+}
+
+}  // namespace
+
+ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool tools_active) {
+    AssistantStreamParser parser(tools_active);
+    return parse_assistant_output_impl(raw, parser);
+}
+
+ParsedAssistantOutput parse_assistant_output(std::string_view raw,
+                                             const std::vector<std::string>& allowed_tools) {
+    AssistantStreamParser parser(allowed_tools);
+    return parse_assistant_output_impl(raw, parser);
 }
 
 HttpServer::HttpServer(ServerConfig cfg, DoubleBufferedPipeline& pipeline, const GgufTokenizer& tokenizer)
@@ -1152,6 +1184,15 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     }
 
     const bool tools_active = !tools.empty() && tool_choice != "none";
+    std::vector<std::string> allowed_tool_names;
+    if (tools_active) {
+        allowed_tool_names.reserve(tools.size());
+        for (const auto& t : tools) {
+            if (!t.name.empty()) {
+                allowed_tool_names.push_back(t.name);
+            }
+        }
+    }
     const ChatTemplateFamily active_tmpl =
         (cfg_.chat_template == ChatTemplateFamily::Auto)
             ? detect_chat_template(tokenizer_.chat_template(), pipeline_.index().hparams().arch)
@@ -1235,13 +1276,26 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::lock_guard<std::mutex> lock(inference_mtx_);
     size_t cached_prefix = 0;
     if (cfg_.prefix_cache) {
-        cached_prefix = pipeline_.match_kv_prefix(prompt_ids);
+        const size_t limit = std::min(cached_prompt_tokens_.size(), prompt_ids.size());
+        size_t common_prefix_len = 0;
+        while (common_prefix_len < limit &&
+               cached_prompt_tokens_[common_prefix_len] == prompt_ids[common_prefix_len]) {
+            ++common_prefix_len;
+        }
+        if (common_prefix_len >= prompt_ids.size() && !prompt_ids.empty()) {
+            common_prefix_len = prompt_ids.size() - 1;
+        }
+        cached_prefix = std::min(common_prefix_len, pipeline_.match_kv_prefix(prompt_ids));
         if (cached_prefix > 0) {
             pipeline_.truncate_kv_cache(cached_prefix);
         } else {
             pipeline_.reset_kv_cache();
         }
+        cached_prompt_tokens_.assign(
+            prompt_ids.begin(),
+            prompt_ids.begin() + static_cast<std::ptrdiff_t>(cached_prefix));
     } else {
+        cached_prompt_tokens_.clear();
         pipeline_.reset_kv_cache();
     }
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
@@ -1286,6 +1340,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             break;
         }
         pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+        if (cfg_.prefix_cache) {
+            cached_prompt_tokens_.push_back(prompt_ids[i]);
+        }
     }
 
     Sampler sampler(samp_cfg);
@@ -1294,7 +1351,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
-    AssistantStreamParser stream_parser(tools_active);
+    AssistantStreamParser stream_parser(allowed_tool_names);
 
     auto emit_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) -> bool {
         for (const auto& ev : evs) {
@@ -1363,6 +1420,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
 
         if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
+            if (cfg_.prefix_cache) {
+                cached_prompt_tokens_.push_back(next_tok);
+            }
             if (use_gpu_greedy) {
                 next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
                 sampler.accept(next_tok);
@@ -1386,7 +1446,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         return;
     }
 
-    const ParsedAssistantOutput parsed = parse_assistant_output(generated_text, tools_active);
+    const ParsedAssistantOutput parsed = parse_assistant_output(generated_text, allowed_tool_names);
     if (!parsed.tool_calls.empty()) {
         finish_reason = "tool_calls";
     }
@@ -1510,13 +1570,26 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     std::lock_guard<std::mutex> lock(inference_mtx_);
     size_t cached_prefix = 0;
     if (cfg_.prefix_cache) {
-        cached_prefix = pipeline_.match_kv_prefix(prompt_ids);
+        const size_t limit = std::min(cached_prompt_tokens_.size(), prompt_ids.size());
+        size_t common_prefix_len = 0;
+        while (common_prefix_len < limit &&
+               cached_prompt_tokens_[common_prefix_len] == prompt_ids[common_prefix_len]) {
+            ++common_prefix_len;
+        }
+        if (common_prefix_len >= prompt_ids.size() && !prompt_ids.empty()) {
+            common_prefix_len = prompt_ids.size() - 1;
+        }
+        cached_prefix = std::min(common_prefix_len, pipeline_.match_kv_prefix(prompt_ids));
         if (cached_prefix > 0) {
             pipeline_.truncate_kv_cache(cached_prefix);
         } else {
             pipeline_.reset_kv_cache();
         }
+        cached_prompt_tokens_.assign(
+            prompt_ids.begin(),
+            prompt_ids.begin() + static_cast<std::ptrdiff_t>(cached_prefix));
     } else {
+        cached_prompt_tokens_.clear();
         pipeline_.reset_kv_cache();
     }
     const size_t eval_tokens = prompt_ids.size() - cached_prefix;
@@ -1543,6 +1616,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             break;
         }
         pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+        if (cfg_.prefix_cache) {
+            cached_prompt_tokens_.push_back(prompt_ids[i]);
+        }
     }
 
     Sampler sampler(samp_cfg);
@@ -1590,6 +1666,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             if (!client_alive) break;
         }
         if (step + 1 < gen_limit && pos < static_cast<int32_t>(pipeline_.ctx_size())) {
+            if (cfg_.prefix_cache) {
+                cached_prompt_tokens_.push_back(next_tok);
+            }
             if (use_gpu_greedy) {
                 next_tok = pipeline_.run_static_decode_greedy(next_tok, pos++, &rep);
                 sampler.accept(next_tok);

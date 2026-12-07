@@ -618,6 +618,52 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
         CHECK(content == "```cpp\nint main() { return 0; }\n```");
     }
 
+    // 10. Whitelist validation: undeclared tool names ("write_program") must not emit tool_calls
+    {
+        const std::vector<std::string> allowed = {"get_weather"};
+
+        const auto undeclared_xml = onion_gguf::parse_assistant_output(
+            "<tool_call>{\"name\":\"write_program\",\"arguments\":{\"lang\":\"cpp\"}}</tool_call>",
+            allowed);
+        CHECK(undeclared_xml.tool_calls.empty());
+
+        const auto undeclared_bare = onion_gguf::parse_assistant_output(
+            "{\"name\":\"write_program\",\"arguments\":{\"lang\":\"cpp\"}}",
+            allowed);
+        CHECK(undeclared_bare.tool_calls.empty());
+
+        const auto dummy_none = onion_gguf::parse_assistant_output(
+            "{\"name\":\"none\",\"arguments\":{}}",
+            allowed);
+        CHECK(dummy_none.tool_calls.empty());
+        CHECK(dummy_none.content.empty());
+
+        const auto declared = onion_gguf::parse_assistant_output(
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lima\"}}</tool_call>",
+            allowed);
+        CHECK(declared.tool_calls.size() == 1);
+        CHECK(declared.tool_calls[0].name == "get_weather");
+        CHECK(declared.tool_calls[0].arguments == "{\"city\":\"Lima\"}");
+
+        onion_gguf::AssistantStreamParser stream_parser(allowed);
+        std::vector<onion_gguf::ToolCall> streamed_calls;
+        for (const auto& ev : stream_parser.feed(
+                 "{\"name\":\"write_program\",\"arguments\":{}}\n"
+                 "{\"name\":\"none\",\"arguments\":{}}\n"
+                 "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lima\"}}")) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) {
+                streamed_calls.push_back(ev.tool_call);
+            }
+        }
+        for (const auto& ev : stream_parser.finish()) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) {
+                streamed_calls.push_back(ev.tool_call);
+            }
+        }
+        CHECK(streamed_calls.size() == 1);
+        CHECK(streamed_calls[0].name == "get_weather");
+    }
+
     std::cout << "[PASS] Test 4: Reasoning (<think>) and Tool Calling (tools/tool_calls) verified.\n";
 }
 
