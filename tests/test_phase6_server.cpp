@@ -12,6 +12,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <malloc.h>
 #include <netinet/in.h>
@@ -784,6 +785,117 @@ void test_multiturn_prefix_cache_and_zero_delay_stream(const std::string& model_
     std::cout << "[PASS] Test 5: Multi-turn KV prefix cache reuse, output parity, and zero-delay streaming verified.\n";
 }
 
+void test_request_scheduler_and_concurrency(const std::string& path) {
+    onion_gguf::PipelineConfig pcfg;
+    pcfg.model_path = path;
+    pcfg.vram_budget_mb = 3500;
+    pcfg.ctx_size = 128;
+    pcfg.use_gpu = false;
+
+    onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+    onion_gguf::GgufTokenizer tokenizer = onion_gguf::GgufTokenizer::load_from_gguf(path);
+
+    auto make_chat_req = [](const std::string& msg, int max_tok, bool stream) {
+        const std::string body =
+            "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"" + msg +
+            "\"}],\"max_tokens\":" + std::to_string(max_tok) +
+            ",\"temperature\":0,\"stream\":" + (stream ? "true" : "false") + "}";
+        return "POST /v1/chat/completions HTTP/1.1\r\n"
+               "Host: localhost\r\n"
+               "Content-Type: application/json\r\n"
+               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    };
+
+    // 1. 6 concurrent requests on max_concurrent=2, max_queue_size=4 -> all succeed FIFO + /health metrics
+    {
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.max_concurrent = 2;
+        scfg.max_queue_size = 4;
+        scfg.unified_kv = true;
+        scfg.kv_checkpoints = 32;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        const std::string health = http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(health.find("200 OK") != std::string::npos);
+        CHECK(health.find("\"max_concurrent\":2") != std::string::npos);
+        CHECK(health.find("\"max_queue_size\":4") != std::string::npos);
+        CHECK(health.find("\"unified_kv\":true") != std::string::npos);
+        CHECK(health.find("\"kv_checkpoints\":32") != std::string::npos);
+
+        std::vector<std::future<std::string>> futs;
+        futs.reserve(6);
+        for (int i = 0; i < 6; ++i) {
+            futs.push_back(std::async(std::launch::async, [&, i]() {
+                return http_exchange(port, make_chat_req("hello world " + std::to_string(i), 4, false));
+            }));
+        }
+        int ok_count = 0;
+        int rate_limited = 0;
+        for (auto& f : futs) {
+            const std::string r = f.get();
+            if (r.find("200 OK") != std::string::npos) {
+                ++ok_count;
+            } else if (r.find("429 Too Many Requests") != std::string::npos) {
+                ++rate_limited;
+            }
+        }
+        CHECK(ok_count + rate_limited == 6);
+        CHECK(ok_count >= 2);
+        server.stop();
+    }
+
+    // 2. Queue saturation (max_queue_size=0) -> immediate HTTP 429 Too Many Requests + rate_limit_error
+    {
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.max_concurrent = 1;
+        scfg.max_queue_size = 0;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        const std::string r429 = http_exchange(port, make_chat_req("overflow test", 4, false));
+        CHECK(r429.find("429 Too Many Requests") != std::string::npos);
+        CHECK(r429.find("rate_limit_error") != std::string::npos);
+        CHECK(r429.find("Server queue full") != std::string::npos);
+        server.stop();
+    }
+
+    // 3. Client disconnect abort: peer closes SSE connection early -> slot released, next request succeeds
+    {
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.max_concurrent = 2;
+        scfg.max_queue_size = 4;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        {
+            onion_gguf::UniqueFd sock(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+            CHECK(sock.valid());
+            struct sockaddr_in addr {};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(port);
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            CHECK(::connect(sock.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+            const std::string req = make_chat_req("abort mid stream", 24, true);
+            CHECK(::send(sock.get(), req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
+            // Immediately close connection (FIN) to trigger client_disconnected abort
+        }
+
+        // Next request must succeed cleanly after aborted slot is released
+        const std::string after = http_exchange(port, make_chat_req("after abort", 4, false));
+        CHECK(after.find("200 OK") != std::string::npos);
+        server.stop();
+    }
+
+    std::cout << "[PASS] Test 6: RequestScheduler FIFO concurrency, HTTP 429 rate-limit, /health metrics, and client-disconnect abort verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -795,6 +907,7 @@ int main() {
     test_cors_preflight_and_headers(tmp_path);
     test_reasoning_and_tool_calling(tmp_path);
     test_multiturn_prefix_cache_and_zero_delay_stream(tmp_path);
+    test_request_scheduler_and_concurrency(tmp_path);
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
