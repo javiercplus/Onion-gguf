@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label (used when triggered manually)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64-cpu
+            backend: cpu
+            run_tests: true
+            cmake_flags: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DGGML_NATIVE=OFF
+              -DGGML_AVX2=ON
+              -DGGML_FMA=ON
+              -DGGML_F16C=ON
+              -DONION_GGUF_CUDA=OFF
+              -DONION_GGUF_VULKAN=OFF
+
+          - target: linux-x86_64-vulkan
+            backend: vulkan
+            run_tests: false
+            cmake_flags: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DGGML_NATIVE=OFF
+              -DGGML_AVX2=ON
+              -DGGML_FMA=ON
+              -DGGML_F16C=ON
+              -DONION_GGUF_CUDA=OFF
+              -DONION_GGUF_VULKAN=ON
+              -DGGML_VULKAN=ON
+
+          - target: linux-x86_64-cuda
+            backend: cuda
+            run_tests: false
+            cmake_flags: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DGGML_NATIVE=OFF
+              -DGGML_AVX2=ON
+              -DGGML_FMA=ON
+              -DGGML_F16C=ON
+              -DONION_GGUF_CUDA=ON
+              -DONION_GGUF_VULKAN=OFF
+              -DGGML_CUDA=ON
+              -DGGML_CUDA_F16=ON
+              -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"
+              -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install common build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config liburing-dev
+
+      - name: Install Vulkan dependencies
+        if: matrix.backend == 'vulkan'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev glslang-tools glslc
+
+      - name: Install CUDA Toolkit dependencies
+        if: matrix.backend == 'cuda'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            g++-12 nvidia-cuda-toolkit
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja ${{ matrix.cmake_flags }}
+
+      - name: Build
+        run: |
+          cmake --build build --parallel
+
+      - name: Run unit tests (CPU)
+        if: matrix.run_tests
+        run: |
+          ctest --test-dir build --output-on-failure
+
+      - name: Package portable tarball
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          PKG_NAME="onion-gguf-${RELEASE_TAG}-${{ matrix.target }}"
+          STAGE_DIR="${RUNNER_TEMP}/${PKG_NAME}"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}"
+
+          cp build/onion-gguf-cli "${STAGE_DIR}/onion-gguf-cli"
+          strip --strip-unneeded "${STAGE_DIR}/onion-gguf-cli"
+          ln -s onion-gguf-cli "${STAGE_DIR}/onion-gguf-server"
+
+          for doc in README.md MANUAL.md MANUAL_ES.md LICENSE; do
+            if [ -f "${doc}" ]; then
+              cp "${doc}" "${STAGE_DIR}/"
+            fi
+          done
+
+          mkdir -p dist
+          tar -C "${RUNNER_TEMP}" -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
