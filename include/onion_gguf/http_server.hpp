@@ -81,7 +81,10 @@ struct ServerConfig {
     std::string model_id = "onion-gguf";
     std::string cors_origin = "*";
     bool prefix_cache = true;
-    size_t kv_slots = 2;  // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
+    bool unified_kv = true;     // Unified KV cache pool in RAM (LM Studio parity)
+    size_t max_concurrent = 2;  // Logical concurrent sequence slots sharing unified KV pool
+    size_t kv_slots = 2;        // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
+    size_t kv_checkpoints = 32; // Context checkpoint stride in tokens (0 disables)
     bool verbose = false;
     ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
     int backlog = 16;
@@ -128,6 +131,12 @@ private:
 
     size_t prepare_prefix_cache(const std::vector<int32_t>& prompt_ids);
     void save_active_prefix_slot();
+    void record_context_checkpoint(size_t pos);
+
+    struct ContextCheckpoint {
+        size_t pos = 0;
+        std::vector<uint8_t> recurrent_data;
+    };
 
     [[nodiscard]] std::string cors_headers() const;
     static bool send_all(int fd, std::string_view data) noexcept;
@@ -146,6 +155,7 @@ private:
     std::mutex inference_mtx_;
     std::vector<int32_t> cached_prompt_tokens_;
     KvSnapshot pinned_slot_;              // Slot 0: auto-anchored IDE system+tools prefix (immune to LRU eviction)
+    std::vector<ContextCheckpoint> context_checkpoints_;
     std::vector<KvSnapshot> prefix_slots_;
     std::jthread accept_thread_;
 };
