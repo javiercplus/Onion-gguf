@@ -6,17 +6,20 @@
 flowchart TD
     CLI["onion-gguf-cli / onion-gguf-server (src/cli_main.cpp)"] --> SRV["HttpServer (http_server.hpp)"]
     CLI --> PIPE["DoubleBufferedPipeline (pipeline.hpp)"]
-    CLI --> TOK["GgufTokenizer & Sampler (tokenizer.hpp)"]
+    CLI --> SPEC["SpeculativeDecoder (speculative.hpp)"]
+    CLI --> TOK["GgufTokenizer, Sampler & ChatTemplate (tokenizer/sampler/chat_template.hpp)"]
     SRV --> PIPE
     SRV --> TOK
+    SPEC --> PIPE
 
     PIPE --> PARSER["GgufIndex / MoeExpertTable (gguf_parser.hpp)"]
-    PIPE --> IO["IoUringReader (io_uring_reader.hpp)"]
+    PIPE --> IO["IoUringReader + Zero-VRAM PLE Lookup (io_uring_reader.hpp)"]
     PIPE --> POOL["PinnedHostPool / AlignedHostBuffer (memory_pool.hpp)"]
     PIPE --> RING["VramRingBuffer (vram_ring_buffer.hpp)"]
-    PIPE --> CACHE["VramLayerCache (vram_layer_cache.hpp)"]
-    PIPE --> EXPCACHE["ExpertTierCache (expert_tier_cache.hpp)"]
-    PIPE --> KV["KvCache (kv_cache.hpp)"]
+    PIPE --> CACHE["VramLayerCache 3-Tier (vram_layer_cache.hpp)"]
+    PIPE --> EXPCACHE["ExpertTierCache + Hot-Expert Profiling (expert_tier_cache.hpp)"]
+    PIPE --> KV["KvCache + LCP Prefix Reuse (kv_cache.hpp)"]
+    PIPE --> REC["RecurrentState: Gated-DeltaNet & Mamba-2 (recurrent_state.hpp)"]
     PIPE --> MOE["evaluate_moe_router (moe_router.hpp)"]
 
     PARSER --> RAII["UniqueFd / MmapRegion / align_* (raii.hpp)"]

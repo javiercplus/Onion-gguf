@@ -26,6 +26,42 @@ C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA 
 - **Modern Sampler, Auto Chat Templates, Hot-Expert Profiling & Speculative Decoding:** Full `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`, automatic GGUF `tokenizer.chat_template` detection (`chatml`, `llama3`, `mistral`, `deepseek`, `harmony`, `granite`, `ling`), `--expert-profile-tokens` / `--expert-map-{save,load}`, and VRAM-resident `--draft-model` speculative decoding.
 - **Zero-Dependency OpenAI Server:** Built-in HTTP/1.1 + SSE server (`onion-gguf-server`) with Longest-Common-Prefix (LCP) KV cache reuse, full CORS preflight, and pure C++20 GGUF BPE tokenization.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Storage["Tier 3: NVMe / SSD (io_uring O_DIRECT, 4096B aligned)"]
+        GGUF[".gguf Weights & Cold MoE Experts"]
+        PLE["11 GiB qwen4exp PLE Table (0 MiB Resident)"]
+    end
+
+    subgraph RAM["Tier 2: Pinned Host RAM (cudaHostRegister 256 MiB Slabs)"]
+        EXP_RAM["Overflow MoE Experts & Dense Layer Spill"]
+        KV_RAM["Large Context KV Cache (32k-128k)"]
+    end
+
+    subgraph VRAM["Tier 1: GPU VRAM (CUDA sm_75+ / Vulkan, 512B Aligned)"]
+        SKEL["Dense Skeleton + RecurrentState (Gated-DeltaNet / Mamba-2 + Hyper-Connections)"]
+        EXP_VRAM["Sparse MoE Expert Cache (Hot-Expert Profiling + K+1 Batched Unioning + MXFP4)"]
+        FA["Fused FlashAttention (GQA, QK-Norm, Attention Sinks, SWA, Native Q8_0 KV)"]
+    end
+
+    subgraph Server["CLI & OpenAI Server Layer (-t/--threads CPU Cap)"]
+        API["/v1/chat/completions & /v1/completions (LCP KV Prefix Cache + Auto Chat-Template + min-p Sampler)"]
+        DRAFT["VRAM-Resident Speculative Draft Model (K+1 Verify)"]
+    end
+
+    GGUF -->|"io_uring readv_batch"| EXP_RAM
+    GGUF -->|"Cold miss stream"| EXP_VRAM
+    PLE -->|"Zero-VRAM 16-head O_DIRECT lookup (0.389 ms/tok)"| SKEL
+    EXP_RAM -->|"Async PCIe DMA (~1.68 ms/tok)"| EXP_VRAM
+    KV_RAM -->|"1-layer DMA staging"| FA
+    SKEL --> FA
+    FA --> EXP_VRAM
+    EXP_VRAM --> API
+    DRAFT -->|"Draft K tokens"| API
+```
+
 ## Benchmarks
 
 ### `NVIDIA Quadro T2000 (4 GB VRAM, sm_75)` — Large MoE & Hybrid Models (`--vram-budget 3200`, `FlashAttn=ON`, `q8_0`)
@@ -39,6 +75,14 @@ C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA 
 | **`onion-gguf` CUDA0 + 32k RAM KV** (`Qwen3-30B-A3B`, `--ctx-size 32768 --kv-offload ram`) | `34.00 MiB` KV VRAM + `1632 MiB` pinned RAM | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
 | **`onion-gguf` CUDA0 + Pinned RAM Turbo** (`Qwen3-30B-A3B-Q4_K_M`, 18 GB) | `502` VRAM / `5642` pinned RAM / `0` Disk | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94× vs LM Studio)* |
 | **`onion-gguf` CUDA0 + Zero-VRAM PLE** (`Qwen4-35B-A3B-AD-IQ2_XS`, 256 experts + 11 GiB PLE on disk) | `592` VRAM (`2943 MiB`) / `9648` pinned RAM (`8938 MiB`) / **0 MiB PLE** | **`0.389 ms`** *(PLE `io_uring`)* | **`1.68 ms`** | **`73.49 ms`** | **12.384 tok/s** *(**3.23× vs LM Studio**)* |
+
+```mermaid
+xychart-beta
+    title "Quadro T2000 (4 GB VRAM) — Large MoE Throughput (tok/s)"
+    x-axis ["Vulkan+HDD", "NVMe 0-RAM", "LM Studio", "Qwen3-30B Turbo", "Qwen4-35B PLE"]
+    y-axis "Tokens / sec" 0 --> 14
+    bar [0.073, 1.021, 3.83, 7.444, 12.384]
+```
 
 ### `AMD Radeon RX 580` — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`Vulkan0`, `io_uring O_DIRECT=ON`)
 
