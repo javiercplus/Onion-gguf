@@ -48,7 +48,7 @@ flowchart LR
     end
 
     subgraph Server["CLI & OpenAI Server Layer (-t/--threads CPU Cap)"]
-        API["/v1/chat/completions & /v1/completions (LCP KV Prefix Cache + Auto Chat-Template + min-p Sampler)"]
+        API["/v1/chat/completions & /v1/completions (LCP KV Prefix Cache + Reasoning + Tool Calls + min-p)"]
         DRAFT["VRAM-Resident Speculative Draft Model (K+1 Verify)"]
     end
 
@@ -85,14 +85,17 @@ xychart-beta
     bar [0.073, 1.021, 3.83, 7.444, 12.384]
 ```
 
-### `AMD Radeon RX 580` — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`Vulkan0`, `io_uring O_DIRECT=ON`)
+### `AMD Radeon RX 580` (`RADV POLARIS10`, 8 GB VRAM) — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`Vulkan0`, `io_uring O_DIRECT=ON`)
 
 | Configuration | Pinned Layers | KV Cache | VRAM Usage | Latency / tok | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **100% VRAM Pinning** | `36 / 36` | `ctx=4096 f16` (VRAM) | `2072.90 MiB` | `31.963 ms` | **31.286 tok/s** |
+| **100% VRAM Pinning (`Static Graph: ON`, `--greedy`)** | `36 / 36` | `ctx=4096 f16 (auto)` (VRAM) | `2072.92 MiB` | `20.660 ms` *(`19.390 ms` GPU)* | **48.402 tok/s** |
 | **100% VRAM + 32k KV Offload SSD** | `36 / 36` | `ctx=32768 q8_0` (SSD) | `1945.90 MiB` | `97.666 ms` | **10.239 tok/s** |
 | **Hybrid SATA SSD Streaming** | `10 / 36` | `ctx=4096 f16` (VRAM) | `929.24 MiB` | `4568.956 ms` | **0.219 tok/s** |
 | **Hybrid Mechanical HDD Streaming** | `10 / 36` | `ctx=4096 f16` (VRAM) | `929.24 MiB` | `15418.840 ms` | **0.065 tok/s** |
+
+### OpenAI-Compatible Server (`reasoning_content` & `tools` / `tool_calls`)
+- **`POST /v1/chat/completions`** natively supports **OpenAI Reasoning (`reasoning_content`)** via `<think>...</think>` extraction and **OpenAI Function Tool Calling** (`tools`, `tool_choice`, `role: "tool"`, and `tool_calls` with `finish_reason: "tool_calls"`) in both non-streaming JSON and SSE streaming (`"stream": true`) — drop-in compatible with **Open WebUI**, **Cline**, **Roo Code**, and **OpenCode**.
 
 ## Dependencies & Quick Build
 

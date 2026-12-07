@@ -164,6 +164,9 @@ Leave ~800 MiB headroom for the display compositor and CUDA scratch buffers (`--
 | **`onion-gguf` CUDA0 + Pinned RAM Turbo** (`Qwen3-30B-A3B-Q4_K_M`, 18 GB) | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94× vs LM Studio)* |
 | **`onion-gguf` CUDA0 + Zero-VRAM PLE** (`Qwen4-35B-A3B-AD-IQ2_XS`, 256 experts + 11 GiB PLE on disk) | **`0.389 ms`** *(PLE `io_uring`)* | **`1.68 ms`** | **`73.49 ms`** | **12.384 tok/s** *(**3.23× vs LM Studio**)* |
 
+**Measured on AMD Radeon RX 580 (`RADV POLARIS10`, 8 GB VRAM) — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`--vram-budget 6000 --kv-offload vram --greedy`, `[Static Graph: ON]`, `KV Cache: f16 (auto)`):**
+- **Throughput:** **48.402 tok/s** (`Avg GPU Compute: 19.390 ms/tok`, `Avg Wall Time: 20.660 ms/tok`)
+
 ### Hybrid Layer Streaming (4 GB VRAM Simulation)
 ```bash
 ./build/onion-gguf-cli \
@@ -191,7 +194,7 @@ Start the server once to pin static layers and keep `io_uring` warm across reque
 | `OPTIONS *` | Bypassed | Immediate `204 No Content` CORS preflight (`Access-Control-Max-Age: 86400`) |
 | `GET /health` | Optional | Returns `{"status":"ok","backend":"Vulkan0","pinned_layers":36,"total_layers":36}` |
 | `GET /v1/models` | Optional | Returns OpenAI-format model list |
-| `POST /v1/chat/completions` | Optional | ChatML multi-turn completions (`stream: true` SSE or non-streaming JSON) |
+| `POST /v1/chat/completions` | Optional | Multi-turn completions with `reasoning_content` (`<think>`) and `tools` / `tool_calls` (`stream: true` SSE or JSON) |
 
 ### `curl` Examples
 
@@ -219,10 +222,11 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-### Connecting Open WebUI, Chatbox, or Local LAN WebUIs
+### Connecting Open WebUI, Cline, Roo Code, OpenCode, or Local LAN WebUIs
 1. Launch with `--host 0.0.0.0 --port 8080 --cors-origin "*"` (or restrict `--cors-origin http://localhost:5173`).
 2. Set the OpenAI API Base URL in your client to `http://<server-ip>:8080/v1` and model name to `onion-gguf`.
 3. Every response—including `OPTIONS` (`204`), `200`, `401`, `404`, `429`, `500`, and `text/event-stream`—includes full CORS headers (`Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Cache-Control`).
+4. **Reasoning (`reasoning_content`) & Tool Calling (`tools` / `tool_calls`):** `<think>...</think>` blocks are automatically extracted into `reasoning_content` (and `delta.reasoning_content` in SSE), while OpenAI `tools`, `tool_choice`, `role: "tool"` messages, and `<tool_call>...</tool_call>` responses map natively to `tool_calls` with `finish_reason: "tool_calls"`.
 
 ---
 

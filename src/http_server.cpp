@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <netdb.h>
@@ -299,7 +300,275 @@ std::string next_completion_id() {
     return "chatcmpl-onion-" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
 }
 
+std::string next_tool_call_id() {
+    static std::atomic<uint64_t> counter{1};
+    const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "call_%08llx", static_cast<unsigned long long>(n));
+    return std::string(buf);
+}
+
+std::string json_stringify(const JsonValue& v) {
+    if (v.is_null()) return "null";
+    if (v.is_bool()) return v.as_bool() ? "true" : "false";
+    if (v.is_number()) {
+        const double d = v.as_number();
+        if (!std::isfinite(d)) return "null";
+        if (std::floor(d) == d && std::fabs(d) < 9e15) {
+            return std::to_string(static_cast<long long>(d));
+        }
+        std::ostringstream oss;
+        oss << d;
+        return oss.str();
+    }
+    if (v.is_string()) {
+        return "\"" + json_escape(v.as_string()) + "\"";
+    }
+    if (v.is_array()) {
+        std::string out = "[";
+        const auto& arr = v.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out += ",";
+            out += json_stringify(arr[i]);
+        }
+        out += "]";
+        return out;
+    }
+    if (v.is_object()) {
+        std::string out = "{";
+        bool first = true;
+        for (const auto& [k, val] : v.as_object()) {
+            if (!first) out += ",";
+            first = false;
+            out += "\"" + json_escape(k) + "\":" + json_stringify(val);
+        }
+        out += "}";
+        return out;
+    }
+    return "null";
+}
+
+bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
+    const std::string trimmed = trim_ascii(inner);
+    if (trimmed.empty()) return false;
+    try {
+        const JsonValue val = JsonParser(trimmed).parse();
+        if (!val.is_object()) return false;
+        const auto& obj = val.as_object();
+        auto name_it = obj.find("name");
+        if (name_it == obj.end() || !name_it->second.is_string() || name_it->second.as_string().empty()) {
+            return false;
+        }
+        out.id = next_tool_call_id();
+        out.name = name_it->second.as_string();
+        auto args_it = obj.find("arguments");
+        if (args_it == obj.end() || args_it->second.is_null()) {
+            out.arguments = "{}";
+        } else if (args_it->second.is_string()) {
+            out.arguments = args_it->second.as_string();
+        } else {
+            out.arguments = json_stringify(args_it->second);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string format_tool_calls_json(const std::vector<ToolCall>& calls) {
+    std::string out = "[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i > 0) out += ",";
+        const std::string id = calls[i].id.empty() ? next_tool_call_id() : calls[i].id;
+        out += "{\"id\":\"" + json_escape(id) +
+               "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+               json_escape(calls[i].name) + "\",\"arguments\":\"" +
+               json_escape(calls[i].arguments.empty() ? "{}" : calls[i].arguments) + "\"}}";
+    }
+    out += "]";
+    return out;
+}
+
+bool is_strict_prefix(std::string_view prefix, std::string_view full) noexcept {
+    return prefix.size() < full.size() && full.substr(0, prefix.size()) == prefix;
+}
+
 }  // namespace
+
+std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk) {
+    constexpr std::string_view kThinkOpen = "<think>";
+    constexpr std::string_view kThinkClose = "</think>";
+    constexpr std::string_view kToolOpen = "<tool_call>";
+    constexpr std::string_view kToolClose = "</tool_call>";
+
+    std::vector<StreamDeltaEvent> events;
+    buf_.append(chunk);
+
+    auto emit_text = [&](StreamDeltaEvent::Kind kind, std::string_view txt) {
+        if (txt.empty()) return;
+        if (!events.empty() && events.back().kind == kind) {
+            events.back().text.append(txt);
+        } else {
+            StreamDeltaEvent ev;
+            ev.kind = kind;
+            ev.text.assign(txt);
+            events.push_back(std::move(ev));
+        }
+    };
+
+    while (!buf_.empty()) {
+        if (mode_ == Mode::Content) {
+            if (trim_next_content_ws_) {
+                size_t k = 0;
+                while (k < buf_.size() && (buf_[k] == '\n' || buf_[k] == '\r')) {
+                    ++k;
+                }
+                if (k > 0) {
+                    buf_.erase(0, k);
+                }
+                if (!buf_.empty()) {
+                    trim_next_content_ws_ = false;
+                } else {
+                    break;
+                }
+            }
+
+            const size_t lt = buf_.find('<');
+            if (lt == std::string::npos) {
+                emit_text(StreamDeltaEvent::Kind::Content, buf_);
+                buf_.clear();
+                break;
+            }
+            if (lt > 0) {
+                emit_text(StreamDeltaEvent::Kind::Content, std::string_view(buf_).substr(0, lt));
+                buf_.erase(0, lt);
+            }
+            if (buf_.starts_with(kThinkOpen)) {
+                buf_.erase(0, kThinkOpen.size());
+                mode_ = Mode::Reasoning;
+                continue;
+            }
+            if (buf_.starts_with(kToolOpen)) {
+                buf_.erase(0, kToolOpen.size());
+                mode_ = Mode::ToolCall;
+                continue;
+            }
+            if (is_strict_prefix(buf_, kThinkOpen) || is_strict_prefix(buf_, kToolOpen)) {
+                break;
+            }
+            emit_text(StreamDeltaEvent::Kind::Content, "<");
+            buf_.erase(0, 1);
+        } else if (mode_ == Mode::Reasoning) {
+            const size_t lt = buf_.find('<');
+            if (lt == std::string::npos) {
+                emit_text(StreamDeltaEvent::Kind::ReasoningContent, buf_);
+                buf_.clear();
+                break;
+            }
+            if (lt > 0) {
+                emit_text(StreamDeltaEvent::Kind::ReasoningContent, std::string_view(buf_).substr(0, lt));
+                buf_.erase(0, lt);
+            }
+            if (buf_.starts_with(kThinkClose)) {
+                buf_.erase(0, kThinkClose.size());
+                mode_ = Mode::Content;
+                trim_next_content_ws_ = true;
+                continue;
+            }
+            if (is_strict_prefix(buf_, kThinkClose)) {
+                break;
+            }
+            emit_text(StreamDeltaEvent::Kind::ReasoningContent, "<");
+            buf_.erase(0, 1);
+        } else {  // Mode::ToolCall
+            const size_t close_pos = buf_.find(kToolClose);
+            if (close_pos == std::string::npos) {
+                break;
+            }
+            const std::string inner = buf_.substr(0, close_pos);
+            buf_.erase(0, close_pos + kToolClose.size());
+            mode_ = Mode::Content;
+            trim_next_content_ws_ = true;
+
+            ToolCall tc;
+            if (try_parse_tool_call(inner, tc)) {
+                StreamDeltaEvent ev;
+                ev.kind = StreamDeltaEvent::Kind::ToolCall;
+                ev.tool_index = tool_call_count_++;
+                ev.tool_call = std::move(tc);
+                events.push_back(std::move(ev));
+            } else {
+                emit_text(StreamDeltaEvent::Kind::Content,
+                          std::string(kToolOpen) + inner + std::string(kToolClose));
+            }
+        }
+    }
+
+    return events;
+}
+
+std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
+    std::vector<StreamDeltaEvent> events;
+    if (buf_.empty()) {
+        return events;
+    }
+    if (mode_ == Mode::Reasoning) {
+        StreamDeltaEvent ev;
+        ev.kind = StreamDeltaEvent::Kind::ReasoningContent;
+        ev.text = std::move(buf_);
+        events.push_back(std::move(ev));
+    } else if (mode_ == Mode::ToolCall) {
+        ToolCall tc;
+        if (try_parse_tool_call(buf_, tc)) {
+            StreamDeltaEvent ev;
+            ev.kind = StreamDeltaEvent::Kind::ToolCall;
+            ev.tool_index = tool_call_count_++;
+            ev.tool_call = std::move(tc);
+            events.push_back(std::move(ev));
+        } else {
+            StreamDeltaEvent ev;
+            ev.kind = StreamDeltaEvent::Kind::Content;
+            ev.text = "<tool_call>" + buf_;
+            events.push_back(std::move(ev));
+        }
+    } else {
+        StreamDeltaEvent ev;
+        ev.kind = StreamDeltaEvent::Kind::Content;
+        ev.text = std::move(buf_);
+        events.push_back(std::move(ev));
+    }
+    buf_.clear();
+    return events;
+}
+
+ParsedAssistantOutput parse_assistant_output(std::string_view raw) {
+    ParsedAssistantOutput out;
+    out.has_reasoning = (raw.find("<think>") != std::string_view::npos);
+
+    AssistantStreamParser parser;
+    auto evs = parser.feed(raw);
+    auto tail = parser.finish();
+    evs.insert(evs.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
+
+    for (const auto& ev : evs) {
+        switch (ev.kind) {
+            case StreamDeltaEvent::Kind::Content:
+                out.content += ev.text;
+                break;
+            case StreamDeltaEvent::Kind::ReasoningContent:
+                out.reasoning_content += ev.text;
+                break;
+            case StreamDeltaEvent::Kind::ToolCall:
+                out.tool_calls.push_back(ev.tool_call);
+                break;
+        }
+    }
+
+    if (out.has_reasoning || !out.tool_calls.empty()) {
+        out.content = trim_ascii(out.content);
+    }
+    return out;
+}
 
 HttpServer::HttpServer(ServerConfig cfg, DoubleBufferedPipeline& pipeline, const GgufTokenizer& tokenizer)
     : cfg_(std::move(cfg))
@@ -631,19 +900,111 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
         const auto& mobj = m.as_object();
         auto r_it = mobj.find("role");
-        auto c_it = mobj.find("content");
-        if (r_it == mobj.end() || !r_it->second.is_string() ||
-            c_it == mobj.end() || !c_it->second.is_string()) {
-            send_error(fd, 400, "Bad Request", "Each message requires string 'role' and 'content'");
+        if (r_it == mobj.end() || !r_it->second.is_string()) {
+            send_error(fd, 400, "Bad Request", "Each message requires string 'role'");
             return;
         }
-        messages.push_back(ChatMessage{r_it->second.as_string(), c_it->second.as_string()});
+        ChatMessage cm;
+        cm.role = r_it->second.as_string();
+
+        auto c_it = mobj.find("content");
+        if (c_it != mobj.end()) {
+            if (c_it->second.is_string()) {
+                cm.content = c_it->second.as_string();
+            } else if (!c_it->second.is_null()) {
+                send_error(fd, 400, "Bad Request", "Message 'content' must be a string or null");
+                return;
+            }
+        }
+        if (auto tc_id_it = mobj.find("tool_call_id");
+            tc_id_it != mobj.end() && tc_id_it->second.is_string()) {
+            cm.tool_call_id = tc_id_it->second.as_string();
+        }
+        if (auto name_it = mobj.find("name");
+            name_it != mobj.end() && name_it->second.is_string()) {
+            cm.name = name_it->second.as_string();
+        }
+        if (auto tcs_it = mobj.find("tool_calls");
+            tcs_it != mobj.end() && tcs_it->second.is_array()) {
+            for (const auto& tc_val : tcs_it->second.as_array()) {
+                if (!tc_val.is_object()) continue;
+                const auto& tc_obj = tc_val.as_object();
+                auto fn_it = tc_obj.find("function");
+                if (fn_it == tc_obj.end() || !fn_it->second.is_object()) continue;
+                const auto& fn_obj = fn_it->second.as_object();
+                auto fn_name_it = fn_obj.find("name");
+                if (fn_name_it == fn_obj.end() || !fn_name_it->second.is_string()) continue;
+                ToolCall tc;
+                if (auto id_it = tc_obj.find("id"); id_it != tc_obj.end() && id_it->second.is_string()) {
+                    tc.id = id_it->second.as_string();
+                }
+                tc.name = fn_name_it->second.as_string();
+                if (auto args_it = fn_obj.find("arguments"); args_it != fn_obj.end()) {
+                    tc.arguments = args_it->second.is_string()
+                                       ? args_it->second.as_string()
+                                       : json_stringify(args_it->second);
+                }
+                cm.tool_calls.push_back(std::move(tc));
+            }
+        }
+        if (c_it == mobj.end() && cm.tool_calls.empty() && cm.role != "tool") {
+            send_error(fd, 400, "Bad Request", "Each message requires 'content' or 'tool_calls'");
+            return;
+        }
+        messages.push_back(std::move(cm));
     }
+
+    std::vector<ToolFunctionDef> tools;
+    if (auto tools_it = obj.find("tools"); tools_it != obj.end() && tools_it->second.is_array()) {
+        for (const auto& t_val : tools_it->second.as_array()) {
+            if (!t_val.is_object()) continue;
+            const auto& t_obj = t_val.as_object();
+            auto fn_it = t_obj.find("function");
+            const JsonObject* fn_obj = nullptr;
+            if (fn_it != t_obj.end() && fn_it->second.is_object()) {
+                fn_obj = &fn_it->second.as_object();
+            } else if (t_obj.find("name") != t_obj.end()) {
+                fn_obj = &t_obj;
+            }
+            if (!fn_obj) continue;
+            auto name_it = fn_obj->find("name");
+            if (name_it == fn_obj->end() || !name_it->second.is_string()) continue;
+            ToolFunctionDef def;
+            def.name = name_it->second.as_string();
+            if (auto desc_it = fn_obj->find("description");
+                desc_it != fn_obj->end() && desc_it->second.is_string()) {
+                def.description = desc_it->second.as_string();
+            }
+            if (auto params_it = fn_obj->find("parameters"); params_it != fn_obj->end()) {
+                def.parameters_json = params_it->second.is_string()
+                                          ? params_it->second.as_string()
+                                          : json_stringify(params_it->second);
+            }
+            tools.push_back(std::move(def));
+        }
+    }
+
+    std::string tool_choice = "auto";
+    if (auto tc_it = obj.find("tool_choice"); tc_it != obj.end()) {
+        if (tc_it->second.is_string()) {
+            tool_choice = tc_it->second.as_string();
+        } else if (tc_it->second.is_object()) {
+            const auto& tc_obj = tc_it->second.as_object();
+            if (auto fn_it = tc_obj.find("function"); fn_it != tc_obj.end() && fn_it->second.is_object()) {
+                const auto& fn_obj = fn_it->second.as_object();
+                if (auto n_it = fn_obj.find("name"); n_it != fn_obj.end() && n_it->second.is_string()) {
+                    tool_choice = n_it->second.as_string();
+                }
+            }
+        }
+    }
+
     const ChatTemplateFamily active_tmpl =
         (cfg_.chat_template == ChatTemplateFamily::Auto)
             ? detect_chat_template(tokenizer_.chat_template(), pipeline_.index().hparams().arch)
             : cfg_.chat_template;
-    const std::string formatted_prompt = format_chat_messages(active_tmpl, messages, true);
+    const std::string formatted_prompt =
+        format_chat_messages(active_tmpl, messages, tools, tool_choice, true);
 
     SamplingConfig samp_cfg;
     int max_tokens = 256;
@@ -780,6 +1141,32 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
+    AssistantStreamParser stream_parser;
+
+    auto emit_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) -> bool {
+        for (const auto& ev : evs) {
+            std::string delta_json;
+            switch (ev.kind) {
+                case StreamDeltaEvent::Kind::Content:
+                    delta_json = "{\"content\":\"" + json_escape(ev.text) + "\"}";
+                    break;
+                case StreamDeltaEvent::Kind::ReasoningContent:
+                    delta_json = "{\"reasoning_content\":\"" + json_escape(ev.text) + "\"}";
+                    break;
+                case StreamDeltaEvent::Kind::ToolCall:
+                    delta_json = "{\"tool_calls\":[{\"index\":" + std::to_string(ev.tool_index) +
+                                 ",\"id\":\"" + json_escape(ev.tool_call.id) +
+                                 "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                                 json_escape(ev.tool_call.name) + "\",\"arguments\":\"" +
+                                 json_escape(ev.tool_call.arguments) + "\"}}]}";
+                    break;
+            }
+            if (!emit_sse_chunk(delta_json, nullptr)) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     for (int step = 0; step < gen_limit && client_alive; ++step) {
         if (!running_.load(std::memory_order_acquire)) {
@@ -816,7 +1203,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         }
 
         if (stream && !piece.empty()) {
-            client_alive = emit_sse_chunk("{\"content\":\"" + json_escape(piece) + "\"}", nullptr);
+            client_alive = emit_stream_events(stream_parser.feed(piece));
             if (!client_alive) {
                 break;
             }
@@ -835,12 +1222,35 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
 
     if (stream) {
         if (client_alive) {
-            if (emit_sse_chunk("{}", finish_reason.c_str())) {
+            client_alive = emit_stream_events(stream_parser.finish());
+            if (stream_parser.has_tool_calls()) {
+                finish_reason = "tool_calls";
+            }
+            if (client_alive && emit_sse_chunk("{}", finish_reason.c_str())) {
                 send_all(fd, "data: [DONE]\n\n");
             }
         }
         return;
     }
+
+    const ParsedAssistantOutput parsed = parse_assistant_output(generated_text);
+    if (!parsed.tool_calls.empty()) {
+        finish_reason = "tool_calls";
+    }
+
+    std::string message_json = "{\"role\":\"assistant\"";
+    if (!parsed.tool_calls.empty() && parsed.content.empty()) {
+        message_json += ",\"content\":null";
+    } else {
+        message_json += ",\"content\":\"" + json_escape(parsed.content) + "\"";
+    }
+    if (parsed.has_reasoning) {
+        message_json += ",\"reasoning_content\":\"" + json_escape(parsed.reasoning_content) + "\"";
+    }
+    if (!parsed.tool_calls.empty()) {
+        message_json += ",\"tool_calls\":" + format_tool_calls_json(parsed.tool_calls);
+    }
+    message_json += "}";
 
     const int prompt_tokens = static_cast<int>(prompt_ids.size());
     const int total_tokens = prompt_tokens + completion_tokens;
@@ -848,8 +1258,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         "{\"id\":\"" + cmpl_id +
         "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created_ts) +
         ",\"model\":\"" + json_escape(cfg_.model_id) +
-        "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-        json_escape(generated_text) + "\"},\"finish_reason\":\"" + finish_reason +
+        "\",\"choices\":[{\"index\":0,\"message\":" + message_json +
+        ",\"finish_reason\":\"" + finish_reason +
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +

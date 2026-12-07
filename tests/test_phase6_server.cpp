@@ -403,6 +403,154 @@ void test_cors_preflight_and_headers(const std::string& model_path) {
     std::cout << "[PASS] Test 3: Full CORS preflight (OPTIONS -> 204) and --cors-origin headers verified.\n";
 }
 
+void test_reasoning_and_tool_calling(const std::string& model_path) {
+    // 1. Non-streaming <think>...</think> extraction
+    {
+        const auto parsed = onion_gguf::parse_assistant_output(
+            "<think>\nLet me analyze step by step.\n</think>\n\nThe answer is 42.");
+        CHECK(parsed.has_reasoning);
+        CHECK(parsed.reasoning_content == "\nLet me analyze step by step.\n");
+        CHECK(parsed.content == "The answer is 42.");
+        CHECK(parsed.tool_calls.empty());
+    }
+
+    // 2. Non-streaming without <think>
+    {
+        const auto parsed = onion_gguf::parse_assistant_output("Plain response with x < y.");
+        CHECK(!parsed.has_reasoning);
+        CHECK(parsed.reasoning_content.empty());
+        CHECK(parsed.content == "Plain response with x < y.");
+        CHECK(parsed.tool_calls.empty());
+    }
+
+    // 3. Streaming <think>...</think> and <tool_call>...</tool_call> across split token boundaries
+    {
+        onion_gguf::AssistantStreamParser parser;
+        const std::vector<std::string> chunks = {
+            "<th",
+            "ink>",
+            "Checking ",
+            "weather",
+            "</th",
+            "ink>",
+            "\n\n",
+            "Sure, ",
+            "<tool_",
+            "call>\n{\"name\":\"get_weather\",",
+            "\"arguments\":{\"city\":\"Tokyo\"}}\n</tool_",
+            "call>",
+        };
+
+        std::string streamed_reasoning;
+        std::string streamed_content;
+        std::vector<onion_gguf::ToolCall> streamed_tools;
+
+        auto collect = [&](const std::vector<onion_gguf::StreamDeltaEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) {
+                    streamed_reasoning += ev.text;
+                } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
+                    streamed_content += ev.text;
+                } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) {
+                    streamed_tools.push_back(ev.tool_call);
+                }
+            }
+        };
+
+        for (const auto& c : chunks) {
+            collect(parser.feed(c));
+        }
+        collect(parser.finish());
+
+        CHECK(streamed_reasoning == "Checking weather");
+        CHECK(streamed_content == "Sure, ");
+        CHECK(parser.has_tool_calls());
+        CHECK(streamed_tools.size() == 1);
+        CHECK(streamed_tools[0].name == "get_weather");
+        CHECK(streamed_tools[0].arguments == "{\"city\":\"Tokyo\"}");
+        CHECK(streamed_tools[0].id.starts_with("call_"));
+    }
+
+    // 4. Non-streaming <tool_call> extraction
+    {
+        const auto parsed = onion_gguf::parse_assistant_output(
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tokyo\"}}</tool_call>");
+        CHECK(!parsed.has_reasoning);
+        CHECK(parsed.content.empty());
+        CHECK(parsed.tool_calls.size() == 1);
+        CHECK(parsed.tool_calls[0].name == "get_weather");
+        CHECK(parsed.tool_calls[0].arguments == "{\"city\":\"Tokyo\"}");
+        CHECK(parsed.tool_calls[0].id.starts_with("call_"));
+    }
+
+    // 5. Chat template formatting with tools + assistant tool_calls + role: "tool"
+    {
+        std::vector<onion_gguf::ToolFunctionDef> tools = {
+            {"get_weather", "Get weather for a city", "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}"},
+        };
+        std::vector<onion_gguf::ChatMessage> msgs;
+        msgs.push_back(onion_gguf::ChatMessage{"user", "Weather in Tokyo?"});
+        onion_gguf::ChatMessage asst;
+        asst.role = "assistant";
+        asst.tool_calls.push_back(onion_gguf::ToolCall{"call_1", "get_weather", "{\"city\":\"Tokyo\"}"});
+        msgs.push_back(std::move(asst));
+        onion_gguf::ChatMessage tool_msg;
+        tool_msg.role = "tool";
+        tool_msg.tool_call_id = "call_1";
+        tool_msg.content = "{\"temp_c\":22}";
+        msgs.push_back(std::move(tool_msg));
+
+        const std::string prompt = onion_gguf::format_chat_messages(
+            onion_gguf::ChatTemplateFamily::ChatML, msgs, tools, "auto", true);
+        CHECK(prompt.find("<tools>") != std::string::npos);
+        CHECK(prompt.find("get_weather") != std::string::npos);
+        CHECK(prompt.find("<tool_call>") != std::string::npos);
+        CHECK(prompt.find("<tool_response>\n{\"temp_c\":22}\n</tool_response>") != std::string::npos);
+    }
+
+    // 6. Live HTTP /v1/chat/completions request with tools + tool_choice + role: "tool" + content: null
+    {
+        onion_gguf::PipelineConfig pcfg;
+        pcfg.model_path = model_path;
+        pcfg.ctx_size = 1024;
+        pcfg.use_gpu = false;
+        onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+        onion_gguf::GgufTokenizer tokenizer;
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        const std::string body =
+            "{"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+            "\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\"}}}],"
+            "\"tool_choice\":\"auto\","
+            "\"messages\":["
+            "{\"role\":\"user\",\"content\":\"Weather in Tokyo?\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Tokyo\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"{\\\"temp_c\\\":22}\"}"
+            "],"
+            "\"max_tokens\":2,\"temperature\":0.0"
+            "}";
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        const std::string resp = http_exchange(port, req);
+        CHECK(resp.find("200 OK") != std::string::npos);
+        CHECK(resp.find("\"object\":\"chat.completion\"") != std::string::npos);
+
+        server.stop();
+    }
+
+    std::cout << "[PASS] Test 4: Reasoning (<think>) and Tool Calling (tools/tool_calls) verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -411,8 +559,9 @@ int main() {
     write_test_gguf(tmp_path);
 
     test_endpoints_and_streaming(tmp_path);
-    test_server_leak_audit(tmp_path);
     test_cors_preflight_and_headers(tmp_path);
+    test_reasoning_and_tool_calling(tmp_path);
+    test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
     return 0;

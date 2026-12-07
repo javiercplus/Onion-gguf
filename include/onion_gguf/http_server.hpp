@@ -12,8 +12,53 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace onion_gguf {
+
+struct ParsedAssistantOutput {
+    std::string content;
+    std::string reasoning_content;
+    bool has_reasoning = false;
+    std::vector<ToolCall> tool_calls;
+};
+
+/**
+ * Extracts `<think>...</think>` blocks into `reasoning_content` and `<tool_call>...</tool_call>`
+ * JSON blocks into `tool_calls`, leaving clean assistant prose in `content`.
+ */
+[[nodiscard]] ParsedAssistantOutput parse_assistant_output(std::string_view raw);
+
+struct StreamDeltaEvent {
+    enum class Kind {
+        Content,
+        ReasoningContent,
+        ToolCall,
+    };
+    Kind kind = Kind::Content;
+    std::string text;
+    int tool_index = 0;
+    ToolCall tool_call;
+};
+
+/**
+ * Stateful streaming parser that detects `<think>`/`</think>` and `<tool_call>`/`</tool_call>`
+ * across arbitrary token chunk boundaries without leaking raw XML tags.
+ */
+class AssistantStreamParser {
+public:
+    std::vector<StreamDeltaEvent> feed(std::string_view chunk);
+    std::vector<StreamDeltaEvent> finish();
+
+    [[nodiscard]] bool has_tool_calls() const noexcept { return tool_call_count_ > 0; }
+
+private:
+    enum class Mode { Content, Reasoning, ToolCall };
+    Mode mode_ = Mode::Content;
+    std::string buf_;
+    int tool_call_count_ = 0;
+    bool trim_next_content_ws_ = false;
+};
 
 struct ServerConfig {
     std::string host = "127.0.0.1";

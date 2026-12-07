@@ -18,9 +18,27 @@ enum class ChatTemplateFamily {
     Ling,
 };
 
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;  // JSON-encoded arguments string
+};
+
+struct ToolFunctionDef {
+    std::string name;
+    std::string description;
+    std::string parameters_json;  // JSON schema string (e.g. "{\"type\":\"object\",...}")
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
+    std::vector<ToolCall> tool_calls;
+    std::string tool_call_id;
+    std::string name;
+
+    ChatMessage() = default;
+    ChatMessage(std::string r, std::string c) : role(std::move(r)), content(std::move(c)) {}
 };
 
 [[nodiscard]] ChatTemplateFamily parse_chat_template_name(std::string_view name);
@@ -38,6 +56,15 @@ struct ChatMessage {
  */
 [[nodiscard]] std::string format_chat_messages(ChatTemplateFamily family,
                                                const std::vector<ChatMessage>& messages,
+                                               bool add_generation_prompt = true);
+
+/**
+ * Formats messages with optional OpenAI-style function tool definitions and tool_choice.
+ */
+[[nodiscard]] std::string format_chat_messages(ChatTemplateFamily family,
+                                               const std::vector<ChatMessage>& messages,
+                                               const std::vector<ToolFunctionDef>& tools,
+                                               std::string_view tool_choice = "auto",
                                                bool add_generation_prompt = true);
 
 }  // namespace onion_gguf

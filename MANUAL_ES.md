@@ -164,6 +164,9 @@ Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-
 | **`onion-gguf` CUDA0 + Turbo RAM Fijada** (`Qwen3-30B-A3B-Q4_K_M`, 18 GB) | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94× vs LM Studio)* |
 | **`onion-gguf` CUDA0 + PLE Cero-VRAM** (`Qwen4-35B-A3B-AD-IQ2_XS`, 256 expertos + 11 GiB PLE en disco) | **`0.389 ms`** *(PLE `io_uring`)* | **`1.68 ms`** | **`73.49 ms`** | **12.384 tok/s** *(**3.23× vs LM Studio**)* |
 
+**Resultados en AMD Radeon RX 580 (`RADV POLARIS10`, 8 GB VRAM) — `Qwen2.5-Coder-3B-Instruct-Q4_K_M` (`--vram-budget 6000 --kv-offload vram --greedy`, `[Static Graph: ON]`, `KV Cache: f16 (auto)`):**
+- **Rendimiento:** **48.402 tok/s** (`Avg GPU Compute: 19.390 ms/tok`, `Avg Wall Time: 20.660 ms/tok`)
+
 ### Streaming Híbrido por Capas (Simulación de GPU de 4 GB)
 ```bash
 ./build/onion-gguf-cli \
@@ -191,7 +194,7 @@ Inicia el servidor una vez para fijar capas en VRAM y mantener `io_uring` listo 
 | `OPTIONS *` | Omitida | Respuesta inmediata `204 No Content` CORS preflight (`Access-Control-Max-Age: 86400`) |
 | `GET /health` | Opcional | Devuelve `{"status":"ok","backend":"Vulkan0","pinned_layers":36,"total_layers":36}` |
 | `GET /v1/models` | Opcional | Lista de modelos en formato OpenAI |
-| `POST /v1/chat/completions` | Opcional | Completaciones ChatML multi-turno (`stream: true` SSE o JSON síncrono) |
+| `POST /v1/chat/completions` | Opcional | Completaciones multi-turno con `reasoning_content` (`<think>`) y `tools` / `tool_calls` (`stream: true` SSE o JSON) |
 
 ### Ejemplos con `curl`
 
@@ -219,10 +222,11 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-### Conexión desde Open WebUI, Chatbox o WebUIs en Red Local (LAN)
+### Conexión desde Open WebUI, Cline, Roo Code, OpenCode o WebUIs en Red Local (LAN)
 1. Ejecuta el servidor con `--host 0.0.0.0 --port 8080 --cors-origin "*"` (o especifica `--cors-origin http://localhost:5173`).
 2. Configura la URL base de OpenAI en tu cliente como `http://<ip-servidor>:8080/v1` y el modelo `onion-gguf`.
 3. Todas las respuestas (`204`, `200`, `401`, `404`, `429`, `500` y `text/event-stream`) incluyen encabezados CORS completos (`Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Cache-Control`).
+4. **Razonamiento (`reasoning_content`) y Llamadas a Herramientas (`tools` / `tool_calls`):** Los bloques `<think>...</think>` se extraen automáticamente a `reasoning_content` (y `delta.reasoning_content` en SSE), mientras que `tools`, `tool_choice`, mensajes `role: "tool"` y respuestas `<tool_call>...</tool_call>` se mapean de forma nativa a `tool_calls` con `finish_reason: "tool_calls"`.
 
 ---
 

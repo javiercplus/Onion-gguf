@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <stdexcept>
 
 namespace onion_gguf {
@@ -12,6 +13,94 @@ std::string to_lower_copy(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string json_escape_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string build_tools_system_block(const std::vector<ToolFunctionDef>& tools,
+                                     std::string_view tool_choice) {
+    if (tools.empty() || tool_choice == "none") {
+        return {};
+    }
+    std::string out =
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>\n";
+    for (const auto& t : tools) {
+        out += "{\"type\":\"function\",\"function\":{\"name\":\"";
+        out += json_escape_str(t.name);
+        out += "\"";
+        if (!t.description.empty()) {
+            out += ",\"description\":\"";
+            out += json_escape_str(t.description);
+            out += "\"";
+        }
+        out += ",\"parameters\":";
+        out += t.parameters_json.empty() ? "{}" : t.parameters_json;
+        out += "}}\n";
+    }
+    out +=
+        "</tools>\n\n"
+        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        "<tool_call>\n"
+        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+        "</tool_call>";
+
+    if (tool_choice == "required") {
+        out += "\n\nYou MUST call at least one tool in your response using <tool_call>...</tool_call>.";
+    } else if (!tool_choice.empty() && tool_choice != "auto") {
+        out += "\n\nYou MUST call the function \"";
+        out += tool_choice;
+        out += "\" using <tool_call>...</tool_call>.";
+    }
+    return out;
+}
+
+std::string format_assistant_content(const ChatMessage& m) {
+    std::string out = m.content;
+    for (const auto& tc : m.tool_calls) {
+        if (!out.empty()) {
+            out += "\n";
+        }
+        out += "<tool_call>\n{\"name\":\"";
+        out += json_escape_str(tc.name);
+        out += "\",\"arguments\":";
+        out += tc.arguments.empty() ? "{}" : tc.arguments;
+        out += "}\n</tool_call>";
+    }
+    return out;
+}
+
+std::string format_tool_response_content(const ChatMessage& m) {
+    std::string out = "<tool_response>\n";
+    out += m.content;
+    out += "\n</tool_response>";
     return out;
 }
 
@@ -104,20 +193,62 @@ ChatTemplateFamily detect_chat_template(std::string_view gguf_template,
 std::string format_chat_messages(ChatTemplateFamily family,
                                  const std::vector<ChatMessage>& messages,
                                  bool add_generation_prompt) {
+    return format_chat_messages(family, messages, {}, "auto", add_generation_prompt);
+}
+
+std::string format_chat_messages(ChatTemplateFamily family,
+                                 const std::vector<ChatMessage>& messages,
+                                 const std::vector<ToolFunctionDef>& tools,
+                                 std::string_view tool_choice,
+                                 bool add_generation_prompt) {
     if (family == ChatTemplateFamily::Auto) {
         family = ChatTemplateFamily::ChatML;
+    }
+
+    const std::string tools_block = build_tools_system_block(tools, tool_choice);
+    std::vector<ChatMessage> effective;
+    effective.reserve(messages.size() + (tools_block.empty() ? 0 : 1));
+    if (!tools_block.empty()) {
+        if (!messages.empty() && messages.front().role == "system") {
+            ChatMessage sys = messages.front();
+            if (!sys.content.empty()) {
+                sys.content += "\n\n";
+            }
+            sys.content += tools_block;
+            effective.push_back(std::move(sys));
+            for (size_t i = 1; i < messages.size(); ++i) {
+                effective.push_back(messages[i]);
+            }
+        } else {
+            effective.push_back(ChatMessage{"system", tools_block});
+            for (const auto& m : messages) {
+                effective.push_back(m);
+            }
+        }
+    } else {
+        effective = messages;
     }
 
     std::string out;
     switch (family) {
         case ChatTemplateFamily::ChatML:
         case ChatTemplateFamily::Auto: {
-            for (const auto& m : messages) {
-                out += "<|im_start|>";
-                out += m.role;
-                out += "\n";
-                out += m.content;
-                out += "<|im_end|>\n";
+            for (const auto& m : effective) {
+                if (m.role == "tool") {
+                    out += "<|im_start|>user\n";
+                    out += format_tool_response_content(m);
+                    out += "<|im_end|>\n";
+                } else if (m.role == "assistant") {
+                    out += "<|im_start|>assistant\n";
+                    out += format_assistant_content(m);
+                    out += "<|im_end|>\n";
+                } else {
+                    out += "<|im_start|>";
+                    out += m.role;
+                    out += "\n";
+                    out += m.content;
+                    out += "<|im_end|>\n";
+                }
             }
             if (add_generation_prompt) {
                 out += "<|im_start|>assistant\n";
@@ -126,12 +257,22 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::Llama3: {
-            for (const auto& m : messages) {
-                out += "<|start_header_id|>";
-                out += m.role;
-                out += "<|end_header_id|>\n\n";
-                out += m.content;
-                out += "<|eot_id|>";
+            for (const auto& m : effective) {
+                if (m.role == "tool") {
+                    out += "<|start_header_id|>ipython<|end_header_id|>\n\n";
+                    out += format_tool_response_content(m);
+                    out += "<|eot_id|>";
+                } else if (m.role == "assistant") {
+                    out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+                    out += format_assistant_content(m);
+                    out += "<|eot_id|>";
+                } else {
+                    out += "<|start_header_id|>";
+                    out += m.role;
+                    out += "<|end_header_id|>\n\n";
+                    out += m.content;
+                    out += "<|eot_id|>";
+                }
             }
             if (add_generation_prompt) {
                 out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
@@ -141,7 +282,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
 
         case ChatTemplateFamily::Gemma: {
             std::string pending_sys;
-            for (const auto& m : messages) {
+            for (const auto& m : effective) {
                 if (m.role == "system") {
                     if (!pending_sys.empty()) pending_sys += "\n";
                     pending_sys += m.content;
@@ -156,7 +297,13 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += "\n\n";
                     pending_sys.clear();
                 }
-                out += m.content;
+                if (m.role == "assistant") {
+                    out += format_assistant_content(m);
+                } else if (m.role == "tool") {
+                    out += format_tool_response_content(m);
+                } else {
+                    out += m.content;
+                }
                 out += "<end_of_turn>\n";
             }
             if (!pending_sys.empty()) {
@@ -170,20 +317,20 @@ std::string format_chat_messages(ChatTemplateFamily family,
 
         case ChatTemplateFamily::Mistral: {
             std::string pending_sys;
-            for (const auto& m : messages) {
+            for (const auto& m : effective) {
                 if (m.role == "system") {
                     if (!pending_sys.empty()) pending_sys += "\n";
                     pending_sys += m.content;
-                } else if (m.role == "user") {
+                } else if (m.role == "user" || m.role == "tool") {
                     out += "[INST] ";
                     if (!pending_sys.empty()) {
                         out += pending_sys + "\n\n";
                         pending_sys.clear();
                     }
-                    out += m.content;
+                    out += (m.role == "tool") ? format_tool_response_content(m) : m.content;
                     out += " [/INST]";
                 } else {
-                    out += m.content;
+                    out += format_assistant_content(m);
                     out += "</s>";
                 }
             }
@@ -191,16 +338,16 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::DeepSeek: {
-            for (const auto& m : messages) {
+            for (const auto& m : effective) {
                 if (m.role == "system") {
                     out += m.content;
                     out += "\n\n";
-                } else if (m.role == "user") {
+                } else if (m.role == "user" || m.role == "tool") {
                     out += "<|User|>";
-                    out += m.content;
+                    out += (m.role == "tool") ? format_tool_response_content(m) : m.content;
                 } else {
                     out += "<|Assistant|>";
-                    out += m.content;
+                    out += format_assistant_content(m);
                     out += "<|end_of_sentence|>";
                 }
             }
@@ -211,11 +358,17 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::Harmony: {
-            for (const auto& m : messages) {
+            for (const auto& m : effective) {
                 out += "<|start|>";
                 out += m.role;
                 out += "<|message|>";
-                out += m.content;
+                if (m.role == "assistant") {
+                    out += format_assistant_content(m);
+                } else if (m.role == "tool") {
+                    out += format_tool_response_content(m);
+                } else {
+                    out += m.content;
+                }
                 out += "<|end|>";
             }
             if (add_generation_prompt) {
@@ -225,12 +378,22 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::Granite: {
-            for (const auto& m : messages) {
-                out += "<|start_of_role|>";
-                out += m.role;
-                out += "<|end_of_role|>";
-                out += m.content;
-                out += "<|end_of_text|>\n";
+            for (const auto& m : effective) {
+                if (m.role == "tool") {
+                    out += "<|start_of_role|>tool_response<|end_of_role|>";
+                    out += m.content;
+                    out += "<|end_of_text|>\n";
+                } else if (m.role == "assistant") {
+                    out += "<|start_of_role|>assistant<|end_of_role|>";
+                    out += format_assistant_content(m);
+                    out += "<|end_of_text|>\n";
+                } else {
+                    out += "<|start_of_role|>";
+                    out += m.role;
+                    out += "<|end_of_role|>";
+                    out += m.content;
+                    out += "<|end_of_text|>\n";
+                }
             }
             if (add_generation_prompt) {
                 out += "<|start_of_role|>assistant<|end_of_role|>";
@@ -239,15 +402,20 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::Ling: {
-            for (const auto& m : messages) {
+            for (const auto& m : effective) {
                 if (m.role == "system") {
                     out += "<role>SYSTEM</role>";
+                    out += m.content;
                 } else if (m.role == "assistant") {
                     out += "<role>ASSISTANT</role>";
+                    out += format_assistant_content(m);
+                } else if (m.role == "tool") {
+                    out += "<role>HUMAN</role>";
+                    out += format_tool_response_content(m);
                 } else {
                     out += "<role>HUMAN</role>";
+                    out += m.content;
                 }
-                out += m.content;
                 out += "<|role_end|>";
             }
             if (add_generation_prompt) {
