@@ -161,6 +161,11 @@ target_link_libraries(test_phase11_ling_granite PRIVATE onion_gguf)
 target_compile_options(test_phase11_ling_granite PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase11_ling_granite COMMAND test_phase11_ling_granite)
 
+add_executable(test_phase12_qwen25 tests/test_phase12_qwen25.cpp)
+target_link_libraries(test_phase12_qwen25 PRIVATE onion_gguf)
+target_compile_options(test_phase12_qwen25 PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase12_qwen25 COMMAND test_phase12_qwen25)
+
 add_executable(onion-gguf-cli src/cli_main.cpp)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)
