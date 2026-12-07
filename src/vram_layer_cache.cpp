@@ -25,6 +25,9 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
     size_t max_io = kDirectIoBlockSize;
 
     for (const auto& layer : layers) {
+        if (layer.is_nextn) {
+            continue;
+        }
         size_t layer_bytes = 0;
         for (const auto& t : layer.tensors) {
             layer_bytes += padded_tensor_vram_bytes(t.type, t.ne[0], t.raw_size, align);

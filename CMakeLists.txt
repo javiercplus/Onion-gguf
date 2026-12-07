@@ -60,6 +60,7 @@ add_library(onion_gguf STATIC
     src/vram_layer_cache.cpp
     src/expert_tier_cache.cpp
     src/kv_cache.cpp
+    src/recurrent_state.cpp
     src/moe_router.cpp
     src/sampler.cpp
     src/chat_template.cpp

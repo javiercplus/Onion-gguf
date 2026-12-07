@@ -5,6 +5,7 @@
 #include "onion_gguf/io_uring_reader.hpp"
 #include "onion_gguf/kv_cache.hpp"
 #include "onion_gguf/memory_pool.hpp"
+#include "onion_gguf/recurrent_state.hpp"
 #include "onion_gguf/vram_layer_cache.hpp"
 #include "onion_gguf/vram_ring_buffer.hpp"
 
@@ -123,7 +124,10 @@ public:
                          std::vector<std::vector<float>>& out_logits,
                          TelemetryReport& telemetry);
 
-    void reset_kv_cache() { kv_cache_.clear(); }
+    void reset_kv_cache() {
+        kv_cache_.clear();
+        recurrent_state_.clear();
+    }
     [[nodiscard]] size_t match_kv_prefix(std::span<const int32_t> prompt_tokens) const noexcept {
         return kv_cache_.match_prefix(prompt_tokens);
     }
@@ -148,6 +152,7 @@ public:
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
     [[nodiscard]] size_t kv_cache_vram_bytes() const noexcept { return kv_cache_.vram_bytes(); }
+    [[nodiscard]] size_t recurrent_state_vram_bytes() const noexcept { return recurrent_state_.vram_bytes(); }
     [[nodiscard]] size_t kv_cache_ram_bytes() const noexcept { return kv_cache_.ram_bytes(); }
     [[nodiscard]] KvOffloadMode kv_offload_mode() const noexcept { return kv_cache_.offload_mode(); }
     [[nodiscard]] bool is_kv_ram_pinned() const noexcept { return kv_cache_.is_ram_pinned(); }
@@ -194,6 +199,12 @@ private:
                                  bool pinned,
                                  std::vector<std::vector<float>>& hiddens,
                                  TelemetryReport& telemetry);
+    void execute_qwen4exp_layer(int layer_idx,
+                                int32_t pos,
+                                size_t vram_slot,
+                                bool pinned,
+                                std::vector<float>& hidden,
+                                TelemetryReport& telemetry);
     void compute_logits(const std::vector<float>& hidden, std::vector<float>& out_logits);
 
     ggml_backend_ptr compute_backend_;
@@ -206,6 +217,8 @@ private:
     PinnedHostPool host_pool_;
     VramRingBuffer vram_ring_;
     KvCache kv_cache_;
+    RecurrentState recurrent_state_;
+    std::vector<int> kv_layer_map_;
     VramLayerCache vram_cache_;
     ExpertTierCache expert_cache_;
 

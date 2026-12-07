@@ -35,6 +35,9 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                                  const std::vector<std::pair<int, int>>& priority_order) {
     const auto& layers = index.layers();
     for (const auto& layer : layers) {
+        if (layer.is_nextn) {
+            continue;
+        }
         if (layer.moe.is_moe && layer.moe.n_experts > 0) {
             total_experts_ += static_cast<size_t>(layer.moe.n_experts);
         }
@@ -98,7 +101,7 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
         }
     }
     for (const auto& layer : layers) {
-        if (!layer.moe.is_moe || layer.moe.n_experts <= 0) continue;
+        if (layer.is_nextn || !layer.moe.is_moe || layer.moe.n_experts <= 0) continue;
         for (int e = 0; e < layer.moe.n_experts; ++e) {
             const uint64_t key = make_key(layer.layer_idx, e);
             if (seen.insert(key).second) {
