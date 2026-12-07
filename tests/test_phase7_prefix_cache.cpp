@@ -1,6 +1,8 @@
+#include "onion_gguf/chat_template.hpp"
 #include "onion_gguf/http_server.hpp"
 #include "onion_gguf/pipeline.hpp"
 #include "onion_gguf/raii.hpp"
+#include "onion_gguf/sampler.hpp"
 #include "onion_gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
@@ -328,6 +330,104 @@ void test_phase7_leak_audit(const std::string& path) {
     std::cout << "[PASS] Test 4: Phase 7 FD balance and steady-state heap verified.\n";
 }
 
+void test_modern_sampler_and_chat_templates() {
+    // 1. Min-p filtering: prob < min_p * max_prob must be zeroed out
+    onion_gguf::SamplingConfig minp_cfg;
+    minp_cfg.temp = 1.0f;
+    minp_cfg.top_k = 0;
+    minp_cfg.top_p = 1.0f;
+    minp_cfg.min_p = 0.25f;
+    minp_cfg.repeat_penalty = 1.0f;
+    onion_gguf::Sampler s_minp(minp_cfg);
+    // Logits: 5.0 (dominant), 4.5 (e^-0.5 = 0.606 >= 0.25), 1.0 (e^-4 = 0.018 < 0.25 -> filtered!)
+    const auto probs = s_minp.compute_probs({5.0f, 4.5f, 1.0f, -2.0f});
+    CHECK(probs[0] > 0.0f);
+    CHECK(probs[1] > 0.0f);
+    CHECK(probs[2] == 0.0f);
+    CHECK(probs[3] == 0.0f);
+
+    // 2. Repeat penalty: penalizes previously accepted token so runner-up wins under greedy
+    onion_gguf::SamplingConfig rep_cfg;
+    rep_cfg.greedy = true;
+    rep_cfg.repeat_penalty = 1.5f;
+    rep_cfg.repeat_last_n = 8;
+    onion_gguf::Sampler s_rep(rep_cfg);
+    CHECK(s_rep.sample({3.0f, 2.5f, 0.0f}) == 0);
+    // Token 0 now penalized: 3.0 / 1.5 = 2.0 < 2.5 -> token 1 must win!
+    CHECK(s_rep.sample({3.0f, 2.5f, 0.0f}) == 1);
+
+    // 3. Seed determinism
+    onion_gguf::SamplingConfig seed_cfg;
+    seed_cfg.temp = 0.9f;
+    seed_cfg.seed = 1337ULL;
+    onion_gguf::Sampler sa(seed_cfg);
+    onion_gguf::Sampler sb(seed_cfg);
+    const std::vector<float> flat = {1.0f, 1.1f, 0.9f, 1.05f, 0.95f};
+    for (int i = 0; i < 8; ++i) {
+        CHECK(sa.sample(flat) == sb.sample(flat));
+    }
+
+    // 4. Chat template auto-detection & formatting across all 5 families
+    CHECK(onion_gguf::detect_chat_template("...<|im_start|>user...") == onion_gguf::ChatTemplateFamily::ChatML);
+    CHECK(onion_gguf::detect_chat_template("...<|start_header_id|>...") == onion_gguf::ChatTemplateFamily::Llama3);
+    CHECK(onion_gguf::detect_chat_template("...<start_of_turn>user...") == onion_gguf::ChatTemplateFamily::Gemma);
+    CHECK(onion_gguf::detect_chat_template("...[INST]...") == onion_gguf::ChatTemplateFamily::Mistral);
+    CHECK(onion_gguf::detect_chat_template("...<|User|>...") == onion_gguf::ChatTemplateFamily::DeepSeek);
+
+    const std::vector<onion_gguf::ChatMessage> msgs = {{"system", "Be brief."}, {"user", "Hi"}};
+    CHECK(onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::ChatML, msgs).find("<|im_start|>assistant\n") != std::string::npos);
+    CHECK(onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Llama3, msgs).find("<|start_header_id|>assistant<|end_header_id|>") != std::string::npos);
+    CHECK(onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Gemma, msgs).find("<start_of_turn>model\n") != std::string::npos);
+    CHECK(onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Mistral, msgs).find("[INST] Be brief.\n\nHi [/INST]") != std::string::npos);
+    CHECK(onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::DeepSeek, msgs).find("<|User|>Hi<|Assistant|>") != std::string::npos);
+
+    std::cout << "[PASS] Test 5: Modern Sampler (min-p, repeat-penalty, seed) & 5 chat templates verified.\n";
+}
+
+void test_completions_endpoint_ram_kv_prefix_cache(const std::string& path) {
+    onion_gguf::PipelineConfig pcfg;
+    pcfg.model_path = path;
+    pcfg.ctx_size = 128;
+    pcfg.kv_type = GGML_TYPE_Q8_0;
+    pcfg.kv_offload = onion_gguf::TierPolicy::Ram;
+    pcfg.use_gpu = true;
+
+    onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+    onion_gguf::GgufTokenizer tokenizer;
+
+    onion_gguf::ServerConfig scfg;
+    scfg.port = 0;
+    scfg.prefix_cache = true;
+    onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+    server.start();
+    const uint16_t port = server.bound_port();
+
+    auto post_cmpl = [&](const std::string& prompt_text) {
+        const std::string body =
+            "{\"prompt\":\"" + prompt_text +
+            "\",\"max_tokens\":2,\"temperature\":0.7,\"min_p\":0.05,\"repeat_penalty\":1.1,\"seed\":7}";
+        const std::string req =
+            "POST /v1/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        return http_exchange(port, req);
+    };
+
+    const std::string r1 = post_cmpl("System: You are a C++20 expert. Question: What is RAII?");
+    CHECK(r1.find("200 OK") != std::string::npos);
+    CHECK(r1.find("\"object\":\"text_completion\"") != std::string::npos);
+    CHECK(r1.find("\"cached_tokens\":0") != std::string::npos);
+
+    const std::string r2 = post_cmpl("System: You are a C++20 expert. Question: What is io_uring?");
+    CHECK(r2.find("200 OK") != std::string::npos);
+    CHECK(r2.find("\"cached_tokens\":0") == std::string::npos);  // Must reuse shared prefix > 0
+
+    server.stop();
+    std::cout << "[PASS] Test 6: POST /v1/completions + pinned RAM KV prefix reuse on "
+              << pipeline.backend_name() << " verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -340,6 +440,8 @@ int main() {
     test_branch_divergence_rewind(tmp_path);
     test_server_prefix_cache_multi_turn(tmp_path);
     test_phase7_leak_audit(tmp_path);
+    test_modern_sampler_and_chat_templates();
+    test_completions_endpoint_ram_kv_prefix_cache(tmp_path);
 
     std::cout << "ALL PHASE 7 PREFIX CACHE TESTS PASSED.\n";
     return 0;
