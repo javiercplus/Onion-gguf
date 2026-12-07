@@ -8,6 +8,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace onion_gguf {
@@ -98,5 +99,61 @@ private:
     Sampler sampler_;
     std::mt19937_64 rng_;
 };
+
+/**
+ * Zero-VRAM Prompt Lookup N-gram Index (n = 3..4) for IDE code-editing workloads.
+ * Maintains a delayed hash index of prior 3-grams and 4-grams across prompt + generated
+ * tokens so `append_and_draft()` only matches strictly earlier occurrences.
+ */
+class PromptNgramIndex {
+public:
+    PromptNgramIndex() = default;
+    explicit PromptNgramIndex(std::span<const int32_t> prompt_tokens) { reset(prompt_tokens); }
+
+    void reset(std::span<const int32_t> prompt_tokens);
+    void append(int32_t tok);
+    [[nodiscard]] std::vector<int32_t> draft(size_t max_draft) const;
+    [[nodiscard]] std::vector<int32_t> append_and_draft(int32_t tok, size_t max_draft);
+
+    [[nodiscard]] size_t size() const noexcept { return tokens_.size(); }
+
+private:
+    static uint64_t hash3(int32_t a, int32_t b, int32_t c) noexcept;
+    static uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept;
+    void index_tail_delayed();
+
+    std::vector<int32_t> tokens_;
+    std::unordered_map<uint64_t, size_t> map3_;
+    std::unordered_map<uint64_t, size_t> map4_;
+    size_t indexed_end_ = 0;  // Number of prefix tokens whose trailing n-grams are indexed
+};
+
+struct NgramSpecStats {
+    size_t rounds = 0;
+    size_t proposed = 0;
+    size_t accepted = 0;
+    size_t fallback_steps = 0;
+
+    [[nodiscard]] double acceptance_rate_pct() const noexcept {
+        return proposed > 0
+                   ? (100.0 * static_cast<double>(accepted) / static_cast<double>(proposed))
+                   : 0.0;
+    }
+};
+
+/**
+ * Verifies [last_token, draft_0..draft_{K-1}] in a single batched forward pass,
+ * accepts matching tokens sequentially via `sampler` (exact parity with standard
+ * sampling), emits 1..K+1 tokens, and rolls back KV / recurrent state on rejection.
+ * Returns the number of accepted draft tokens (0..K).
+ */
+int verify_ngram_draft(DoubleBufferedPipeline& pipeline,
+                       Sampler& sampler,
+                       int32_t last_token,
+                       int32_t& cur_pos,
+                       std::span<const int32_t> draft_tokens,
+                       std::vector<int32_t>& out_emitted,
+                       TelemetryReport& rep,
+                       NgramSpecStats* stats = nullptr);
 
 }  // namespace onion_gguf
