@@ -89,6 +89,9 @@ struct PipelineConfig {
     BackendPreference backend = BackendPreference::Auto;
     bool flash_attn = true;
     bool pinned_dma = true;
+    bool use_mmap = true;
+    size_t hybrid_prefill_threshold = 32;  // >= N tokens runs RAM-resident MoE experts on CPU-AVX2
+    bool verbose = false;
     int n_threads = 0;                   // 0 = auto-detect physical CPU cores (fallback: hw_concurrency / 2)
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
     std::string expert_map_load_path;
@@ -144,6 +147,15 @@ public:
     [[nodiscard]] size_t kv_cached_token_count() const noexcept {
         return kv_cache_.cached_tokens().size();
     }
+    [[nodiscard]] bool supports_kv_snapshot() const noexcept {
+        return recurrent_state_.vram_bytes() == 0;
+    }
+    [[nodiscard]] KvSnapshot export_kv_snapshot(size_t n_tokens) const {
+        return kv_cache_.export_prefix_snapshot(n_tokens);
+    }
+    void import_kv_snapshot(const KvSnapshot& snap, size_t n_tokens) {
+        kv_cache_.import_prefix_snapshot(snap, n_tokens);
+    }
 
     [[nodiscard]] const GgufIndex& index() const noexcept { return index_; }
     [[nodiscard]] const char* backend_name() const noexcept {
@@ -160,6 +172,10 @@ public:
     [[nodiscard]] static int resolve_cpu_threads(int requested) noexcept;
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
+    [[nodiscard]] bool is_mmap_active() const noexcept { return mmap_file_.valid(); }
+    [[nodiscard]] bool expert_ram_mapped() const noexcept { return expert_cache_.ram_mapped(); }
+    [[nodiscard]] size_t hybrid_prefill_threshold() const noexcept { return hybrid_prefill_threshold_; }
+    [[nodiscard]] bool is_verbose() const noexcept { return verbose_; }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
     [[nodiscard]] size_t ram_layers() const noexcept { return vram_cache_.ram_layer_count(); }
@@ -207,6 +223,7 @@ private:
     void load_resident_tensors();
     void enqueue_prefetch(int layer_idx, size_t host_slot);
     void io_worker_loop(std::stop_token stoken);
+    void mmap_warmup_loop(std::stop_token stoken);
 
     void embed_token(int32_t token_id, std::vector<float>& out_hidden);
     void execute_dense_layer(int layer_idx, int32_t pos, size_t vram_slot, bool pinned, std::vector<float>& hidden);
@@ -243,6 +260,7 @@ private:
     int gpu_device_ = 0;
     int n_threads_ = 1;
     GgufIndex index_;
+    MappedFile mmap_file_;
     IoUringReader reader_;
     PinnedHostPool host_pool_;
     VramRingBuffer vram_ring_;
@@ -269,6 +287,8 @@ private:
     size_t expert_ram_budget_ = 0;
     size_t expert_cap_bytes_ = 0;
     bool allow_pinned_dma_ = true;
+    size_t hybrid_prefill_threshold_ = 32;
+    bool verbose_ = false;
     std::string expert_map_save_path_;
     std::vector<std::vector<uint64_t>> expert_freq_;
     size_t profiled_tokens_ = 0;
@@ -320,6 +340,7 @@ private:
     std::queue<IoTask> io_queue_;
     bool io_stop_ = false;
     std::exception_ptr io_error_;
+    std::jthread warmup_thread_;
     std::jthread io_thread_;
 };
 

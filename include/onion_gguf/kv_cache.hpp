@@ -20,6 +20,19 @@ enum class KvOffloadMode {
     Disk,
 };
 
+struct KvSnapshot {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<uint8_t>> k_data;
+    std::vector<std::vector<uint8_t>> v_data;
+
+    [[nodiscard]] size_t total_bytes() const noexcept {
+        size_t sum = 0;
+        for (const auto& k : k_data) sum += k.size();
+        for (const auto& v : v_data) sum += v.size();
+        return sum;
+    }
+};
+
 /**
  * Persistent per-layer KV cache (F16 or Q8_0) for autoregressive decoding.
  * Supports full VRAM residency, pinned host RAM offload (PCIe DMA), and
@@ -64,6 +77,9 @@ public:
     void record_token(int32_t token_id, int32_t pos);
     [[nodiscard]] const std::vector<int32_t>& cached_tokens() const noexcept { return cached_tokens_; }
 
+    [[nodiscard]] KvSnapshot export_prefix_snapshot(size_t n_tokens) const;
+    void import_prefix_snapshot(const KvSnapshot& snap, size_t n_tokens);
+
     void prepare_layer_kv(int layer_idx, int32_t pos);
     void commit_layer_kv(int layer_idx, int32_t pos);
 
@@ -97,6 +113,10 @@ public:
 
 private:
     [[nodiscard]] uint8_t* ram_layer_ptr(int layer_idx, int is_v) noexcept {
+        const size_t idx = static_cast<size_t>(layer_idx * 2 + is_v);
+        return ram_store_.data() + idx * layer_aligned_bytes_;
+    }
+    [[nodiscard]] const uint8_t* ram_layer_ptr(int layer_idx, int is_v) const noexcept {
         const size_t idx = static_cast<size_t>(layer_idx * 2 + is_v);
         return ram_store_.data() + idx * layer_aligned_bytes_;
     }

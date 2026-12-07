@@ -239,6 +239,80 @@ void KvCache::record_token(int32_t token_id, int32_t pos) {
     }
 }
 
+KvSnapshot KvCache::export_prefix_snapshot(size_t n_tokens) const {
+    KvSnapshot snap;
+    const size_t count = std::min({n_tokens, cached_tokens_.size(), ctx_size_});
+    if (count == 0 || n_layers_ <= 0 || row_bytes_ == 0) {
+        return snap;
+    }
+    const size_t copy_bytes = count * row_bytes_;
+    snap.tokens.assign(cached_tokens_.begin(), cached_tokens_.begin() + static_cast<std::ptrdiff_t>(count));
+    snap.k_data.resize(static_cast<size_t>(n_layers_));
+    snap.v_data.resize(static_cast<size_t>(n_layers_));
+
+    for (int l = 0; l < n_layers_; ++l) {
+        auto& kd = snap.k_data[static_cast<size_t>(l)];
+        auto& vd = snap.v_data[static_cast<size_t>(l)];
+        kd.resize(copy_bytes);
+        vd.resize(copy_bytes);
+        if (offload_mode_ == KvOffloadMode::Vram) {
+            ggml_backend_tensor_get(k_caches_[static_cast<size_t>(l)], kd.data(), 0, copy_bytes);
+            ggml_backend_tensor_get(v_caches_[static_cast<size_t>(l)], vd.data(), 0, copy_bytes);
+        } else if (offload_mode_ == KvOffloadMode::Ram) {
+            std::memcpy(kd.data(), ram_layer_ptr(l, 0), copy_bytes);
+            std::memcpy(vd.data(), ram_layer_ptr(l, 1), copy_bytes);
+        } else {
+            const size_t aligned_read = align_up_size(copy_bytes, kDirectIoBlockSize);
+            AlignedHostBuffer tmp(aligned_read, false);
+            const uint64_t k_off = static_cast<uint64_t>(l * 2) * layer_aligned_bytes_;
+            const uint64_t v_off = static_cast<uint64_t>(l * 2 + 1) * layer_aligned_bytes_;
+            pread_all(spill_fd_.get(), tmp.data(), aligned_read, k_off);
+            std::memcpy(kd.data(), tmp.data(), copy_bytes);
+            pread_all(spill_fd_.get(), tmp.data(), aligned_read, v_off);
+            std::memcpy(vd.data(), tmp.data(), copy_bytes);
+        }
+    }
+    return snap;
+}
+
+void KvCache::import_prefix_snapshot(const KvSnapshot& snap, size_t n_tokens) {
+    const size_t count = std::min({n_tokens, snap.tokens.size(), ctx_size_});
+    if (count == 0 || n_layers_ <= 0 || row_bytes_ == 0 ||
+        snap.k_data.size() != static_cast<size_t>(n_layers_) ||
+        snap.v_data.size() != static_cast<size_t>(n_layers_)) {
+        clear();
+        return;
+    }
+    const size_t copy_bytes = count * row_bytes_;
+    for (int l = 0; l < n_layers_; ++l) {
+        const auto& kd = snap.k_data[static_cast<size_t>(l)];
+        const auto& vd = snap.v_data[static_cast<size_t>(l)];
+        if (kd.size() < copy_bytes || vd.size() < copy_bytes) {
+            clear();
+            return;
+        }
+        if (offload_mode_ == KvOffloadMode::Vram) {
+            ggml_backend_tensor_set(k_caches_[static_cast<size_t>(l)], kd.data(), 0, copy_bytes);
+            ggml_backend_tensor_set(v_caches_[static_cast<size_t>(l)], vd.data(), 0, copy_bytes);
+        } else if (offload_mode_ == KvOffloadMode::Ram) {
+            std::memcpy(ram_layer_ptr(l, 0), kd.data(), copy_bytes);
+            std::memcpy(ram_layer_ptr(l, 1), vd.data(), copy_bytes);
+        } else {
+            const size_t aligned_write = align_up_size(copy_bytes, kDirectIoBlockSize);
+            AlignedHostBuffer tmp(aligned_write, false);
+            std::memset(tmp.data(), 0, aligned_write);
+            const uint64_t k_off = static_cast<uint64_t>(l * 2) * layer_aligned_bytes_;
+            const uint64_t v_off = static_cast<uint64_t>(l * 2 + 1) * layer_aligned_bytes_;
+            std::memcpy(tmp.data(), kd.data(), copy_bytes);
+            pwrite_all(spill_fd_.get(), tmp.data(), aligned_write, k_off);
+            std::memset(tmp.data(), 0, aligned_write);
+            std::memcpy(tmp.data(), vd.data(), copy_bytes);
+            pwrite_all(spill_fd_.get(), tmp.data(), aligned_write, v_off);
+        }
+    }
+    cached_tokens_.assign(snap.tokens.begin(), snap.tokens.begin() + static_cast<std::ptrdiff_t>(count));
+}
+
 void KvCache::prepare_layer_kv(int layer_idx, int32_t pos) {
     if (offload_mode_ == KvOffloadMode::Vram || pos <= 0) {
         return;
