@@ -4,7 +4,6 @@
   <img src="https://dl.javierc.online/wtfpl-babe/wtfpl-babe-badge.png" alt="License: WTFPL-BABE" height="28">
 </a>
 
-> **[github.com/javiercplus/onion-gguf](https://github.com/javiercplus/onion-gguf)**
 
 C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA / Vulkan**, built to run large dense and MoE models on modest GPUs and tiered storage by peeling and streaming layers like an onion.
 
