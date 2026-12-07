@@ -48,6 +48,9 @@ struct StreamDeltaEvent {
  */
 class AssistantStreamParser {
 public:
+    explicit AssistantStreamParser(bool tools_active = false) noexcept
+        : tools_active_(tools_active) {}
+
     std::vector<StreamDeltaEvent> feed(std::string_view chunk);
     std::vector<StreamDeltaEvent> finish();
 
@@ -55,6 +58,7 @@ public:
 
 private:
     enum class Mode { Content, Reasoning, ToolCall };
+    bool tools_active_ = false;
     Mode mode_ = Mode::Content;
     std::string buf_;
     int tool_call_count_ = 0;

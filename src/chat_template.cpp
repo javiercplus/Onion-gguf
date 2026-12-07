@@ -67,8 +67,6 @@ std::string build_tools_system_block(const std::vector<ToolFunctionDef>& tools,
     }
     out +=
         "</tools>\n\n"
-        "Only invoke a tool when the user's request genuinely requires an external action or lookup; "
-        "for normal conversation or writing code directly in chat, answer normally in plain text/markdown without calling any tool.\n\n"
         "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
         "<tool_call>\n"
         "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"

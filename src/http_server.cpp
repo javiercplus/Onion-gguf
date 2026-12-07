@@ -399,6 +399,38 @@ bool is_strict_prefix(std::string_view prefix, std::string_view full) noexcept {
     return prefix.size() < full.size() && full.substr(0, prefix.size()) == prefix;
 }
 
+size_t find_balanced_json_end(std::string_view s) noexcept {
+    int depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else {
+            if (c == '"') {
+                in_string = true;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}') {
+                --depth;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+    }
+    return std::string_view::npos;
+}
+
 }  // namespace
 
 std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk) {
@@ -439,31 +471,127 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 }
             }
 
-            const size_t lt = buf_.find('<');
-            if (lt == std::string::npos) {
+            const size_t trigger = tools_active_
+                                       ? buf_.find_first_of("<{`")
+                                       : buf_.find('<');
+            if (trigger == std::string::npos) {
                 emit_text(StreamDeltaEvent::Kind::Content, buf_);
                 buf_.clear();
                 break;
             }
-            if (lt > 0) {
-                emit_text(StreamDeltaEvent::Kind::Content, std::string_view(buf_).substr(0, lt));
-                buf_.erase(0, lt);
+            if (trigger > 0) {
+                emit_text(StreamDeltaEvent::Kind::Content, std::string_view(buf_).substr(0, trigger));
+                buf_.erase(0, trigger);
             }
-            if (buf_.starts_with(kThinkOpen)) {
-                buf_.erase(0, kThinkOpen.size());
-                mode_ = Mode::Reasoning;
-                continue;
+            if (buf_[0] == '<') {
+                if (buf_.starts_with(kThinkOpen)) {
+                    buf_.erase(0, kThinkOpen.size());
+                    mode_ = Mode::Reasoning;
+                    continue;
+                }
+                if (buf_.starts_with(kToolOpen)) {
+                    buf_.erase(0, kToolOpen.size());
+                    mode_ = Mode::ToolCall;
+                    continue;
+                }
+                if (is_strict_prefix(buf_, kThinkOpen) || is_strict_prefix(buf_, kToolOpen)) {
+                    break;
+                }
+                emit_text(StreamDeltaEvent::Kind::Content, "<");
+                buf_.erase(0, 1);
+            } else if (buf_[0] == '{') {
+                // Quick check: if first non-ws char after '{' is not '"' or '}', it's not a JSON object.
+                size_t p = 1;
+                while (p < buf_.size() && std::isspace(static_cast<unsigned char>(buf_[p]))) {
+                    ++p;
+                }
+                if (p == buf_.size()) {
+                    break;
+                }
+                if (buf_[p] != '"' && buf_[p] != '}') {
+                    emit_text(StreamDeltaEvent::Kind::Content, "{");
+                    buf_.erase(0, 1);
+                    continue;
+                }
+                const size_t end_idx = find_balanced_json_end(buf_);
+                if (end_idx == std::string_view::npos) {
+                    break;
+                }
+                const std::string json_str = buf_.substr(0, end_idx + 1);
+                buf_.erase(0, end_idx + 1);
+                ToolCall tc;
+                if (try_parse_tool_call(json_str, tc)) {
+                    if (to_lower_ascii(tc.name) != "none") {
+                        StreamDeltaEvent ev;
+                        ev.kind = StreamDeltaEvent::Kind::ToolCall;
+                        ev.tool_index = tool_call_count_++;
+                        ev.tool_call = std::move(tc);
+                        events.push_back(std::move(ev));
+                    }
+                    trim_next_content_ws_ = true;
+                } else {
+                    emit_text(StreamDeltaEvent::Kind::Content, json_str);
+                }
+            } else {  // buf_[0] == '`'
+                constexpr std::string_view kFence = "```";
+                if (is_strict_prefix(buf_, kFence)) {
+                    break;
+                }
+                if (!buf_.starts_with(kFence)) {
+                    emit_text(StreamDeltaEvent::Kind::Content, "`");
+                    buf_.erase(0, 1);
+                    continue;
+                }
+                const size_t nl_pos = buf_.find('\n', kFence.size());
+                if (nl_pos == std::string::npos) {
+                    if (buf_.size() < 16) {
+                        break;
+                    }
+                    emit_text(StreamDeltaEvent::Kind::Content, kFence);
+                    buf_.erase(0, kFence.size());
+                    continue;
+                }
+                const std::string lang = to_lower_ascii(trim_ascii(
+                    std::string_view(buf_).substr(kFence.size(), nl_pos - kFence.size())));
+                if (!lang.empty() && lang != "json") {
+                    emit_text(StreamDeltaEvent::Kind::Content, std::string_view(buf_).substr(0, nl_pos + 1));
+                    buf_.erase(0, nl_pos + 1);
+                    continue;
+                }
+                size_t body_start = nl_pos + 1;
+                while (body_start < buf_.size() &&
+                       std::isspace(static_cast<unsigned char>(buf_[body_start]))) {
+                    ++body_start;
+                }
+                if (body_start == buf_.size()) {
+                    break;
+                }
+                if (buf_[body_start] != '{') {
+                    emit_text(StreamDeltaEvent::Kind::Content, std::string_view(buf_).substr(0, body_start));
+                    buf_.erase(0, body_start);
+                    continue;
+                }
+                const size_t close_pos = buf_.find(kFence, body_start);
+                if (close_pos == std::string::npos) {
+                    break;
+                }
+                const std::string inner = buf_.substr(nl_pos + 1, close_pos - (nl_pos + 1));
+                const std::string full_block = buf_.substr(0, close_pos + kFence.size());
+                buf_.erase(0, close_pos + kFence.size());
+                ToolCall tc;
+                if (try_parse_tool_call(inner, tc)) {
+                    if (to_lower_ascii(tc.name) != "none") {
+                        StreamDeltaEvent ev;
+                        ev.kind = StreamDeltaEvent::Kind::ToolCall;
+                        ev.tool_index = tool_call_count_++;
+                        ev.tool_call = std::move(tc);
+                        events.push_back(std::move(ev));
+                    }
+                    trim_next_content_ws_ = true;
+                } else {
+                    emit_text(StreamDeltaEvent::Kind::Content, full_block);
+                }
             }
-            if (buf_.starts_with(kToolOpen)) {
-                buf_.erase(0, kToolOpen.size());
-                mode_ = Mode::ToolCall;
-                continue;
-            }
-            if (is_strict_prefix(buf_, kThinkOpen) || is_strict_prefix(buf_, kToolOpen)) {
-                break;
-            }
-            emit_text(StreamDeltaEvent::Kind::Content, "<");
-            buf_.erase(0, 1);
         } else if (mode_ == Mode::Reasoning) {
             const size_t lt = buf_.find('<');
             if (lt == std::string::npos) {
@@ -551,7 +679,7 @@ ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool tools_ac
     ParsedAssistantOutput out;
     out.has_reasoning = (raw.find("<think>") != std::string_view::npos);
 
-    AssistantStreamParser parser;
+    AssistantStreamParser parser(tools_active);
     auto evs = parser.feed(raw);
     auto tail = parser.finish();
     evs.insert(evs.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
@@ -1166,7 +1294,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
-    AssistantStreamParser stream_parser;
+    AssistantStreamParser stream_parser(tools_active);
 
     auto emit_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) -> bool {
         for (const auto& ev : evs) {

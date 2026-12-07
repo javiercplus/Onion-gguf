@@ -578,6 +578,46 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
         CHECK(parsed_inactive.content == bare_fc);
     }
 
+    // 9. AssistantStreamParser automatic interception of bare/fenced JSON tool calls & "none" discard
+    {
+        onion_gguf::AssistantStreamParser parser(/*tools_active=*/true);
+        const std::vector<std::string> chunks = {
+            "{\"function_",
+            "call\":{\"name\":\"get_weather\",",
+            "\"arguments\":{\"city\":\"Paris\"}}}\n",
+            "```",
+            "json\n",
+            "{\"name\":\"read_file\",",
+            "\"arguments\":{\"path\":\"CMakeLists.txt\"}}\n",
+            "```\n",
+            "{\"name\":\"none\",\"arguments\":{}}\n",
+            "```cpp\nint main() { return 0; }\n```",
+        };
+        std::string content;
+        std::vector<onion_gguf::ToolCall> calls;
+        auto collect = [&](const std::vector<onion_gguf::StreamDeltaEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
+                    content += ev.text;
+                } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) {
+                    calls.push_back(ev.tool_call);
+                }
+            }
+        };
+        for (const auto& c : chunks) {
+            collect(parser.feed(c));
+        }
+        collect(parser.finish());
+
+        CHECK(parser.has_tool_calls());
+        CHECK(calls.size() == 2);
+        CHECK(calls[0].name == "get_weather");
+        CHECK(calls[0].arguments == "{\"city\":\"Paris\"}");
+        CHECK(calls[1].name == "read_file");
+        CHECK(calls[1].arguments == "{\"path\":\"CMakeLists.txt\"}");
+        CHECK(content == "```cpp\nint main() { return 0; }\n```");
+    }
+
     std::cout << "[PASS] Test 4: Reasoning (<think>) and Tool Calling (tools/tool_calls) verified.\n";
 }
 
