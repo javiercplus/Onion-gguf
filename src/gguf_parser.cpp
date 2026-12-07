@@ -144,7 +144,8 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     index.hparams_.n_experts      = get_int_kv(ctx.get(), arch + ".expert_count", 0);
     index.hparams_.n_experts_used = get_int_kv(ctx.get(), arch + ".expert_used_count", 0);
     index.hparams_.rms_norm_eps   = get_float_kv(ctx.get(), arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
-    index.hparams_.rope_freq_base = get_float_kv(ctx.get(), arch + ".rope.freq_base", 10000.0f);
+    const float default_rope_base = (arch == "qwen2" || arch == "qwen2moe") ? 1000000.0f : 10000.0f;
+    index.hparams_.rope_freq_base = get_float_kv(ctx.get(), arch + ".rope.freq_base", default_rope_base);
     index.hparams_.rope_dimension_count = get_int_kv(ctx.get(), arch + ".rope.dimension_count", 0);
     index.hparams_.context_length = get_int_kv(ctx.get(), arch + ".context_length", 4096);
 

@@ -126,6 +126,7 @@ void test_vram_pinning_parity(const std::string& path, int n_layers) {
     onion_gguf::PipelineConfig no_pin;
     no_pin.model_path = path;
     no_pin.vram_budget_mb = 0;  // 0 disables pin budget headroom -> streams all layers
+    no_pin.ram_budget_mb = 0;   // 0 disables RAM layer spill -> streams directly from disk
     no_pin.ctx_size = 32;
 
     onion_gguf::DoubleBufferedPipeline p_pinned(full_pin);

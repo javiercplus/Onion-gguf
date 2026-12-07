@@ -151,6 +151,8 @@ public:
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
     [[nodiscard]] size_t pinned_layers() const noexcept { return vram_cache_.pinned_layer_count(); }
+    [[nodiscard]] size_t ram_layers() const noexcept { return vram_cache_.ram_layer_count(); }
+    [[nodiscard]] size_t ram_layers_bytes() const noexcept { return vram_cache_.ram_bytes(); }
     [[nodiscard]] size_t kv_cache_vram_bytes() const noexcept { return kv_cache_.vram_bytes(); }
     [[nodiscard]] size_t recurrent_state_vram_bytes() const noexcept { return recurrent_state_.vram_bytes(); }
     [[nodiscard]] size_t kv_cache_ram_bytes() const noexcept { return kv_cache_.ram_bytes(); }

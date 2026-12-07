@@ -162,6 +162,9 @@ struct ModelHyperparams {
     [[nodiscard]] bool is_mamba2_hybrid() const noexcept {
         return arch == "granitemoehybrid" || arch == "granitehybrid";
     }
+    [[nodiscard]] bool is_qwen2() const noexcept {
+        return arch == "qwen2" || arch == "qwen2moe";
+    }
 };
 
 class GgufIndex {

@@ -688,27 +688,34 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                                      ? (budget_bytes - base_vram - scratch_headroom)
                                      : 0;
 
-    // Non-expert layer pinning policy (--weights-tier)
+    // Non-expert layer 3-tier placement policy (--weights-tier: VRAM -> Pinned RAM -> io_uring Disk)
     const size_t weights_pin_budget =
         (config.weights_tier == TierPolicy::Disk || config.weights_tier == TierPolicy::Ram)
             ? 0
             : leftover_vram;
-    vram_cache_ = VramLayerCache(compute_backend_.get(), index_, reader_, weights_pin_budget);
-
-    // 3-tier MoE expert preloading (--experts-preload + --experts-preload-cap)
-    const size_t vram_after_weights =
-        (leftover_vram > vram_cache_.vram_bytes()) ? (leftover_vram - vram_cache_.vram_bytes()) : 0;
     const size_t ram_after_kv =
         (resolved_ram_budget_bytes_ > kv_cache_.ram_bytes())
             ? (resolved_ram_budget_bytes_ - kv_cache_.ram_bytes())
             : 0;
+    const size_t weights_ram_budget =
+        (config.weights_tier == TierPolicy::Disk || config.weights_tier == TierPolicy::Vram)
+            ? 0
+            : ram_after_kv;
+    vram_cache_ = VramLayerCache(compute_backend_.get(), index_, reader_,
+                                 weights_pin_budget, weights_ram_budget, is_cuda_ && config.pinned_dma);
+
+    // 3-tier MoE expert preloading (--experts-preload + --experts-preload-cap)
+    const size_t vram_after_weights =
+        (leftover_vram > vram_cache_.vram_bytes()) ? (leftover_vram - vram_cache_.vram_bytes()) : 0;
+    const size_t ram_after_weights =
+        (ram_after_kv > vram_cache_.ram_bytes()) ? (ram_after_kv - vram_cache_.ram_bytes()) : 0;
 
     size_t exp_vram_budget = 0;
     size_t exp_ram_budget = 0;
     switch (config.experts_preload) {
         case ExpertPreloadPolicy::Auto:
             exp_vram_budget = vram_after_weights;
-            exp_ram_budget = ram_after_kv;
+            exp_ram_budget = ram_after_weights;
             break;
         case ExpertPreloadPolicy::Vram:
             exp_vram_budget = vram_after_weights;
@@ -716,7 +723,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
             break;
         case ExpertPreloadPolicy::Ram:
             exp_vram_budget = 0;
-            exp_ram_budget = ram_after_kv;
+            exp_ram_budget = ram_after_weights;
             break;
         case ExpertPreloadPolicy::Disk:
         case ExpertPreloadPolicy::None:
@@ -2464,20 +2471,33 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
     }
 
     const int n_layers = index_.hparams().active_layer_count();
-    const int first_stream_layer = static_cast<int>(vram_cache_.pinned_layer_count());
-    if (first_stream_layer < n_layers) {
-        enqueue_prefetch(first_stream_layer, static_cast<size_t>(first_stream_layer % 2));
+    const int first_disk_layer = static_cast<int>(vram_cache_.pinned_layer_count() + vram_cache_.ram_layer_count());
+    if (first_disk_layer < n_layers) {
+        enqueue_prefetch(first_disk_layer, static_cast<size_t>(first_disk_layer % 2));
     }
 
     for (int L = 0; L < n_layers; ++L) {
         const bool pinned = vram_cache_.is_pinned(L);
+        const bool in_ram = vram_cache_.is_in_ram(L);
         const size_t cur_slot = static_cast<size_t>(L % 2);
         const LayerPlan& plan = index_.layers().at(static_cast<size_t>(L));
         if (plan.is_nextn) {
             continue;
         }
 
-        if (!pinned) {
+        if (!pinned && in_ram) {
+            vram_ring_.wait_compute_done(cur_slot);
+            vram_ring_.bind_layer(cur_slot, plan);
+
+            const auto dma_t0 = Clock::now();
+            ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+            vram_ring_.upload_slot_async_ptrs(cur_slot, xfer, plan, vram_cache_.ram_tensor_ptrs(L));
+            const auto dma_t1 = Clock::now();
+
+            telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+            telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+            vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
+        } else if (!pinned) {
             if (L + 1 < n_layers) {
                 enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));
             }
@@ -2577,20 +2597,33 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
     }
 
     const int n_layers = index_.hparams().active_layer_count();
-    const int first_stream_layer = static_cast<int>(vram_cache_.pinned_layer_count());
-    if (first_stream_layer < n_layers) {
-        enqueue_prefetch(first_stream_layer, static_cast<size_t>(first_stream_layer % 2));
+    const int first_disk_layer = static_cast<int>(vram_cache_.pinned_layer_count() + vram_cache_.ram_layer_count());
+    if (first_disk_layer < n_layers) {
+        enqueue_prefetch(first_disk_layer, static_cast<size_t>(first_disk_layer % 2));
     }
 
     for (int L = 0; L < n_layers; ++L) {
         const bool pinned = vram_cache_.is_pinned(L);
+        const bool in_ram = vram_cache_.is_in_ram(L);
         const size_t cur_slot = static_cast<size_t>(L % 2);
         const LayerPlan& plan = index_.layers().at(static_cast<size_t>(L));
         if (plan.is_nextn) {
             continue;
         }
 
-        if (!pinned) {
+        if (!pinned && in_ram) {
+            vram_ring_.wait_compute_done(cur_slot);
+            vram_ring_.bind_layer(cur_slot, plan);
+
+            const auto dma_t0 = Clock::now();
+            ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+            vram_ring_.upload_slot_async_ptrs(cur_slot, xfer, plan, vram_cache_.ram_tensor_ptrs(L));
+            const auto dma_t1 = Clock::now();
+
+            telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+            telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+            vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
+        } else if (!pinned) {
             if (L + 1 < n_layers) {
                 enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));
             }

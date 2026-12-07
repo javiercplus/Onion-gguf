@@ -3,6 +3,7 @@
 #include "onion_gguf/raii.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace onion_gguf {
@@ -10,16 +11,19 @@ namespace onion_gguf {
 VramLayerCache::VramLayerCache(ggml_backend_t backend,
                                const GgufIndex& index,
                                IoUringReader& reader,
-                               size_t available_vram_bytes) {
+                               size_t available_vram_bytes,
+                               size_t available_ram_bytes,
+                               bool pin_ram) {
     const auto& layers = index.layers();
     layer_tensors_.resize(layers.size());
-    if (layers.empty() || available_vram_bytes == 0) {
+    ram_layer_ptrs_.resize(layers.size());
+    if (layers.empty() || (available_vram_bytes == 0 && available_ram_bytes == 0)) {
         return;
     }
 
     const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), kMinVramTensorAlignment);
 
-    // Greedily determine how many complete layers 0 .. K-1 fit in available_vram_bytes
+    // Tier 1 (VRAM): greedily pin complete layers 0 .. pinned_count_ - 1
     size_t used_vram = 0;
     size_t total_tensors = 0;
     size_t max_io = kDirectIoBlockSize;
@@ -41,56 +45,102 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
         ++pinned_count_;
     }
 
-    if (pinned_count_ == 0 || total_tensors == 0) {
-        return;
-    }
-
-    vram_bytes_ = align_up_size(used_vram, align);
-    vram_buffer_.reset(ggml_backend_alloc_buffer(backend, vram_bytes_));
-    if (!vram_buffer_) {
-        pinned_count_ = 0;
-        vram_bytes_ = 0;
-        return;
-    }
-
-    const size_t ctx_size = ggml_tensor_overhead() * (total_tensors + 16);
-    meta_ctx_.reset(ggml_init({ctx_size, nullptr, true}));
-    if (!meta_ctx_) {
-        throw std::runtime_error("VramLayerCache: ggml_init failed");
+    // Tier 2 (Pinned Host RAM): greedily spill overflow layers pinned_count_ .. pinned_count_ + ram_count_ - 1
+    size_t used_ram = 0;
+    if (available_ram_bytes > 0) {
+        for (size_t l = pinned_count_; l < layers.size(); ++l) {
+            const auto& layer = layers[l];
+            if (layer.is_nextn) {
+                continue;
+            }
+            size_t layer_raw = 0;
+            for (const auto& t : layer.tensors) {
+                layer_raw += align_up_size(t.raw_size, 64);
+                max_io = std::max(max_io, t.aligned_size);
+            }
+            if (layer_raw == 0 || used_ram + layer_raw > available_ram_bytes) {
+                break;
+            }
+            used_ram += layer_raw;
+            ++ram_count_;
+        }
     }
 
     AlignedHostBuffer staging(max_io, false);
-    uint8_t* base_ptr = static_cast<uint8_t*>(ggml_backend_buffer_get_base(vram_buffer_.get()));
-    size_t cursor = 0;
 
-    for (size_t l = 0; l < pinned_count_; ++l) {
-        const auto& layer = layers[l];
-        auto& tmap = layer_tensors_[l];
-        for (const auto& tloc : layer.tensors) {
-            ggml_tensor* tensor = ggml_new_tensor(meta_ctx_.get(), tloc.type, tloc.n_dims, tloc.ne.data());
-            if (!tensor) {
-                throw std::runtime_error("VramLayerCache: ggml_new_tensor failed for " + tloc.name);
-            }
-            ggml_set_name(tensor, tloc.name.c_str());
-
-            const size_t alloc_sz = ggml_backend_buffer_get_alloc_size(vram_buffer_.get(), tensor);
-            if (cursor + alloc_sz > vram_bytes_) {
-                throw std::runtime_error("VramLayerCache: static VRAM buffer overflow");
-            }
-            tensor->buffer = vram_buffer_.get();
-            tensor->data   = base_ptr + cursor;
-            if (ggml_backend_buffer_init_tensor(vram_buffer_.get(), tensor) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("VramLayerCache: init_tensor failed for " + tloc.name);
+    if (pinned_count_ > 0 && total_tensors > 0) {
+        vram_bytes_ = align_up_size(used_vram, align);
+        vram_buffer_.reset(ggml_backend_alloc_buffer(backend, vram_bytes_));
+        if (!vram_buffer_) {
+            pinned_count_ = 0;
+            vram_bytes_ = 0;
+        } else {
+            const size_t ctx_size = ggml_tensor_overhead() * (total_tensors + 16);
+            meta_ctx_.reset(ggml_init({ctx_size, nullptr, true}));
+            if (!meta_ctx_) {
+                throw std::runtime_error("VramLayerCache: ggml_init failed");
             }
 
-            const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
-            reader.read_batch(std::span<const ReadRequest>(&req, 1));
-            ggml_backend_tensor_set(tensor, staging.data() + tloc.head_pad, 0, tloc.raw_size);
+            uint8_t* base_ptr = static_cast<uint8_t*>(ggml_backend_buffer_get_base(vram_buffer_.get()));
+            size_t cursor = 0;
 
-            tmap.emplace(tloc.name, tensor);
-            cursor = align_up_size(cursor + alloc_sz, align);
+            for (size_t l = 0; l < pinned_count_; ++l) {
+                const auto& layer = layers[l];
+                auto& tmap = layer_tensors_[l];
+                for (const auto& tloc : layer.tensors) {
+                    ggml_tensor* tensor = ggml_new_tensor(meta_ctx_.get(), tloc.type, tloc.n_dims, tloc.ne.data());
+                    if (!tensor) {
+                        throw std::runtime_error("VramLayerCache: ggml_new_tensor failed for " + tloc.name);
+                    }
+                    ggml_set_name(tensor, tloc.name.c_str());
+
+                    const size_t alloc_sz = ggml_backend_buffer_get_alloc_size(vram_buffer_.get(), tensor);
+                    if (cursor + alloc_sz > vram_bytes_) {
+                        throw std::runtime_error("VramLayerCache: static VRAM buffer overflow");
+                    }
+                    tensor->buffer = vram_buffer_.get();
+                    tensor->data   = base_ptr + cursor;
+                    if (ggml_backend_buffer_init_tensor(vram_buffer_.get(), tensor) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error("VramLayerCache: init_tensor failed for " + tloc.name);
+                    }
+
+                    const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
+                    reader.read_batch(std::span<const ReadRequest>(&req, 1));
+                    ggml_backend_tensor_set(tensor, staging.data() + tloc.head_pad, 0, tloc.raw_size);
+
+                    tmap.emplace(tloc.name, tensor);
+                    cursor = align_up_size(cursor + alloc_sz, align);
+                }
+            }
         }
     }
+
+    if (ram_count_ > 0 && used_ram > 0) {
+        ram_bytes_ = align_up_size(used_ram, kDirectIoBlockSize);
+        ram_buffer_ = AlignedHostBuffer(ram_bytes_, pin_ram);
+        uint8_t* ram_base = ram_buffer_.data();
+        size_t ram_cursor = 0;
+
+        for (size_t l = pinned_count_; l < pinned_count_ + ram_count_; ++l) {
+            const auto& layer = layers[l];
+            auto& ptrs = ram_layer_ptrs_[l];
+            ptrs.reserve(layer.tensors.size());
+            for (const auto& tloc : layer.tensors) {
+                const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
+                reader.read_batch(std::span<const ReadRequest>(&req, 1));
+                std::memcpy(ram_base + ram_cursor, staging.data() + tloc.head_pad, tloc.raw_size);
+                ptrs.push_back(ram_base + ram_cursor);
+                ram_cursor += align_up_size(tloc.raw_size, 64);
+            }
+        }
+    }
+}
+
+const std::vector<const void*>& VramLayerCache::ram_tensor_ptrs(int layer_idx) const {
+    if (!is_in_ram(layer_idx)) {
+        throw std::out_of_range("VramLayerCache::ram_tensor_ptrs: layer is not in RAM tier");
+    }
+    return ram_layer_ptrs_[static_cast<size_t>(layer_idx)];
 }
 
 ggml_tensor* VramLayerCache::get_tensor(int layer_idx, const std::string& name) const {
