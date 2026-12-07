@@ -13,6 +13,7 @@ enum class ChatTemplateFamily {
     Gemma,
     Mistral,
     DeepSeek,
+    Harmony,
 };
 
 struct ChatMessage {

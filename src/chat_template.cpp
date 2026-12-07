@@ -25,8 +25,9 @@ ChatTemplateFamily parse_chat_template_name(std::string_view name) {
     if (low == "gemma" || low == "gemma2" || low == "gemma3") return ChatTemplateFamily::Gemma;
     if (low == "mistral" || low == "mixtral") return ChatTemplateFamily::Mistral;
     if (low == "deepseek") return ChatTemplateFamily::DeepSeek;
+    if (low == "harmony" || low == "gpt-oss") return ChatTemplateFamily::Harmony;
     throw std::invalid_argument("Unsupported --chat-template: " + std::string(name) +
-                                " (expected auto|chatml|llama3|gemma|mistral|deepseek)");
+                                " (expected auto|chatml|llama3|gemma|mistral|deepseek|harmony)");
 }
 
 const char* chat_template_name(ChatTemplateFamily family) noexcept {
@@ -37,6 +38,7 @@ const char* chat_template_name(ChatTemplateFamily family) noexcept {
         case ChatTemplateFamily::Gemma:    return "gemma";
         case ChatTemplateFamily::Mistral:  return "mistral";
         case ChatTemplateFamily::DeepSeek: return "deepseek";
+        case ChatTemplateFamily::Harmony:  return "harmony";
     }
     return "chatml";
 }
@@ -44,6 +46,10 @@ const char* chat_template_name(ChatTemplateFamily family) noexcept {
 ChatTemplateFamily detect_chat_template(std::string_view gguf_template,
                                         std::string_view arch) noexcept {
     if (!gguf_template.empty()) {
+        if (gguf_template.find("<|start|>") != std::string_view::npos ||
+            gguf_template.find("<|channel|>") != std::string_view::npos) {
+            return ChatTemplateFamily::Harmony;
+        }
         if (gguf_template.find("<|im_start|>") != std::string_view::npos) {
             return ChatTemplateFamily::ChatML;
         }
@@ -63,6 +69,9 @@ ChatTemplateFamily detect_chat_template(std::string_view gguf_template,
     }
 
     const std::string a = to_lower_copy(arch);
+    if (a.find("gpt-oss") != std::string::npos) {
+        return ChatTemplateFamily::Harmony;
+    }
     if (a.find("gemma") != std::string::npos) {
         return ChatTemplateFamily::Gemma;
     }
@@ -180,6 +189,20 @@ std::string format_chat_messages(ChatTemplateFamily family,
             }
             if (add_generation_prompt) {
                 out += "<|Assistant|>";
+            }
+            break;
+        }
+
+        case ChatTemplateFamily::Harmony: {
+            for (const auto& m : messages) {
+                out += "<|start|>";
+                out += m.role;
+                out += "<|message|>";
+                out += m.content;
+                out += "<|end|>";
+            }
+            if (add_generation_prompt) {
+                out += "<|start|>assistant<|channel|>final<|message|>";
             }
             break;
         }
