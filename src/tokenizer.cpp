@@ -91,58 +91,6 @@ int32_t get_i32_kv(const gguf_context* ctx, const char* key, int32_t fallback) {
 
 }  // namespace
 
-int32_t Sampler::sample(const std::vector<float>& logits) {
-    if (logits.empty()) {
-        throw std::invalid_argument("Sampler::sample: empty logits");
-    }
-    if (cfg_.greedy || cfg_.temp <= 0.0f) {
-        const auto it = std::max_element(logits.begin(), logits.end());
-        return static_cast<int32_t>(std::distance(logits.begin(), it));
-    }
-
-    const size_t n = logits.size();
-    const size_t k = (cfg_.top_k > 0) ? std::min<size_t>(static_cast<size_t>(cfg_.top_k), n) : n;
-
-    std::vector<int32_t> idx(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(k), idx.end(),
-                      [&](int32_t a, int32_t b) {
-                          return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)];
-                      });
-
-    const float max_logit = logits[static_cast<size_t>(idx[0])];
-    std::vector<float> probs(k);
-    double sum = 0.0;
-    for (size_t i = 0; i < k; ++i) {
-        const float scaled = (logits[static_cast<size_t>(idx[i])] - max_logit) / cfg_.temp;
-        const float p = std::exp(scaled);
-        probs[i] = p;
-        sum += p;
-    }
-    if (sum <= 0.0) {
-        return idx[0];
-    }
-    for (float& p : probs) {
-        p = static_cast<float>(p / sum);
-    }
-
-    // Apply top-p nucleus cutoff
-    size_t cutoff = k;
-    if (cfg_.top_p > 0.0f && cfg_.top_p < 1.0f) {
-        float cum = 0.0f;
-        for (size_t i = 0; i < k; ++i) {
-            cum += probs[i];
-            if (cum >= cfg_.top_p) {
-                cutoff = i + 1;
-                break;
-            }
-        }
-    }
-
-    std::discrete_distribution<size_t> dist(probs.begin(), probs.begin() + static_cast<std::ptrdiff_t>(cutoff));
-    return idx[dist(rng_)];
-}
-
 GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
     gguf_context_ptr ctx(gguf_init_from_file(path.c_str(), {true, nullptr}));
     if (!ctx) {

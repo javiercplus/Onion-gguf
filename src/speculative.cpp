@@ -95,7 +95,7 @@ SpeculativeDecoder::SpeculativeDecoder(DoubleBufferedPipeline& target,
     : target_(target)
     , draft_(draft)
     , draft_steps_(std::max(1, draft_steps))
-    , samp_cfg_(sampling_cfg)
+    , sampler_(sampling_cfg)
     , rng_(sampling_cfg.seed) {
     const int t_vocab = target_.index().hparams().n_vocab;
     const int d_vocab = draft_.index().hparams().n_vocab;
@@ -119,76 +119,6 @@ int32_t SpeculativeDecoder::argmax_token(const std::vector<float>& logits) {
         }
     }
     return static_cast<int32_t>(best);
-}
-
-std::vector<float> SpeculativeDecoder::logits_to_probs(const std::vector<float>& logits) const {
-    const size_t n = logits.size();
-    std::vector<float> probs(n, 0.0f);
-    if (n == 0) {
-        return probs;
-    }
-    if (samp_cfg_.greedy || samp_cfg_.temp <= 0.0f) {
-        probs[static_cast<size_t>(argmax_token(logits))] = 1.0f;
-        return probs;
-    }
-
-    std::vector<size_t> idx(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    const size_t k = (samp_cfg_.top_k > 0 && static_cast<size_t>(samp_cfg_.top_k) < n)
-                         ? static_cast<size_t>(samp_cfg_.top_k)
-                         : n;
-    std::partial_sort(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(k), idx.end(),
-                      [&](size_t a, size_t b) { return logits[a] > logits[b]; });
-
-    const float inv_t = 1.0f / samp_cfg_.temp;
-    const float max_l = logits[idx[0]];
-    float sum = 0.0f;
-    for (size_t i = 0; i < k; ++i) {
-        const float p = std::exp((logits[idx[i]] - max_l) * inv_t);
-        probs[idx[i]] = p;
-        sum += p;
-    }
-    if (sum <= 0.0f) {
-        probs[idx[0]] = 1.0f;
-        return probs;
-    }
-    const float inv_sum = 1.0f / sum;
-    float cum = 0.0f;
-    size_t cutoff = k;
-    for (size_t i = 0; i < k; ++i) {
-        probs[idx[i]] *= inv_sum;
-        cum += probs[idx[i]];
-        if (samp_cfg_.top_p > 0.0f && samp_cfg_.top_p < 1.0f && cum >= samp_cfg_.top_p) {
-            cutoff = i + 1;
-            break;
-        }
-    }
-    float renorm = 0.0f;
-    for (size_t i = 0; i < cutoff; ++i) {
-        renorm += probs[idx[i]];
-    }
-    for (size_t i = cutoff; i < k; ++i) {
-        probs[idx[i]] = 0.0f;
-    }
-    if (renorm > 0.0f) {
-        for (size_t i = 0; i < cutoff; ++i) {
-            probs[idx[i]] /= renorm;
-        }
-    }
-    return probs;
-}
-
-int32_t SpeculativeDecoder::sample_from_probs(const std::vector<float>& probs) {
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    const float u = dist(rng_);
-    float cum = 0.0f;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        cum += probs[i];
-        if (u <= cum) {
-            return static_cast<int32_t>(i);
-        }
-    }
-    return static_cast<int32_t>(probs.empty() ? 0 : probs.size() - 1);
 }
 
 void SpeculativeDecoder::prefill(std::span<const int32_t> prompt_tokens,
@@ -225,7 +155,7 @@ void SpeculativeDecoder::step_round(int32_t& last_token,
 
     // Effective K so batch size K + 1 fits within ctx_size and max_emit
     const int K = std::min({draft_steps_, avail_ctx, std::max(1, max_emit - 1)});
-    const bool greedy = samp_cfg_.greedy || samp_cfg_.temp <= 0.0f;
+    const bool greedy = sampler_.is_greedy();
 
     // 1. Draft K tokens on the 100% VRAM-resident draft pipeline
     std::vector<int32_t> draft_tokens(static_cast<size_t>(K));
@@ -245,8 +175,8 @@ void SpeculativeDecoder::step_round(int32_t& last_token,
             if (greedy) {
                 d_tok = argmax_token(d_logits);
             } else {
-                draft_probs[static_cast<size_t>(i)] = logits_to_probs(d_logits);
-                d_tok = sample_from_probs(draft_probs[static_cast<size_t>(i)]);
+                draft_probs[static_cast<size_t>(i)] = sampler_.compute_probs(d_logits);
+                d_tok = sampler_.sample_from_probs(draft_probs[static_cast<size_t>(i)]);
             }
             draft_tokens[static_cast<size_t>(i)] = d_tok;
         }
@@ -289,13 +219,14 @@ void SpeculativeDecoder::step_round(int32_t& last_token,
                 break;
             }
         } else {
-            const std::vector<float> p = logits_to_probs(target_logits[static_cast<size_t>(i)]);
+            const std::vector<float> p = sampler_.compute_probs(target_logits[static_cast<size_t>(i)]);
             const std::vector<float>& q = draft_probs[static_cast<size_t>(i)];
             const float px = p[static_cast<size_t>(d_tok)];
             const float qx = std::max(q[static_cast<size_t>(d_tok)], 1e-12f);
             const float accept_prob = std::min(1.0f, px / qx);
             if (u01(rng_) <= accept_prob) {
                 out_emitted.push_back(d_tok);
+                sampler_.accept(d_tok);
                 ++accepted;
             } else {
                 // Sample from normalized residual distribution max(0, p - q)
@@ -308,9 +239,9 @@ void SpeculativeDecoder::step_round(int32_t& last_token,
                 }
                 if (res_sum > 0.0f) {
                     for (float& v : res) v /= res_sum;
-                    final_tok = sample_from_probs(res);
+                    final_tok = sampler_.sample_from_probs(res);
                 } else {
-                    final_tok = sample_from_probs(p);
+                    final_tok = sampler_.sample_from_probs(p);
                 }
                 rejected = true;
                 break;
@@ -323,9 +254,10 @@ void SpeculativeDecoder::step_round(int32_t& last_token,
         if (greedy) {
             final_tok = argmax_token(target_logits[static_cast<size_t>(K)]);
         } else {
-            final_tok = sample_from_probs(logits_to_probs(target_logits[static_cast<size_t>(K)]));
+            final_tok = sampler_.sample_from_probs(sampler_.compute_probs(target_logits[static_cast<size_t>(K)]));
         }
     }
+    sampler_.accept(final_tok);
     out_emitted.push_back(final_tok);
 
     // 4. Exact KV cache rollback & draft/target synchronization

@@ -91,14 +91,12 @@ public:
 
 private:
     static int32_t argmax_token(const std::vector<float>& logits);
-    std::vector<float> logits_to_probs(const std::vector<float>& logits) const;
-    int32_t sample_from_probs(const std::vector<float>& probs);
 
     DoubleBufferedPipeline& target_;
     DoubleBufferedPipeline& draft_;
     int draft_steps_ = 4;
-    SamplingConfig samp_cfg_;
-    std::mt19937 rng_;
+    Sampler sampler_;
+    std::mt19937_64 rng_;
 };
 
 }  // namespace onion_gguf

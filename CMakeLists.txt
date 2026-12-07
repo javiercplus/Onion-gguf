@@ -61,6 +61,7 @@ add_library(onion_gguf STATIC
     src/expert_tier_cache.cpp
     src/kv_cache.cpp
     src/moe_router.cpp
+    src/sampler.cpp
     src/tokenizer.cpp
     src/pipeline.cpp
     src/speculative.cpp

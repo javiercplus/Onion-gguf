@@ -180,7 +180,11 @@ void print_usage(const char* argv0) {
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
-              << "  --top-p <float>          Top-p nucleus sampling (default: 0.9)\n"
+              << "  --top-p <float>          Top-p nucleus sampling (default: 0.95)\n"
+              << "  --min-p <float>          Min-p dynamic probability threshold (default: 0.05)\n"
+              << "  --repeat-penalty <float> Repeat penalty over recent tokens (default: 1.1)\n"
+              << "  --repeat-last-n <int>    Window size for repeat penalty (default: 64)\n"
+              << "  --seed <uint64>          RNG seed for sampling (default: 42)\n"
               << "  --greedy                 Force greedy argmax decoding (temp=0)\n"
               << "  --chat                   Wrap prompt in ChatML (<|im_start|>user...)\n"
               << "  --no-chat                Disable auto ChatML even if chat_template exists\n"
@@ -343,6 +347,14 @@ int main(int argc, char** argv) {
                 samp_cfg.top_k = std::stoi(next_arg("--top-k"));
             } else if (arg == "--top-p") {
                 samp_cfg.top_p = std::stof(next_arg("--top-p"));
+            } else if (arg == "--min-p") {
+                samp_cfg.min_p = std::stof(next_arg("--min-p"));
+            } else if (arg == "--repeat-penalty") {
+                samp_cfg.repeat_penalty = std::stof(next_arg("--repeat-penalty"));
+            } else if (arg == "--repeat-last-n") {
+                samp_cfg.repeat_last_n = std::stoi(next_arg("--repeat-last-n"));
+            } else if (arg == "--seed") {
+                samp_cfg.seed = std::stoull(next_arg("--seed"));
             } else if (arg == "--greedy") {
                 samp_cfg.greedy = true;
             } else if (arg == "--chat") {

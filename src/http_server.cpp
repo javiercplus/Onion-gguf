@@ -660,10 +660,19 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         samp_cfg.top_k = std::max(1, it->second.as_int(40));
     }
     if (auto it = obj.find("top_p"); it != obj.end() && it->second.is_number()) {
-        samp_cfg.top_p = static_cast<float>(it->second.as_number(0.9));
+        samp_cfg.top_p = static_cast<float>(it->second.as_number(0.95));
+    }
+    if (auto it = obj.find("min_p"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.min_p = static_cast<float>(it->second.as_number(0.05));
+    }
+    if (auto it = obj.find("repeat_penalty"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.repeat_penalty = static_cast<float>(it->second.as_number(1.1));
+    }
+    if (auto it = obj.find("repeat_last_n"); it != obj.end() && it->second.is_number()) {
+        samp_cfg.repeat_last_n = std::max(0, it->second.as_int(64));
     }
     if (auto it = obj.find("seed"); it != obj.end() && it->second.is_number()) {
-        samp_cfg.seed = static_cast<uint32_t>(std::max(0, it->second.as_int(42)));
+        samp_cfg.seed = static_cast<uint64_t>(std::max(0.0, it->second.as_number(42.0)));
     }
     if (auto it = obj.find("stream"); it != obj.end() && it->second.is_bool()) {
         stream = it->second.as_bool(false);

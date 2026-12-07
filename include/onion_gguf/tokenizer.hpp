@@ -1,32 +1,14 @@
 #pragma once
 
+#include "onion_gguf/sampler.hpp"
+
 #include <cstdint>
-#include <random>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace onion_gguf {
-
-struct SamplingConfig {
-    float temp = 0.7f;
-    int top_k = 40;
-    float top_p = 0.9f;
-    bool greedy = false;
-    uint32_t seed = 42;
-};
-
-class Sampler {
-public:
-    explicit Sampler(SamplingConfig cfg) : cfg_(cfg), rng_(cfg.seed) {}
-
-    [[nodiscard]] int32_t sample(const std::vector<float>& logits);
-
-private:
-    SamplingConfig cfg_;
-    std::mt19937 rng_;
-};
 
 /**
  * Pure C++20 GGUF BPE Tokenizer (GPT-2 / Qwen2 byte-level BPE).
