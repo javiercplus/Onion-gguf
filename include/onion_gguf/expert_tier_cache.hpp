@@ -52,7 +52,8 @@ public:
                     size_t ram_budget_bytes,
                     size_t total_cap_bytes,
                     bool pin_ram_cuda,
-                    const std::vector<std::pair<int, int>>& priority_order = {});
+                    const std::vector<std::pair<int, int>>& priority_order = {},
+                    const uint8_t* mmap_base = nullptr);
     ~ExpertTierCache() = default;
 
     static void save_frequency_map(const std::string& path,
@@ -79,6 +80,7 @@ public:
     [[nodiscard]] size_t vram_bytes() const noexcept { return vram_bytes_; }
     [[nodiscard]] size_t ram_bytes() const noexcept { return ram_bytes_; }
     [[nodiscard]] bool ram_pinned() const noexcept { return ram_pinned_; }
+    [[nodiscard]] bool ram_mapped() const noexcept { return ram_mapped_; }
 
 private:
     static uint64_t make_key(int layer_idx, int expert_id) noexcept {
@@ -92,6 +94,7 @@ private:
     size_t vram_bytes_ = 0;
     size_t ram_bytes_ = 0;
     bool ram_pinned_ = false;
+    bool ram_mapped_ = false;
 
     ggml_backend_buffer_ptr vram_buffer_;
     ggml_context_ptr meta_ctx_;

@@ -28,7 +28,8 @@ public:
                    IoUringReader& reader,
                    size_t available_vram_bytes,
                    size_t available_ram_bytes = 0,
-                   bool pin_ram = false);
+                   bool pin_ram = false,
+                   const uint8_t* mmap_base = nullptr);
     ~VramLayerCache() = default;
 
     VramLayerCache(const VramLayerCache&) = delete;

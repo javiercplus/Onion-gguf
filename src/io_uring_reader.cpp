@@ -215,6 +215,51 @@ struct IoUringReader::RingImpl {
             throw std::runtime_error(std::string("io_uring readv error: ") + std::strerror(-res));
         }
     }
+
+    void submit_madvise_batch(std::span<const MadviseRegion> regions) noexcept {
+        size_t idx = 0;
+        while (idx < regions.size()) {
+            const size_t chunk = std::min<size_t>(regions.size() - idx, ring.sq.ring_entries);
+            unsigned queued = 0;
+            for (size_t i = 0; i < chunk; ++i) {
+                const auto& r = regions[idx + i];
+                if (!r.addr || r.len == 0) continue;
+                io_uring_sqe* sqe = ::io_uring_get_sqe(&ring);
+                if (!sqe) break;
+                ::io_uring_prep_madvise(sqe, r.addr, static_cast<off_t>(r.len), MADV_WILLNEED);
+                sqe->user_data = static_cast<uint64_t>(idx + i);
+                ++queued;
+            }
+            if (queued > 0) {
+                const int submitted = ::io_uring_submit_and_wait(&ring, queued);
+                if (submitted < 0) {
+                    for (size_t i = 0; i < chunk; ++i) {
+                        const auto& r = regions[idx + i];
+                        if (r.addr && r.len > 0) {
+                            (void)::madvise(r.addr, r.len, MADV_WILLNEED);
+                        }
+                    }
+                    idx += chunk;
+                    continue;
+                }
+                for (unsigned i = 0; i < queued; ++i) {
+                    io_uring_cqe* cqe = nullptr;
+                    if (::io_uring_wait_cqe(&ring, &cqe) == 0 && cqe != nullptr) {
+                        const int32_t res = cqe->res;
+                        const uint64_t ud = cqe->user_data;
+                        ::io_uring_cqe_seen(&ring, cqe);
+                        if (res < 0 && ud < regions.size()) {
+                            const auto& r = regions[static_cast<size_t>(ud)];
+                            if (r.addr && r.len > 0) {
+                                (void)::madvise(r.addr, r.len, MADV_WILLNEED);
+                            }
+                        }
+                    }
+                }
+            }
+            idx += chunk;
+        }
+    }
 };
 
 #else
@@ -402,6 +447,73 @@ struct IoUringReader::RingImpl {
         submit_and_wait_n(1);
         reap_n(1);
     }
+
+    void submit_madvise_batch(std::span<const MadviseRegion> regions) noexcept {
+        const unsigned ring_cap = *sq_ring_entries;
+        size_t idx = 0;
+        while (idx < regions.size()) {
+            const unsigned chunk = static_cast<unsigned>(std::min<size_t>(regions.size() - idx, ring_cap));
+            unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+            unsigned queued = 0;
+            for (unsigned i = 0; i < chunk; ++i) {
+                const auto& r = regions[idx + i];
+                if (!r.addr || r.len == 0) continue;
+                const unsigned slot = tail & *sq_ring_mask;
+                io_uring_sqe& sqe = sqes[slot];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode         = IORING_OP_MADVISE;
+                sqe.fd             = -1;
+                sqe.addr           = reinterpret_cast<uint64_t>(r.addr);
+                sqe.len            = static_cast<unsigned>(r.len);
+                sqe.fadvise_advice = MADV_WILLNEED;
+                sqe.user_data      = static_cast<uint64_t>(idx + i);
+                sq_array[slot]     = slot;
+                ++tail;
+                ++queued;
+            }
+            if (queued > 0) {
+                __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+                int ret = 0;
+                do {
+                    ret = sys_io_uring_enter(ring_fd.get(), queued, queued, IORING_ENTER_GETEVENTS);
+                } while (ret < 0 && errno == EINTR);
+                if (ret < 0) {
+                    for (unsigned i = 0; i < chunk; ++i) {
+                        const auto& r = regions[idx + i];
+                        if (r.addr && r.len > 0) {
+                            (void)::madvise(r.addr, r.len, MADV_WILLNEED);
+                        }
+                    }
+                    idx += chunk;
+                    continue;
+                }
+                unsigned reaped = 0;
+                while (reaped < queued) {
+                    unsigned head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+                    const unsigned ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                    if (head == ctail) {
+                        sys_io_uring_enter(ring_fd.get(), 0, 1, IORING_ENTER_GETEVENTS);
+                        continue;
+                    }
+                    while (head != ctail && reaped < queued) {
+                        const io_uring_cqe& cqe = cqes[head & *cq_ring_mask];
+                        const int32_t res = cqe.res;
+                        const uint64_t ud = cqe.user_data;
+                        ++head;
+                        ++reaped;
+                        __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+                        if (res < 0 && ud < regions.size()) {
+                            const auto& r = regions[static_cast<size_t>(ud)];
+                            if (r.addr && r.len > 0) {
+                                (void)::madvise(r.addr, r.len, MADV_WILLNEED);
+                            }
+                        }
+                    }
+                }
+            }
+            idx += chunk;
+        }
+    }
 };
 
 #endif
@@ -490,6 +602,40 @@ void IoUringReader::readv_batch(std::span<const ReadvRequest> requests) {
     } else {
         for (const auto& req : non_empty) {
             preadv_exact(fd_.get(), req.iovs, req.aligned_offset, file_size_);
+        }
+    }
+}
+
+struct IoUringMadviseQueue::Impl {
+    IoUringReader::RingImpl ring;
+    explicit Impl(unsigned depth) : ring(depth) {}
+};
+
+IoUringMadviseQueue::IoUringMadviseQueue(unsigned queue_depth) {
+    try {
+        impl_ = std::make_unique<Impl>(std::max(1u, queue_depth));
+        io_uring_active_ = true;
+    } catch (...) {
+        impl_.reset();
+        io_uring_active_ = false;
+    }
+}
+
+IoUringMadviseQueue::~IoUringMadviseQueue() = default;
+IoUringMadviseQueue::IoUringMadviseQueue(IoUringMadviseQueue&&) noexcept = default;
+IoUringMadviseQueue& IoUringMadviseQueue::operator=(IoUringMadviseQueue&&) noexcept = default;
+
+void IoUringMadviseQueue::advise_willneed_batch(std::span<const MadviseRegion> regions) noexcept {
+    if (regions.empty()) {
+        return;
+    }
+    if (impl_) {
+        impl_->ring.submit_madvise_batch(regions);
+    } else {
+        for (const auto& r : regions) {
+            if (r.addr && r.len > 0) {
+                (void)::madvise(r.addr, r.len, MADV_WILLNEED);
+            }
         }
     }
 }

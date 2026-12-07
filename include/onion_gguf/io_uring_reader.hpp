@@ -24,6 +24,11 @@ struct ReadvRequest {
     std::vector<iovec> iovs;
 };
 
+struct MadviseRegion {
+    void*  addr = nullptr;
+    size_t len  = 0;
+};
+
 /**
  * Asynchronous direct-I/O reader backed by Linux io_uring + O_DIRECT.
  * Supports both liburing (when available) and direct Linux io_uring syscalls.
@@ -49,6 +54,7 @@ public:
     [[nodiscard]] int fd() const noexcept { return fd_.get(); }
 
 private:
+    friend class IoUringMadviseQueue;
     struct RingImpl;
 
     UniqueFd fd_;
@@ -57,6 +63,30 @@ private:
     bool io_uring_active_ = false;
     unsigned queue_depth_ = 64;
     std::unique_ptr<RingImpl> ring_;
+};
+
+/**
+ * Dedicated RAII io_uring queue for parallel IORING_OP_MADVISE (MADV_WILLNEED)
+ * page-cache prefetching over lazy mmap() regions, with automatic ::madvise fallback.
+ */
+class IoUringMadviseQueue {
+public:
+    explicit IoUringMadviseQueue(unsigned queue_depth = 16);
+    ~IoUringMadviseQueue();
+
+    IoUringMadviseQueue(const IoUringMadviseQueue&) = delete;
+    IoUringMadviseQueue& operator=(const IoUringMadviseQueue&) = delete;
+
+    IoUringMadviseQueue(IoUringMadviseQueue&&) noexcept;
+    IoUringMadviseQueue& operator=(IoUringMadviseQueue&&) noexcept;
+
+    void advise_willneed_batch(std::span<const MadviseRegion> regions) noexcept;
+    [[nodiscard]] bool is_io_uring_active() const noexcept { return io_uring_active_; }
+
+private:
+    struct Impl;
+    bool io_uring_active_ = false;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace onion_gguf

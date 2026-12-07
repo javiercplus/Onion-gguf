@@ -13,7 +13,8 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
                                IoUringReader& reader,
                                size_t available_vram_bytes,
                                size_t available_ram_bytes,
-                               bool pin_ram) {
+                               bool pin_ram,
+                               const uint8_t* mmap_base) {
     const auto& layers = index.layers();
     layer_tensors_.resize(layers.size());
     ram_layer_ptrs_.resize(layers.size());
@@ -66,7 +67,12 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
         }
     }
 
-    AlignedHostBuffer staging(max_io, false);
+    // Use io_uring O_DIRECT + pinned staging for initial VRAM uploads so VRAM-resident layers
+    // do not pollute the OS page cache.
+    AlignedHostBuffer staging;
+    if (pinned_count_ > 0 || (ram_count_ > 0 && mmap_base == nullptr)) {
+        staging = AlignedHostBuffer(max_io, pin_ram);
+    }
 
     if (pinned_count_ > 0 && total_tensors > 0) {
         vram_bytes_ = align_up_size(used_vram, align);
@@ -116,21 +122,34 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
     }
 
     if (ram_count_ > 0 && used_ram > 0) {
-        ram_bytes_ = align_up_size(used_ram, kDirectIoBlockSize);
-        ram_buffer_ = AlignedHostBuffer(ram_bytes_, pin_ram);
-        uint8_t* ram_base = ram_buffer_.data();
-        size_t ram_cursor = 0;
+        if (mmap_base != nullptr) {
+            // Lazy mmap: zero-copy pointer mapping directly into the mmap region (instant startup)
+            ram_bytes_ = used_ram;
+            for (size_t l = pinned_count_; l < pinned_count_ + ram_count_; ++l) {
+                const auto& layer = layers[l];
+                auto& ptrs = ram_layer_ptrs_[l];
+                ptrs.reserve(layer.tensors.size());
+                for (const auto& tloc : layer.tensors) {
+                    ptrs.push_back(mmap_base + tloc.raw_file_offset);
+                }
+            }
+        } else {
+            ram_bytes_ = align_up_size(used_ram, kDirectIoBlockSize);
+            ram_buffer_ = AlignedHostBuffer(ram_bytes_, pin_ram);
+            uint8_t* ram_base = ram_buffer_.data();
+            size_t ram_cursor = 0;
 
-        for (size_t l = pinned_count_; l < pinned_count_ + ram_count_; ++l) {
-            const auto& layer = layers[l];
-            auto& ptrs = ram_layer_ptrs_[l];
-            ptrs.reserve(layer.tensors.size());
-            for (const auto& tloc : layer.tensors) {
-                const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
-                reader.read_batch(std::span<const ReadRequest>(&req, 1));
-                std::memcpy(ram_base + ram_cursor, staging.data() + tloc.head_pad, tloc.raw_size);
-                ptrs.push_back(ram_base + ram_cursor);
-                ram_cursor += align_up_size(tloc.raw_size, 64);
+            for (size_t l = pinned_count_; l < pinned_count_ + ram_count_; ++l) {
+                const auto& layer = layers[l];
+                auto& ptrs = ram_layer_ptrs_[l];
+                ptrs.reserve(layer.tensors.size());
+                for (const auto& tloc : layer.tensors) {
+                    const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
+                    reader.read_batch(std::span<const ReadRequest>(&req, 1));
+                    std::memcpy(ram_base + ram_cursor, staging.data() + tloc.head_pad, tloc.raw_size);
+                    ptrs.push_back(ram_base + ram_cursor);
+                    ram_cursor += align_up_size(tloc.raw_size, 64);
+                }
             }
         }
     }

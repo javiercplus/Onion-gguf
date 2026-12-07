@@ -2,7 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fcntl.h>
+#include <stdexcept>
+#include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
@@ -107,6 +111,67 @@ public:
 private:
     void* ptr_ = MAP_FAILED;
     size_t length_ = 0;
+};
+
+/**
+ * Move-only RAII read-only memory-mapped file (open + mmap PROT_READ|MAP_PRIVATE).
+ * Guarantees deterministic munmap() + close() with zero FD or address-space leaks.
+ */
+class MappedFile {
+public:
+    MappedFile() noexcept = default;
+
+    static MappedFile open_readonly(const std::string& path) {
+        UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+        if (!fd) {
+            throw std::runtime_error("MappedFile: open failed for " + path);
+        }
+        struct stat st{};
+        if (::fstat(fd.get(), &st) != 0 || st.st_size <= 0) {
+            throw std::runtime_error("MappedFile: fstat failed or empty file: " + path);
+        }
+        const size_t sz = static_cast<size_t>(st.st_size);
+        void* addr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd.get(), 0);
+        if (addr == MAP_FAILED) {
+            throw std::runtime_error("MappedFile: mmap failed for " + path);
+        }
+        MappedFile out;
+        out.fd_ = std::move(fd);
+        out.region_ = MmapRegion(addr, sz);
+        return out;
+    }
+
+    ~MappedFile() = default;
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    MappedFile(MappedFile&&) noexcept = default;
+    MappedFile& operator=(MappedFile&&) noexcept = default;
+
+    void reset() noexcept {
+        region_.reset();
+        fd_.reset();
+    }
+
+    void advise_willneed(size_t offset, size_t len) const noexcept {
+        if (!valid() || offset >= size() || len == 0) {
+            return;
+        }
+        const size_t clamped = (offset + len > size()) ? (size() - offset) : len;
+        const size_t aligned_off = static_cast<size_t>(align_down(offset, kDirectIoBlockSize));
+        const size_t aligned_len = clamped + (offset - aligned_off);
+        ::madvise(static_cast<uint8_t*>(region_.data()) + aligned_off, aligned_len, MADV_WILLNEED);
+    }
+
+    [[nodiscard]] const uint8_t* data() const noexcept {
+        return valid() ? static_cast<const uint8_t*>(region_.data()) : nullptr;
+    }
+    [[nodiscard]] size_t size() const noexcept { return region_.size(); }
+    [[nodiscard]] bool valid() const noexcept { return region_.valid(); }
+    explicit operator bool() const noexcept { return valid(); }
+
+private:
+    UniqueFd fd_;
+    MmapRegion region_;
 };
 
 }  // namespace onion_gguf

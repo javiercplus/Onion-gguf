@@ -32,7 +32,8 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                                  size_t ram_budget_bytes,
                                  size_t total_cap_bytes,
                                  bool pin_ram_cuda,
-                                 const std::vector<std::pair<int, int>>& priority_order) {
+                                 const std::vector<std::pair<int, int>>& priority_order,
+                                 const uint8_t* mmap_base) {
     const auto& layers = index.layers();
     for (const auto& layer : layers) {
         if (layer.is_nextn) {
@@ -134,15 +135,14 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
         return;
     }
 
-    // Reusable 4096B-aligned staging buffer for O_DIRECT reads during preload
-    AlignedHostBuffer staging(max_slice_io, false);
+    // Reusable 4096B-aligned pinned staging buffer for O_DIRECT VRAM uploads (avoids polluting OS page cache)
+    AlignedHostBuffer staging;
+    if (!vram_plan.empty() || mmap_base == nullptr) {
+        staging = AlignedHostBuffer(max_slice_io, pin_ram_cuda);
+    }
 
-    // Helper to read one expert slice from disk into staging and return pointer to payload start
+    // Helper to read one expert slice via io_uring O_DIRECT into pinned staging
     auto read_slice = [&](const TensorLocation& packed, int eid) -> const uint8_t* {
-        const TensorLocation slice = layers[0].moe.n_experts > 0
-                                         ? TensorLocation{}
-                                         : TensorLocation{};
-        (void)slice;
         const size_t n_exp = static_cast<size_t>(packed.ne[2]);
         const size_t raw_sz = packed.raw_size / n_exp;
         const uint64_t raw_off = packed.raw_file_offset + static_cast<uint64_t>(eid) * raw_sz;
@@ -207,58 +207,79 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
         }
     }
 
-    // Pass 3: Materialize Tier 2 (Pinned Host RAM) experts in 256 MiB slabs
+    // Pass 3: Materialize Tier 2 (Host RAM) experts — instant zero-copy pointers when mmap_base != nullptr,
+    // or 256 MiB pinned slabs when --no-mmap / --pinned is requested.
     if (!ram_plan.empty()) {
         ram_map_.reserve(ram_plan.size());
-        size_t slab_cursor = 0;
-        size_t slab_cap = 0;
-        bool all_slabs_pinned = true;
+        if (mmap_base != nullptr) {
+            for (const auto& ref : ram_plan) {
+                const auto& moe = layers[static_cast<size_t>(ref.layer_idx)].moe;
+                const size_t n_exp = static_cast<size_t>(moe.n_experts);
+                const size_t gate_sz = moe.gate_exps.raw_size / n_exp;
+                const size_t up_sz   = moe.up_exps.raw_size / n_exp;
+                const size_t down_sz = moe.down_exps.raw_size / n_exp;
 
-        auto ensure_slab = [&](size_t needed) {
-            if (ram_slabs_.empty() || slab_cursor + needed > slab_cap) {
-                const size_t remaining_planned = (planned_ram > ram_bytes_) ? (planned_ram - ram_bytes_) : needed;
-                const size_t alloc_sz = align_up_size(
-                    std::max(needed, std::min(remaining_planned, kRamSlabMaxBytes)),
-                    kDirectIoBlockSize);
-                AlignedHostBuffer slab(alloc_sz, pin_ram_cuda);
-                if (!slab.is_pinned()) {
-                    all_slabs_pinned = false;
-                }
-                slab_cap = slab.capacity();
-                slab_cursor = 0;
-                ram_bytes_ += slab.capacity();
-                ram_slabs_.push_back(std::move(slab));
+                RamExpert re;
+                re.gate = mmap_base + moe.gate_exps.raw_file_offset + static_cast<uint64_t>(ref.expert_id) * gate_sz;
+                re.up   = mmap_base + moe.up_exps.raw_file_offset   + static_cast<uint64_t>(ref.expert_id) * up_sz;
+                re.down = mmap_base + moe.down_exps.raw_file_offset + static_cast<uint64_t>(ref.expert_id) * down_sz;
+                ram_map_.emplace(make_key(ref.layer_idx, ref.expert_id), re);
             }
-        };
+            ram_count_  = ram_plan.size();
+            ram_bytes_  = planned_ram;
+            ram_pinned_ = false;
+            ram_mapped_ = true;
+        } else {
+            size_t slab_cursor = 0;
+            size_t slab_cap = 0;
+            bool all_slabs_pinned = true;
 
-        for (const auto& ref : ram_plan) {
-            const auto& moe = layers[static_cast<size_t>(ref.layer_idx)].moe;
-            const size_t n_exp = static_cast<size_t>(moe.n_experts);
-            const size_t gate_sz = moe.gate_exps.raw_size / n_exp;
-            const size_t up_sz   = moe.up_exps.raw_size / n_exp;
-            const size_t down_sz = moe.down_exps.raw_size / n_exp;
+            auto ensure_slab = [&](size_t needed) {
+                if (ram_slabs_.empty() || slab_cursor + needed > slab_cap) {
+                    const size_t remaining_planned = (planned_ram > ram_bytes_) ? (planned_ram - ram_bytes_) : needed;
+                    const size_t alloc_sz = align_up_size(
+                        std::max(needed, std::min(remaining_planned, kRamSlabMaxBytes)),
+                        kDirectIoBlockSize);
+                    AlignedHostBuffer slab(alloc_sz, pin_ram_cuda);
+                    if (!slab.is_pinned()) {
+                        all_slabs_pinned = false;
+                    }
+                    slab_cap = slab.capacity();
+                    slab_cursor = 0;
+                    ram_bytes_ += slab.capacity();
+                    ram_slabs_.push_back(std::move(slab));
+                }
+            };
 
-            ensure_slab(ref.ram_footprint);
-            uint8_t* dst_base = ram_slabs_.back().data() + slab_cursor;
+            for (const auto& ref : ram_plan) {
+                const auto& moe = layers[static_cast<size_t>(ref.layer_idx)].moe;
+                const size_t n_exp = static_cast<size_t>(moe.n_experts);
+                const size_t gate_sz = moe.gate_exps.raw_size / n_exp;
+                const size_t up_sz   = moe.up_exps.raw_size / n_exp;
+                const size_t down_sz = moe.down_exps.raw_size / n_exp;
 
-            RamExpert re;
-            const size_t g_off = 0;
-            const size_t u_off = align_up_size(gate_sz, 64);
-            const size_t d_off = u_off + align_up_size(up_sz, 64);
+                ensure_slab(ref.ram_footprint);
+                uint8_t* dst_base = ram_slabs_.back().data() + slab_cursor;
 
-            std::memcpy(dst_base + g_off, read_slice(moe.gate_exps, ref.expert_id), gate_sz);
-            std::memcpy(dst_base + u_off, read_slice(moe.up_exps, ref.expert_id), up_sz);
-            std::memcpy(dst_base + d_off, read_slice(moe.down_exps, ref.expert_id), down_sz);
+                RamExpert re;
+                const size_t g_off = 0;
+                const size_t u_off = align_up_size(gate_sz, 64);
+                const size_t d_off = u_off + align_up_size(up_sz, 64);
 
-            re.gate = dst_base + g_off;
-            re.up   = dst_base + u_off;
-            re.down = dst_base + d_off;
+                std::memcpy(dst_base + g_off, read_slice(moe.gate_exps, ref.expert_id), gate_sz);
+                std::memcpy(dst_base + u_off, read_slice(moe.up_exps, ref.expert_id), up_sz);
+                std::memcpy(dst_base + d_off, read_slice(moe.down_exps, ref.expert_id), down_sz);
 
-            ram_map_.emplace(make_key(ref.layer_idx, ref.expert_id), re);
-            slab_cursor += ref.ram_footprint;
+                re.gate = dst_base + g_off;
+                re.up   = dst_base + u_off;
+                re.down = dst_base + d_off;
+
+                ram_map_.emplace(make_key(ref.layer_idx, ref.expert_id), re);
+                slab_cursor += ref.ram_footprint;
+            }
+            ram_count_ = ram_plan.size();
+            ram_pinned_ = pin_ram_cuda && !ram_slabs_.empty() && all_slabs_pinned;
         }
-        ram_count_ = ram_plan.size();
-        ram_pinned_ = pin_ram_cuda && !ram_slabs_.empty() && all_slabs_pinned;
     }
 }
 
