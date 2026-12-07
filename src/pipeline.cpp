@@ -1550,8 +1550,8 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         ggml_tensor* h_rms   = ggml_reshape_1d(ctx, ggml_rms_norm(ctx, h_2d, eps), hc_width);
         ggml_tensor* h_norm  = ggml_mul(ctx, h_rms, w_norm);
 
-        // Low-rank projection -> [down (hc_low_rank), inject (hc_count)]
-        ggml_tensor* proj    = ggml_mul_mat(ctx, w_di, h_norm);
+        // Low-rank projection -> [down (hc_low_rank), inject (hc_count)], scaled by 1/hc before split
+        ggml_tensor* proj    = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, h_norm), 1.0f / static_cast<float>(hc_count));
         ggml_tensor* down    = ggml_cont(ctx, ggml_view_1d(ctx, proj, hc_low_rank, 0));
         ggml_tensor* inj     = ggml_cont(ctx, ggml_view_1d(
             ctx, proj, hc_count, static_cast<size_t>(hc_low_rank) * sizeof(float)));
@@ -1764,8 +1764,9 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
             ssm_write = ggml_cpy(ctx.get(), new_ssm_view, ssm_state);
 
             ggml_tensor* y_norm  = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), y_2d, eps), w_ssm_norm);
+            // qwen4exp Gated-DeltaNet uses sigmoid output gate (unlike Qwen3.5's SiLU)
             ggml_tensor* y_gated = ggml_mul(
-                ctx.get(), ggml_reshape_1d(ctx.get(), y_norm, v_dim), ggml_silu(ctx.get(), z_gate));
+                ctx.get(), ggml_reshape_1d(ctx.get(), y_norm, v_dim), ggml_sigmoid(ctx.get(), z_gate));
             sub_out = ggml_mul_mat(ctx.get(), w_ssm_out, y_gated);
         } else {
             const AttentionResult attn = build_gqa_attention(
@@ -2031,7 +2032,9 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
             ggml_tensor* h_2d   = ggml_reshape_2d(ctx.get(), x, n_embd, hc_count);
             ggml_tensor* h_rms  = ggml_reshape_1d(ctx.get(), ggml_rms_norm(ctx.get(), h_2d, eps), hc_width);
             ggml_tensor* h_norm = ggml_mul(ctx.get(), h_rms, out_hc_norm);
-            ggml_tensor* h_down = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), out_hc_down, h_norm));
+            ggml_tensor* h_down = ggml_silu(
+                ctx.get(), ggml_scale(ctx.get(), ggml_mul_mat(ctx.get(), out_hc_down, h_norm),
+                                      1.0f / static_cast<float>(hc_count)));
             ggml_tensor* gate   = ggml_sigmoid(ctx.get(), ggml_mul_mat(ctx.get(), out_hc_up, h_down));
             ggml_tensor* gated  = ggml_mul(ctx.get(), gate, h_norm);
 
