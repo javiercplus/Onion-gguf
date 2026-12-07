@@ -161,6 +161,60 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         }
     }
 
+    // Per-Layer n-gram Embedding (PLE) metadata (qwen4exp)
+    auto get_u64_arr_kv = [&](const std::string& key) -> std::vector<uint64_t> {
+        std::vector<uint64_t> out;
+        const int64_t kid = gguf_find_key(ctx.get(), key.c_str());
+        if (kid < 0 || gguf_get_kv_type(ctx.get(), kid) != GGUF_TYPE_ARRAY) {
+            return out;
+        }
+        const size_t n = gguf_get_arr_n(ctx.get(), kid);
+        out.resize(n, 0);
+        const void* raw = gguf_get_arr_data(ctx.get(), kid);
+        switch (gguf_get_arr_type(ctx.get(), kid)) {
+            case GGUF_TYPE_UINT32: {
+                const auto* p = static_cast<const uint32_t*>(raw);
+                for (size_t i = 0; i < n; ++i) out[i] = p[i];
+                break;
+            }
+            case GGUF_TYPE_INT32: {
+                const auto* p = static_cast<const int32_t*>(raw);
+                for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint64_t>(p[i]);
+                break;
+            }
+            case GGUF_TYPE_UINT64: {
+                const auto* p = static_cast<const uint64_t*>(raw);
+                for (size_t i = 0; i < n; ++i) out[i] = p[i];
+                break;
+            }
+            case GGUF_TYPE_INT64: {
+                const auto* p = static_cast<const int64_t*>(raw);
+                for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint64_t>(p[i]);
+                break;
+            }
+            default:
+                out.clear();
+                break;
+        }
+        return out;
+    };
+
+    index.hparams_.ple_ngram_size      = get_int_kv(ctx.get(), arch + ".ple.ngram_size", 0);
+    index.hparams_.ple_heads_per_ngram = get_int_kv(ctx.get(), arch + ".ple.heads_per_ngram", 0);
+    index.hparams_.ple_conv_kernel     = get_int_kv(ctx.get(), arch + ".ple.conv_kernel", 0);
+    index.hparams_.ple_eos_token_id    = get_int_kv(ctx.get(), arch + ".ple.eos_token_id", -1);
+    index.hparams_.ple_head_dim        = get_int_kv(ctx.get(), arch + ".embedding_length_per_layer_input", 0);
+    {
+        const auto ple_l = get_u64_arr_kv(arch + ".ple.layers");
+        index.hparams_.ple_layers.reserve(ple_l.size());
+        for (uint64_t v : ple_l) {
+            index.hparams_.ple_layers.push_back(static_cast<int>(v));
+        }
+    }
+    index.hparams_.ple_layer_multipliers = get_u64_arr_kv(arch + ".ple.layer_multipliers");
+    index.hparams_.ple_head_offsets      = get_u64_arr_kv(arch + ".ple.head_offsets");
+    index.hparams_.ple_head_vocab_sizes  = get_u64_arr_kv(arch + ".ple.head_vocab_sizes");
+
     if (const int64_t tok_id = gguf_find_key(ctx.get(), "tokenizer.ggml.tokens");
         tok_id >= 0 && gguf_get_kv_type(ctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
         index.hparams_.n_vocab = static_cast<int>(gguf_get_arr_n(ctx.get(), tok_id));
@@ -189,6 +243,12 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
                 index.layers_[l].is_recurrent = index.hparams_.recurrent_layers[l];
             } else if (index.hparams_.full_attention_interval > 0 && index.hparams_.ssm_inner_size > 0) {
                 index.layers_[l].is_recurrent = ((static_cast<int>(l) + 1) % index.hparams_.full_attention_interval != 0);
+            }
+            for (int ple_l : index.hparams_.ple_layers) {
+                if (ple_l == static_cast<int>(l)) {
+                    index.layers_[l].is_ple = true;
+                    break;
+                }
             }
         }
     }

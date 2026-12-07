@@ -66,6 +66,7 @@ struct LayerPlan {
     int layer_idx = -1;
     bool is_recurrent = false;            // True for Gated-DeltaNet / SSM linear-attention layers
     bool is_nextn = false;                // True for MTP next-N prediction layers (skipped in decode)
+    bool is_ple = false;                  // True for Per-Layer n-gram Embedding (PLE) layers
     std::vector<TensorLocation> tensors;  // Dense/attention tensors sorted by aligned_offset
     MoeExpertTable moe;
     size_t total_aligned_io_bytes = 0;    // Sum of aligned_size across non-expert tensors
@@ -103,6 +104,26 @@ struct ModelHyperparams {
     int nextn_predict_layers = 0;
     std::vector<bool> recurrent_layers;
 
+    // Per-Layer n-gram Embedding (PLE) metadata (qwen4exp)
+    int ple_ngram_size = 0;
+    int ple_heads_per_ngram = 0;
+    int ple_conv_kernel = 0;
+    int ple_eos_token_id = -1;
+    int ple_head_dim = 0;
+    std::vector<int> ple_layers;
+    std::vector<uint64_t> ple_layer_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+
+    [[nodiscard]] int ple_n_heads() const noexcept {
+        return (ple_ngram_size > 1 && ple_heads_per_ngram > 0)
+                   ? (ple_ngram_size - 1) * ple_heads_per_ngram
+                   : 0;
+    }
+    [[nodiscard]] bool has_ple() const noexcept {
+        return !ple_layers.empty() && ple_n_heads() > 0 && ple_head_dim > 0;
+    }
+
     [[nodiscard]] int active_layer_count() const noexcept {
         return (nextn_predict_layers > 0 && n_layers > nextn_predict_layers)
                    ? (n_layers - nextn_predict_layers)
@@ -125,6 +146,14 @@ public:
     }
     [[nodiscard]] const std::vector<TensorLocation>& auxiliary_tensors() const noexcept {
         return auxiliary_tensors_;
+    }
+    [[nodiscard]] const TensorLocation* find_auxiliary_tensor(std::string_view name) const noexcept {
+        for (const auto& t : auxiliary_tensors_) {
+            if (t.name == name) {
+                return &t;
+            }
+        }
+        return nullptr;
     }
     [[nodiscard]] const std::vector<LayerPlan>& layers() const noexcept { return layers_; }
     [[nodiscard]] size_t max_layer_io_bytes() const noexcept { return max_layer_io_bytes_; }

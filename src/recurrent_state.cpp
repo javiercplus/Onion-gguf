@@ -11,21 +11,31 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
     const auto& layers = index.layers();
     conv_states_.assign(layers.size(), nullptr);
     ssm_states_.assign(layers.size(), nullptr);
+    ple_conv_states_.assign(layers.size(), nullptr);
 
-    if (hp.ssm_state_size <= 0 || hp.ssm_time_step_rank <= 0 || hp.ssm_conv_kernel <= 1) {
-        return;
-    }
+    size_t ple_count = 0;
+    const int64_t ple_hist = (hp.ple_conv_kernel > 1 && hp.ple_ngram_size > 0)
+                                 ? static_cast<int64_t>(hp.ple_conv_kernel - 1) * static_cast<int64_t>(hp.ple_ngram_size)
+                                 : 0;
+    const int64_t hc_width = static_cast<int64_t>(hp.n_embd) * static_cast<int64_t>(std::max(1, hp.hc_count));
 
+    const bool has_ssm = (hp.ssm_state_size > 0 && hp.ssm_time_step_rank > 0 && hp.ssm_conv_kernel > 1);
     for (const auto& l : layers) {
-        if (l.is_recurrent && !l.is_nextn) {
+        if (l.is_nextn) {
+            continue;
+        }
+        if (has_ssm && l.is_recurrent) {
             ++recurrent_count_;
         }
+        if (ple_hist > 0 && l.is_ple) {
+            ++ple_count;
+        }
     }
-    if (recurrent_count_ == 0) {
+    if (recurrent_count_ == 0 && ple_count == 0) {
         return;
     }
 
-    const int64_t d_conv_hist = static_cast<int64_t>(hp.ssm_conv_kernel - 1);
+    const int64_t d_conv_hist = static_cast<int64_t>(std::max(1, hp.ssm_conv_kernel - 1));
     const int64_t conv_channels =
         2LL * static_cast<int64_t>(hp.ssm_group_count) * static_cast<int64_t>(hp.ssm_state_size) +
         static_cast<int64_t>(hp.ssm_inner_size);
@@ -33,7 +43,7 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
     const int64_t h_v = static_cast<int64_t>(hp.ssm_time_step_rank);
 
     const size_t align = std::max<size_t>(ggml_backend_get_alignment(backend), kMinVramTensorAlignment);
-    const size_t ctx_mem = ggml_tensor_overhead() * (recurrent_count_ * 2ULL + 16ULL);
+    const size_t ctx_mem = ggml_tensor_overhead() * (recurrent_count_ * 2ULL + ple_count + 16ULL);
     meta_ctx_.reset(ggml_init({ctx_mem, nullptr, true}));
     if (!meta_ctx_) {
         throw std::runtime_error("RecurrentState: ggml_init failed");
@@ -43,23 +53,35 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
     size_t total = 0;
 
     for (size_t l = 0; l < layers.size(); ++l) {
-        if (!layers[l].is_recurrent || layers[l].is_nextn) {
+        if (layers[l].is_nextn) {
             continue;
         }
-        ggml_tensor* cs = ggml_new_tensor_3d(meta_ctx_.get(), GGML_TYPE_F32, d_conv_hist, conv_channels, 1);
-        ggml_tensor* ss = ggml_new_tensor_4d(meta_ctx_.get(), GGML_TYPE_F32, s_v, s_v, h_v, 1);
-        if (!cs || !ss) {
-            throw std::runtime_error("RecurrentState: tensor creation failed");
-        }
-        const std::string cn = "ssm.conv." + std::to_string(l);
-        const std::string sn = "ssm.state." + std::to_string(l);
-        ggml_set_name(cs, cn.c_str());
-        ggml_set_name(ss, sn.c_str());
+        if (has_ssm && layers[l].is_recurrent) {
+            ggml_tensor* cs = ggml_new_tensor_3d(meta_ctx_.get(), GGML_TYPE_F32, d_conv_hist, conv_channels, 1);
+            ggml_tensor* ss = ggml_new_tensor_4d(meta_ctx_.get(), GGML_TYPE_F32, s_v, s_v, h_v, 1);
+            if (!cs || !ss) {
+                throw std::runtime_error("RecurrentState: tensor creation failed");
+            }
+            const std::string cn = "ssm.conv." + std::to_string(l);
+            const std::string sn = "ssm.state." + std::to_string(l);
+            ggml_set_name(cs, cn.c_str());
+            ggml_set_name(ss, sn.c_str());
 
-        conv_states_[l] = cs;
-        ssm_states_[l]  = ss;
-        total += align_up_size(ggml_backend_buft_get_alloc_size(buft, cs), align);
-        total += align_up_size(ggml_backend_buft_get_alloc_size(buft, ss), align);
+            conv_states_[l] = cs;
+            ssm_states_[l]  = ss;
+            total += align_up_size(ggml_backend_buft_get_alloc_size(buft, cs), align);
+            total += align_up_size(ggml_backend_buft_get_alloc_size(buft, ss), align);
+        }
+        if (ple_hist > 0 && layers[l].is_ple) {
+            ggml_tensor* ps = ggml_new_tensor_3d(meta_ctx_.get(), GGML_TYPE_F32, ple_hist, hc_width, 1);
+            if (!ps) {
+                throw std::runtime_error("RecurrentState: PLE conv state creation failed");
+            }
+            const std::string pn = "ple.conv." + std::to_string(l);
+            ggml_set_name(ps, pn.c_str());
+            ple_conv_states_[l] = ps;
+            total += align_up_size(ggml_backend_buft_get_alloc_size(buft, ps), align);
+        }
     }
 
     vram_bytes_ = align_up_size(total, align);
@@ -90,6 +112,9 @@ RecurrentState::RecurrentState(ggml_backend_t backend, const GgufIndex& index) {
             bind(conv_states_[l]);
             bind(ssm_states_[l]);
         }
+        if (ple_conv_states_[l] != nullptr) {
+            bind(ple_conv_states_[l]);
+        }
     }
 }
 
@@ -111,6 +136,13 @@ ggml_tensor* RecurrentState::ssm_state(int layer_idx) const {
         return nullptr;
     }
     return ssm_states_[static_cast<size_t>(layer_idx)];
+}
+
+ggml_tensor* RecurrentState::ple_conv_state(int layer_idx) const {
+    if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= ple_conv_states_.size()) {
+        return nullptr;
+    }
+    return ple_conv_states_[static_cast<size_t>(layer_idx)];
 }
 
 }  // namespace onion_gguf

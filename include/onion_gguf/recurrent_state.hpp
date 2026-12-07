@@ -33,6 +33,7 @@ public:
 
     [[nodiscard]] ggml_tensor* conv_state(int layer_idx) const;
     [[nodiscard]] ggml_tensor* ssm_state(int layer_idx) const;
+    [[nodiscard]] ggml_tensor* ple_conv_state(int layer_idx) const;
     [[nodiscard]] size_t vram_bytes() const noexcept { return vram_bytes_; }
     [[nodiscard]] size_t recurrent_layer_count() const noexcept { return recurrent_count_; }
 
@@ -43,6 +44,7 @@ private:
     ggml_context_ptr meta_ctx_;
     std::vector<ggml_tensor*> conv_states_;
     std::vector<ggml_tensor*> ssm_states_;
+    std::vector<ggml_tensor*> ple_conv_states_;
 };
 
 }  // namespace onion_gguf

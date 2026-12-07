@@ -203,8 +203,13 @@ private:
                                 int32_t pos,
                                 size_t vram_slot,
                                 bool pinned,
+                                const std::vector<float>& ple_emb,
                                 std::vector<float>& hidden,
                                 TelemetryReport& telemetry);
+    void fetch_ple_embedding(int32_t token_id,
+                             int32_t pos,
+                             std::vector<float>& out_ple_emb,
+                             TelemetryReport& telemetry);
     void compute_logits(const std::vector<float>& hidden, std::vector<float>& out_logits);
 
     ggml_backend_ptr compute_backend_;
@@ -224,6 +229,7 @@ private:
 
     // Phase 3: Dedicated MoE active-expert staging (allocated only if model has MoE layers)
     AlignedHostBuffer moe_host_buf_;
+    AlignedHostBuffer ple_host_buf_;
     VramRingBuffer moe_vram_buf_;
     size_t total_vram_bytes_ = 0;
     size_t resolved_ram_budget_bytes_ = 0;

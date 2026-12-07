@@ -471,6 +471,9 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     , moe_host_buf_(index_.max_moe_active_io_bytes() > 0
                         ? AlignedHostBuffer(index_.max_moe_active_io_bytes(), is_cuda_ && config.pinned_dma)
                         : AlignedHostBuffer())
+    , ple_host_buf_(index_.hparams().has_ple() && index_.find_auxiliary_tensor("per_layer_token_embd.weight") != nullptr
+                        ? AlignedHostBuffer(static_cast<size_t>(index_.hparams().ple_n_heads()) * 2ULL * kDirectIoBlockSize, false)
+                        : AlignedHostBuffer())
     , moe_vram_buf_(compute_backend_.get(),
                     index_.max_moe_active_vram_bytes() > 0 ? 1 : 0,
                     index_.max_moe_active_vram_bytes())
@@ -1410,10 +1413,106 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
                                      : 0;
 }
 
+void DoubleBufferedPipeline::fetch_ple_embedding(int32_t token_id,
+                                                 int32_t pos,
+                                                 std::vector<float>& out_ple_emb,
+                                                 TelemetryReport& telemetry) {
+    out_ple_emb.clear();
+    const auto& hp = index_.hparams();
+    if (!hp.has_ple()) {
+        return;
+    }
+    const TensorLocation* ple_loc = index_.find_auxiliary_tensor("per_layer_token_embd.weight");
+    if (!ple_loc) {
+        return;
+    }
+    const int n_gram   = hp.ple_ngram_size;
+    const int per_gram = hp.ple_heads_per_ngram;
+    const int n_heads  = hp.ple_n_heads();
+    const int head_dim = hp.ple_head_dim;
+    if (n_gram < 2 || per_gram <= 0 || n_heads <= 0 || head_dim <= 0 ||
+        hp.ple_layer_multipliers.size() < static_cast<size_t>(n_gram) ||
+        hp.ple_head_offsets.size() < static_cast<size_t>(n_heads) ||
+        hp.ple_head_vocab_sizes.size() < static_cast<size_t>(n_heads)) {
+        return;
+    }
+
+    const int32_t eos = hp.ple_eos_token_id;
+    const auto& cached = kv_cache_.cached_tokens();
+    std::vector<int64_t> ctx_tok(static_cast<size_t>(n_gram), eos >= 0 ? eos : 0);
+    ctx_tok[0] = static_cast<int64_t>(token_id);
+    bool cut = false;
+    for (int s = 1; s < n_gram; ++s) {
+        const int32_t prev_pos = pos - s;
+        const int32_t t = (!cut && prev_pos >= 0 && static_cast<size_t>(prev_pos) < cached.size())
+                              ? cached[static_cast<size_t>(prev_pos)]
+                              : -1;
+        cut = cut || t < 0 || (eos >= 0 && t == eos);
+        ctx_tok[static_cast<size_t>(s)] = cut ? static_cast<int64_t>(eos >= 0 ? eos : 0) : static_cast<int64_t>(t);
+    }
+
+    const size_t row_bytes = ggml_row_size(ple_loc->type, ple_loc->ne[0]);
+    std::vector<ReadRequest> reqs;
+    reqs.reserve(static_cast<size_t>(n_heads));
+    std::vector<size_t> dst_offsets(static_cast<size_t>(n_heads), 0);
+    std::vector<size_t> head_pads(static_cast<size_t>(n_heads), 0);
+
+    size_t host_cursor = 0;
+    uint8_t* base = ple_host_buf_.data();
+
+    for (int n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = static_cast<uint64_t>(ctx_tok[0]) * hp.ple_layer_multipliers[0];
+        for (int j = 1; j < n; ++j) {
+            mixed ^= static_cast<uint64_t>(ctx_tok[static_cast<size_t>(j)]) *
+                     hp.ple_layer_multipliers[static_cast<size_t>(j)];
+        }
+        const int h_base = (n - 2) * per_gram;
+        for (int g = 0; g < per_gram; ++g) {
+            const int h_i = h_base + g;
+            const uint64_t v_sz = hp.ple_head_vocab_sizes[static_cast<size_t>(h_i)];
+            const uint64_t h_off = hp.ple_head_offsets[static_cast<size_t>(h_i)];
+            const uint64_t row_idx = (v_sz > 0 ? (mixed % v_sz) : 0) + h_off;
+
+            const uint64_t raw_off = ple_loc->raw_file_offset + row_idx * row_bytes;
+            const uint64_t aligned_off = align_down(raw_off, kDirectIoBlockSize);
+            const size_t h_pad = static_cast<size_t>(raw_off - aligned_off);
+            const size_t aligned_sz = align_up_size(h_pad + row_bytes, kDirectIoBlockSize);
+            if (host_cursor + aligned_sz > ple_host_buf_.capacity()) {
+                throw std::runtime_error("fetch_ple_embedding: ple_host_buf_ capacity exceeded");
+            }
+            dst_offsets[static_cast<size_t>(h_i)] = host_cursor;
+            head_pads[static_cast<size_t>(h_i)]   = h_pad;
+            reqs.push_back(ReadRequest{aligned_off, base + host_cursor, aligned_sz});
+            host_cursor += aligned_sz;
+        }
+    }
+
+    const auto io_t0 = Clock::now();
+    reader_.read_batch(reqs);
+    const auto io_t1 = Clock::now();
+    telemetry.nvme_read_ms += elapsed_ms(io_t0, io_t1);
+    telemetry.bytes_read_nvme += host_cursor;
+
+    out_ple_emb.resize(static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim));
+    const auto* traits = ggml_get_type_traits(ple_loc->type);
+    for (int h_i = 0; h_i < n_heads; ++h_i) {
+        const uint8_t* src = base + dst_offsets[static_cast<size_t>(h_i)] + head_pads[static_cast<size_t>(h_i)];
+        float* dst = out_ple_emb.data() + static_cast<size_t>(h_i) * static_cast<size_t>(head_dim);
+        if (ple_loc->type == GGML_TYPE_F32) {
+            std::memcpy(dst, src, static_cast<size_t>(head_dim) * sizeof(float));
+        } else if (traits && traits->to_float) {
+            traits->to_float(src, dst, head_dim);
+        } else {
+            throw std::runtime_error("fetch_ple_embedding: unsupported PLE quantization type");
+        }
+    }
+}
+
 void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
                                                     int32_t pos,
                                                     size_t vram_slot,
                                                     bool pinned,
+                                                    const std::vector<float>& ple_emb,
                                                     std::vector<float>& hidden,
                                                     TelemetryReport& telemetry) {
     const auto& hp = index_.hparams();
@@ -1458,7 +1557,8 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
             ctx, proj, hc_count, static_cast<size_t>(hc_low_rank) * sizeof(float)));
 
         // Low-rank sigmoid gate mixing across the hc_count streams -> single [n_embd] sub-block input
-        ggml_tensor* gate    = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w_up, down));
+        // Grouped RMSNorm -> down+inject GEMM -> SiLU -> up GEMM -> Sigmoid -> Gated mean over HC streams
+        ggml_tensor* gate    = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w_up, ggml_silu(ctx, down)));
         ggml_tensor* gated   = ggml_mul(ctx, gate, h_norm);
 
         ggml_tensor* x_sum = ggml_view_1d(ctx, gated, n_embd, 0);
@@ -1466,7 +1566,10 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
             ggml_tensor* sc = ggml_view_1d(ctx, gated, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
             x_sum = ggml_add(ctx, x_sum, sc);
         }
-        return HcPreOut{h_state, x_sum, inj};
+        ggml_tensor* x_mean = (hc_count > 1)
+                                  ? ggml_scale(ctx, x_sum, 1.0f / static_cast<float>(hc_count))
+                                  : x_sum;
+        return HcPreOut{h_state, x_mean, inj};
     };
 
     auto build_hc_post = [&](ggml_context* ctx,
@@ -1490,10 +1593,10 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         kv_cache_.prepare_layer_kv(kv_layer, pos);
     }
 
-    // Step 1: Attention or Gated-DeltaNet SSM sub-block + Hyper-Connections
+    // Step 1: Optional PLE (blk.1) + Attention or Gated-DeltaNet SSM sub-block + Hyper-Connections
     const auto gpu_attn_t0 = Clock::now();
     {
-        const size_t ctx_size = ggml_tensor_overhead() * 224 + ggml_graph_overhead();
+        const size_t ctx_size = ggml_tensor_overhead() * 288 + ggml_graph_overhead();
         ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
         if (!ctx) {
             throw std::runtime_error("execute_qwen4exp_layer(attn): ggml_init failed");
@@ -1502,13 +1605,83 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         ggml_tensor* h_in = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, hc_width);
         ggml_set_input(h_in);
 
+        ggml_tensor* ple_emb_t      = nullptr;
+        ggml_tensor* ple_conv_write = nullptr;
+        ggml_tensor* h_cur          = h_in;
+
+        if (plan.is_ple && !ple_emb.empty()) {
+            ggml_tensor* w_ple_key    = weights.try_get(prefix + "ple_key.weight");
+            ggml_tensor* w_ple_val    = weights.try_get(prefix + "ple_value.weight");
+            ggml_tensor* w_ple_norm_k = weights.try_get(prefix + "ple_norm_key.weight");
+            ggml_tensor* w_ple_norm_q = weights.try_get(prefix + "ple_norm_query.weight");
+            ggml_tensor* w_ple_norm_c = weights.try_get(prefix + "ple_norm_conv.weight");
+            ggml_tensor* w_ple_conv   = weights.try_get(prefix + "ple_conv1d.weight");
+            ggml_tensor* ple_cs       = recurrent_state_.ple_conv_state(layer_idx);
+            if (w_ple_key && w_ple_val && w_ple_norm_k && w_ple_norm_q && w_ple_norm_c && w_ple_conv && ple_cs) {
+                ple_emb_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, static_cast<int64_t>(ple_emb.size()));
+                ggml_set_input(ple_emb_t);
+
+                ggml_tensor* key = ggml_mul_mat(ctx.get(), w_ple_key, ple_emb_t);
+                ggml_tensor* val = ggml_mul_mat(ctx.get(), w_ple_val, ple_emb_t);
+
+                auto grouped_ple_norm = [&](ggml_tensor* t_flat, ggml_tensor* w_flat) {
+                    ggml_tensor* t2 = ggml_reshape_2d(ctx.get(), t_flat, n_embd, hc_count);
+                    ggml_tensor* w2 = ggml_reshape_2d(ctx.get(), w_flat, n_embd, hc_count);
+                    return ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), t2, eps), w2);
+                };
+
+                ggml_tensor* key_n = grouped_ple_norm(key, w_ple_norm_k);
+                ggml_tensor* qry_n = grouped_ple_norm(h_in, w_ple_norm_q);
+
+                // Per-stream dot product -> signed sqrt -> sigmoid gate
+                ggml_tensor* s    = ggml_scale(ctx.get(), ggml_sum_rows(ctx.get(), ggml_mul(ctx.get(), key_n, qry_n)),
+                                               1.0f / std::sqrt(static_cast<float>(n_embd)));
+                ggml_tensor* mag  = ggml_sqrt(ctx.get(), ggml_clamp(ctx.get(), ggml_abs(ctx.get(), s), 1e-6f, INFINITY));
+                ggml_tensor* gate = ggml_sigmoid(ctx.get(), ggml_mul(ctx.get(), ggml_sgn(ctx.get(), s), mag));
+
+                ggml_tensor* v_2d  = ggml_repeat(ctx.get(), ggml_reshape_2d(ctx.get(), val, n_embd, 1), key_n);
+                ggml_tensor* gated = ggml_mul(ctx.get(), v_2d, gate);
+                ggml_tensor* gated_1d = ggml_reshape_1d(ctx.get(), gated, hc_width);
+
+                ggml_tensor* norm_c = ggml_reshape_1d(ctx.get(), grouped_ple_norm(gated_1d, w_ple_norm_c), hc_width);
+
+                // Dilated depthwise causal conv1d (kern = ple_conv_kernel, dil = ple_ngram_size)
+                const int64_t kern = hp.ple_conv_kernel;
+                const int64_t dil  = hp.ple_ngram_size;
+                const int64_t hist = (kern - 1) * dil;
+
+                ggml_tensor* norm_3d = ggml_reshape_3d(ctx.get(), norm_c, 1, hc_width, 1);
+                ggml_tensor* padded  = ggml_concat(ctx.get(), ple_cs, norm_3d, 0);  // [hist + 1, hc_width, 1]
+                ggml_tensor* new_ple_cs = ggml_view_3d(
+                    ctx.get(), padded, hist, hc_width, 1, padded->nb[1], padded->nb[2], sizeof(float));
+                ple_conv_write = ggml_cpy(ctx.get(), new_ple_cs, ple_cs);
+
+                // Gather the `kern` dilated taps at offsets 0, dil, 2*dil, ..., (kern-1)*dil
+                ggml_tensor* taps = ggml_cont(ctx.get(), ggml_view_3d(
+                    ctx.get(), padded, 1, hc_width, 1, padded->nb[1], padded->nb[2], 0));
+                for (int64_t k = 1; k < kern; ++k) {
+                    ggml_tensor* tk = ggml_cont(ctx.get(), ggml_view_3d(
+                        ctx.get(), padded, 1, hc_width, 1, padded->nb[1], padded->nb[2],
+                        static_cast<size_t>(k * dil) * sizeof(float)));
+                    taps = ggml_concat(ctx.get(), taps, tk, 0);
+                }
+                ggml_tensor* taps_2d = ggml_reshape_2d(ctx.get(), taps, kern, hc_width);
+                ggml_tensor* w_f32   = (w_ple_conv->type == GGML_TYPE_F32)
+                                           ? w_ple_conv
+                                           : ggml_cast(ctx.get(), w_ple_conv, GGML_TYPE_F32);
+                ggml_tensor* conv_out = ggml_silu(
+                    ctx.get(), ggml_reshape_1d(ctx.get(), ggml_sum_rows(ctx.get(), ggml_mul(ctx.get(), taps_2d, w_f32)), hc_width));
+                h_cur = ggml_add(ctx.get(), h_in, ggml_add(ctx.get(), gated_1d, conv_out));
+            }
+        }
+
         ggml_tensor* pos_t = nullptr;
         if (!plan.is_recurrent) {
             pos_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
             ggml_set_input(pos_t);
         }
 
-        const HcPreOut hc_attn = build_hc_pre(ctx.get(), h_in, hc_attn_norm, hc_attn_di, hc_attn_up);
+        const HcPreOut hc_attn = build_hc_pre(ctx.get(), h_cur, hc_attn_norm, hc_attn_di, hc_attn_up);
 
         ggml_tensor* sub_out    = nullptr;
         ggml_tensor* conv_write = nullptr;
@@ -1611,10 +1784,11 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         ggml_set_output(hc_ffn.inj);
 
         ggml_cgraph* gf = ggml_new_graph(ctx.get());
-        if (conv_write) ggml_build_forward_expand(gf, conv_write);
-        if (ssm_write)  ggml_build_forward_expand(gf, ssm_write);
-        if (k_write)    ggml_build_forward_expand(gf, k_write);
-        if (v_write)    ggml_build_forward_expand(gf, v_write);
+        if (ple_conv_write) ggml_build_forward_expand(gf, ple_conv_write);
+        if (conv_write)     ggml_build_forward_expand(gf, conv_write);
+        if (ssm_write)      ggml_build_forward_expand(gf, ssm_write);
+        if (k_write)        ggml_build_forward_expand(gf, k_write);
+        if (v_write)        ggml_build_forward_expand(gf, v_write);
         ggml_build_forward_expand(gf, hc_ffn.h_mixed);
         ggml_build_forward_expand(gf, hc_ffn.x_in);
         ggml_build_forward_expand(gf, hc_ffn.inj);
@@ -1625,6 +1799,9 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         }
 
         ggml_backend_tensor_set(h_in, hidden.data(), 0, static_cast<size_t>(hc_width) * sizeof(float));
+        if (ple_emb_t) {
+            ggml_backend_tensor_set(ple_emb_t, ple_emb.data(), 0, ple_emb.size() * sizeof(float));
+        }
         if (pos_t) {
             ggml_backend_tensor_set(pos_t, &pos, 0, sizeof(pos));
         }
@@ -1854,7 +2031,7 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
             ggml_tensor* h_2d   = ggml_reshape_2d(ctx.get(), x, n_embd, hc_count);
             ggml_tensor* h_rms  = ggml_reshape_1d(ctx.get(), ggml_rms_norm(ctx.get(), h_2d, eps), hc_width);
             ggml_tensor* h_norm = ggml_mul(ctx.get(), h_rms, out_hc_norm);
-            ggml_tensor* h_down = ggml_mul_mat(ctx.get(), out_hc_down, h_norm);
+            ggml_tensor* h_down = ggml_silu(ctx.get(), ggml_mul_mat(ctx.get(), out_hc_down, h_norm));
             ggml_tensor* gate   = ggml_sigmoid(ctx.get(), ggml_mul_mat(ctx.get(), out_hc_up, h_down));
             ggml_tensor* gated  = ggml_mul(ctx.get(), gate, h_norm);
 
@@ -1864,7 +2041,9 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
                     ctx.get(), gated, n_embd, static_cast<size_t>(c * n_embd) * sizeof(float));
                 h_sum = ggml_add(ctx.get(), h_sum, sc);
             }
-            cur = h_sum;
+            cur = (hc_count > 1)
+                      ? ggml_scale(ctx.get(), h_sum, 1.0f / static_cast<float>(hc_count))
+                      : h_sum;
         } else {
             ggml_tensor* h_sum = ggml_view_1d(ctx.get(), x, n_embd, 0);
             for (int64_t c = 1; c < hc_count; ++c) {
@@ -1918,6 +2097,11 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
     std::vector<float> hidden;
     embed_token(token_id, hidden);
 
+    std::vector<float> ple_emb;
+    if (index_.hparams().has_ple()) {
+        fetch_ple_embedding(token_id, pos, ple_emb, telemetry);
+    }
+
     const int n_layers = index_.hparams().active_layer_count();
     const int first_stream_layer = static_cast<int>(vram_cache_.pinned_layer_count());
     if (first_stream_layer < n_layers) {
@@ -1965,7 +2149,7 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
         }
 
         if (index_.hparams().is_qwen4exp()) {
-            execute_qwen4exp_layer(L, pos, cur_slot, pinned, hidden, telemetry);
+            execute_qwen4exp_layer(L, pos, cur_slot, pinned, ple_emb, hidden, telemetry);
         } else if (plan.moe.is_moe) {
             execute_moe_layer(L, pos, cur_slot, pinned, hidden, telemetry);
         } else {
@@ -2023,8 +2207,12 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
 
     host_pool_.reset_all();
     std::vector<std::vector<float>> hiddens(B);
+    std::vector<std::vector<float>> ple_embs(B);
     for (size_t b = 0; b < B; ++b) {
         embed_token(token_ids[b], hiddens[b]);
+        if (index_.hparams().has_ple()) {
+            fetch_ple_embedding(token_ids[b], start_pos + static_cast<int32_t>(b), ple_embs[b], telemetry);
+        }
     }
 
     const int n_layers = index_.hparams().active_layer_count();
@@ -2073,7 +2261,7 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
 
         if (index_.hparams().is_qwen4exp()) {
             for (size_t b = 0; b < B; ++b) {
-                execute_qwen4exp_layer(L, start_pos + static_cast<int32_t>(b), cur_slot, pinned, hiddens[b], telemetry);
+                execute_qwen4exp_layer(L, start_pos + static_cast<int32_t>(b), cur_slot, pinned, ple_embs[b], hiddens[b], telemetry);
             }
         } else if (plan.moe.is_moe) {
             execute_moe_layer_batch(L, start_pos, cur_slot, pinned, hiddens, telemetry);
