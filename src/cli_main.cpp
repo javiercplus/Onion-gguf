@@ -189,8 +189,9 @@ void print_usage(const char* argv0) {
               << "  --greedy                 Force greedy argmax decoding (temp=0)\n"
               << "  --chat                   Wrap prompt using detected/selected chat template\n"
               << "  --no-chat                Disable auto chat template even if chat_template exists\n"
-              << "  --chat-template <name>   Chat template: auto|chatml|llama3|gemma|mistral|deepseek\n"
+              << "  --chat-template <name>   Chat template: auto|chatml|llama3|mistral|deepseek|harmony|granite|ling\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
+              << "  -t, --threads <N>        CPU thread cap (default: 0 = auto physical cores)\n"
               << "  --backend <mode>         Backend selection: auto|cuda|vulkan|cpu (default: auto)\n"
               << "  --cpu                    Force CPU backend (alias for --backend cpu)\n"
               << "  --benchmark              Print detailed benchmark summary\n"
@@ -367,6 +368,12 @@ int main(int argc, char** argv) {
                 srv_cfg.chat_template = onion_gguf::parse_chat_template_name(next_arg("--chat-template"));
             } else if (arg == "--gpu-device") {
                 cfg.gpu_device = std::stoi(next_arg("--gpu-device"));
+            } else if (arg == "-t" || arg == "--threads") {
+                const int t = std::stoi(next_arg(arg.c_str()));
+                if (t < 0) {
+                    throw std::invalid_argument("--threads must be >= 0 (0 = auto)");
+                }
+                cfg.n_threads = t;
             } else if (arg == "--backend") {
                 const std::string b = next_arg("--backend");
                 if (b == "auto") {
@@ -449,6 +456,7 @@ int main(int argc, char** argv) {
                   << ", embd=" << hp.n_embd << ", ff=" << hp.n_ff
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
                   << "Backend    : " << pipeline.backend_device_info() << "\n"
+                  << "Threads    : " << pipeline.n_threads() << " CPU threads\n"
                   << "ChatTmpl   : " << onion_gguf::chat_template_name(active_chat_tmpl) << "\n"
                   << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n";
         if (spec_decoder) {

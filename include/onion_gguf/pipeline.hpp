@@ -89,6 +89,7 @@ struct PipelineConfig {
     BackendPreference backend = BackendPreference::Auto;
     bool flash_attn = true;
     bool pinned_dma = true;
+    int n_threads = 0;                   // 0 = auto-detect physical CPU cores (fallback: hw_concurrency / 2)
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
     std::string expert_map_load_path;
     std::string expert_map_save_path;
@@ -147,6 +148,8 @@ public:
         return is_cuda_ && (kv_cache_.kv_type() == GGML_TYPE_Q8_0 || kv_cache_.kv_type() == GGML_TYPE_Q4_0);
     }
     [[nodiscard]] bool is_flash_attn_active() const noexcept { return flash_attn_active_; }
+    [[nodiscard]] int n_threads() const noexcept { return n_threads_; }
+    [[nodiscard]] static int resolve_cpu_threads(int requested) noexcept;
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
     [[nodiscard]] size_t vram_usage_bytes() const noexcept { return total_vram_bytes_; }
@@ -219,6 +222,7 @@ private:
     bool is_cuda_ = false;
     bool flash_attn_active_ = false;
     int gpu_device_ = 0;
+    int n_threads_ = 1;
     GgufIndex index_;
     IoUringReader reader_;
     PinnedHostPool host_pool_;

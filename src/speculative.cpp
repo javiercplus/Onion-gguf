@@ -84,6 +84,7 @@ PipelineConfig build_draft_pipeline_config(PipelineConfig& target_cfg,
     dcfg.backend = target_cfg.backend;
     dcfg.flash_attn = target_cfg.flash_attn;
     dcfg.pinned_dma = target_cfg.pinned_dma;
+    dcfg.n_threads = target_cfg.n_threads;
     dcfg.expert_profile_tokens = 0;
     return dcfg;
 }

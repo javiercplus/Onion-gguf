@@ -14,9 +14,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace onion_gguf {
 
@@ -480,6 +483,45 @@ KvOffloadMode resolve_kv_offload_mode(const PipelineConfig& config,
 
 }  // namespace
 
+int DoubleBufferedPipeline::resolve_cpu_threads(int requested) noexcept {
+    if (requested > 0) {
+        return requested;
+    }
+    // Auto-detect physical CPU cores from /proc/cpuinfo to avoid SMT/Hyper-Threading contention
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    if (cpuinfo) {
+        std::set<std::pair<int, int>> phys_cores;
+        int cur_phys = -1;
+        int cur_core = -1;
+        std::string line;
+        while (std::getline(cpuinfo, line)) {
+            if (line.rfind("physical id", 0) == 0) {
+                if (const auto pos = line.find(':'); pos != std::string::npos) {
+                    cur_phys = std::atoi(line.c_str() + pos + 1);
+                }
+            } else if (line.rfind("core id", 0) == 0) {
+                if (const auto pos = line.find(':'); pos != std::string::npos) {
+                    cur_core = std::atoi(line.c_str() + pos + 1);
+                }
+            } else if (line.empty()) {
+                if (cur_phys >= 0 && cur_core >= 0) {
+                    phys_cores.emplace(cur_phys, cur_core);
+                }
+                cur_phys = -1;
+                cur_core = -1;
+            }
+        }
+        if (cur_phys >= 0 && cur_core >= 0) {
+            phys_cores.emplace(cur_phys, cur_core);
+        }
+        if (!phys_cores.empty()) {
+            return static_cast<int>(phys_cores.size());
+        }
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    return static_cast<int>(std::max<unsigned>(1u, hw / 2u));
+}
+
 ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& config) {
     const BackendPreference pref =
         config.use_gpu ? config.backend : BackendPreference::Cpu;
@@ -541,6 +583,7 @@ ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& co
     if (!cpu) {
         throw std::runtime_error("DoubleBufferedPipeline: failed to initialize ggml CPU backend");
     }
+    ggml_backend_cpu_set_n_threads(cpu.get(), resolve_cpu_threads(config.n_threads));
     return cpu;
 }
 
@@ -583,6 +626,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     : compute_backend_(create_backend(config))
     , is_cuda_(backend_is_cuda(compute_backend_.get()))
     , gpu_device_(config.gpu_device)
+    , n_threads_(resolve_cpu_threads(config.n_threads))
     , index_(GgufIndex::load(config.model_path,
                              std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment)))
     , reader_(config.model_path, 64)
@@ -673,6 +717,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
         if (!cpu_fallback_backend_) {
             throw std::runtime_error("DoubleBufferedPipeline: failed to initialize CPU fallback backend");
         }
+        ggml_backend_cpu_set_n_threads(cpu_fallback_backend_.get(), n_threads_);
         cpu_graph_allocr_.reset(
             ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu_fallback_backend_.get())));
         if (!cpu_graph_allocr_) {
