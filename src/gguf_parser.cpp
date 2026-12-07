@@ -138,6 +138,29 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     index.hparams_.rope_dimension_count = get_int_kv(ctx.get(), arch + ".rope.dimension_count", 0);
     index.hparams_.context_length = get_int_kv(ctx.get(), arch + ".context_length", 4096);
 
+    // Hybrid SSM (Gated-DeltaNet) & Hyper-Connections metadata (qwen4exp)
+    index.hparams_.ssm_conv_kernel         = get_int_kv(ctx.get(), arch + ".ssm.conv_kernel", 0);
+    index.hparams_.ssm_state_size          = get_int_kv(ctx.get(), arch + ".ssm.state_size", 0);
+    index.hparams_.ssm_group_count         = get_int_kv(ctx.get(), arch + ".ssm.group_count", 0);
+    index.hparams_.ssm_time_step_rank      = get_int_kv(ctx.get(), arch + ".ssm.time_step_rank", 0);
+    index.hparams_.ssm_inner_size          = get_int_kv(ctx.get(), arch + ".ssm.inner_size", 0);
+    index.hparams_.full_attention_interval = get_int_kv(ctx.get(), arch + ".full_attention_interval", 0);
+    index.hparams_.hc_count                = std::max(1, get_int_kv(ctx.get(), arch + ".hyper_connection.count", 1));
+    index.hparams_.hc_low_rank             = get_int_kv(ctx.get(), arch + ".hyper_connection.low_rank", 0);
+    index.hparams_.nextn_predict_layers    = get_int_kv(ctx.get(), arch + ".nextn_predict_layers", 0);
+
+    if (const int64_t rec_id = gguf_find_key(ctx.get(), (arch + ".attention.recurrent_layers").c_str());
+        rec_id >= 0 && gguf_get_kv_type(ctx.get(), rec_id) == GGUF_TYPE_ARRAY) {
+        const size_t n_rec = gguf_get_arr_n(ctx.get(), rec_id);
+        index.hparams_.recurrent_layers.resize(n_rec, false);
+        if (gguf_get_arr_type(ctx.get(), rec_id) == GGUF_TYPE_BOOL) {
+            const bool* data = static_cast<const bool*>(gguf_get_arr_data(ctx.get(), rec_id));
+            for (size_t r = 0; r < n_rec; ++r) {
+                index.hparams_.recurrent_layers[r] = data[r];
+            }
+        }
+    }
+
     if (const int64_t tok_id = gguf_find_key(ctx.get(), "tokenizer.ggml.tokens");
         tok_id >= 0 && gguf_get_kv_type(ctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
         index.hparams_.n_vocab = static_cast<int>(gguf_get_arr_n(ctx.get(), tok_id));
@@ -158,8 +181,15 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
             index.hparams_.n_layers = max_layer_seen + 1;
         }
         index.layers_.resize(static_cast<size_t>(max_layer_seen + 1));
+        const int active_layers = index.hparams_.active_layer_count();
         for (size_t l = 0; l < index.layers_.size(); ++l) {
             index.layers_[l].layer_idx = static_cast<int>(l);
+            index.layers_[l].is_nextn = (static_cast<int>(l) >= active_layers);
+            if (l < index.hparams_.recurrent_layers.size()) {
+                index.layers_[l].is_recurrent = index.hparams_.recurrent_layers[l];
+            } else if (index.hparams_.full_attention_interval > 0 && index.hparams_.ssm_inner_size > 0) {
+                index.layers_[l].is_recurrent = ((static_cast<int>(l) + 1) % index.hparams_.full_attention_interval != 0);
+            }
         }
     }
 
@@ -195,6 +225,12 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         }
 
         const int blk = parse_block_index(loc.name);
+        if (blk >= 0 && static_cast<size_t>(blk) < index.layers_.size() &&
+            index.layers_[static_cast<size_t>(blk)].is_nextn) {
+            // Skip MTP next-N prediction layer tensors from active VRAM/RAM budgets
+            index.auxiliary_tensors_.push_back(std::move(loc));
+            continue;
+        }
         if (blk < 0 && is_auxiliary_non_block_tensor(loc.name)) {
             index.auxiliary_tensors_.push_back(std::move(loc));
         } else if (blk < 0 || is_resident_layer_tensor(loc.name)) {
@@ -236,6 +272,9 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     std::sort(index.resident_tensors_.begin(), index.resident_tensors_.end(), by_offset);
 
     for (auto& layer : index.layers_) {
+        if (layer.is_nextn) {
+            continue;
+        }
         std::sort(layer.tensors.begin(), layer.tensors.end(), by_offset);
         index.max_layer_io_bytes_   = std::max(index.max_layer_io_bytes_, layer.total_aligned_io_bytes);
         index.max_layer_vram_bytes_ = std::max(index.max_layer_vram_bytes_, layer.total_vram_bytes);

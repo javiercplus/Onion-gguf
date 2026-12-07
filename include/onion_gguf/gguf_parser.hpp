@@ -64,6 +64,8 @@ struct MoeExpertTable {
 
 struct LayerPlan {
     int layer_idx = -1;
+    bool is_recurrent = false;            // True for Gated-DeltaNet / SSM linear-attention layers
+    bool is_nextn = false;                // True for MTP next-N prediction layers (skipped in decode)
     std::vector<TensorLocation> tensors;  // Dense/attention tensors sorted by aligned_offset
     MoeExpertTable moe;
     size_t total_aligned_io_bytes = 0;    // Sum of aligned_size across non-expert tensors
@@ -88,6 +90,27 @@ struct ModelHyperparams {
     int rope_dimension_count = 0;
     int context_length = 4096;
     size_t alignment = 32;
+
+    // Hybrid SSM (Gated-DeltaNet) + Hyper-Connections (qwen4exp)
+    int ssm_conv_kernel = 0;
+    int ssm_state_size = 0;
+    int ssm_group_count = 0;
+    int ssm_time_step_rank = 0;
+    int ssm_inner_size = 0;
+    int full_attention_interval = 0;
+    int hc_count = 1;
+    int hc_low_rank = 0;
+    int nextn_predict_layers = 0;
+    std::vector<bool> recurrent_layers;
+
+    [[nodiscard]] int active_layer_count() const noexcept {
+        return (nextn_predict_layers > 0 && n_layers > nextn_predict_layers)
+                   ? (n_layers - nextn_predict_layers)
+                   : n_layers;
+    }
+    [[nodiscard]] bool is_qwen4exp() const noexcept {
+        return arch == "qwen4exp" || hc_count > 1;
+    }
 };
 
 class GgufIndex {
