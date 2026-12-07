@@ -499,20 +499,26 @@ void test_static_decode_and_kv_auto(const std::string& path) {
         }
     }
 
-    // Verify GPU greedy argmax parity vs std::max_element over full logits
-    CHECK(p_static.is_static_argmax_active());
-    p_static.reset_kv_cache();
-    p_dyn.reset_kv_cache();
-    for (int pos = 0; pos < 4; ++pos) {
-        const int32_t tok_in = (pos % 4) + 1;
-        onion_gguf::TelemetryReport rg, rd;
-        const int32_t greedy_tok = p_static.run_static_decode_greedy(tok_in, pos, &rg);
+    // Verify GPU greedy argmax behavior: disabled on Vulkan (host AVX2 argmax is faster),
+    // enabled on CUDA/CPU when supported, with exact parity vs std::max_element.
+    const bool is_vulkan_backend = std::string_view(p_static.backend_name()).starts_with("Vulkan");
+    if (is_vulkan_backend) {
+        CHECK(!p_static.is_static_argmax_active());
+    } else {
+        CHECK(p_static.is_static_argmax_active());
+        p_static.reset_kv_cache();
+        p_dyn.reset_kv_cache();
+        for (int pos = 0; pos < 4; ++pos) {
+            const int32_t tok_in = (pos % 4) + 1;
+            onion_gguf::TelemetryReport rg, rd;
+            const int32_t greedy_tok = p_static.run_static_decode_greedy(tok_in, pos, &rg);
 
-        std::vector<float> ld;
-        p_dyn.run_token_step(tok_in, pos, ld, rd);
-        const int32_t ref_tok = static_cast<int32_t>(
-            std::distance(ld.begin(), std::max_element(ld.begin(), ld.end())));
-        CHECK(greedy_tok == ref_tok);
+            std::vector<float> ld;
+            p_dyn.run_token_step(tok_in, pos, ld, rd);
+            const int32_t ref_tok = static_cast<int32_t>(
+                std::distance(ld.begin(), std::max_element(ld.begin(), ld.end())));
+            CHECK(greedy_tok == ref_tok);
+        }
     }
 
     // 2. --kv-type auto resolution logic

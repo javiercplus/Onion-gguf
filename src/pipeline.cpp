@@ -2760,12 +2760,21 @@ void DoubleBufferedPipeline::build_static_decode_graph() {
         }
     }
 
-    if (ggml_tensor* cand_argmax = ggml_argmax(sg.ctx.get(), sg.logits_t);
-        cand_argmax != nullptr && ggml_backend_supports_op(compute_backend_.get(), cand_argmax)) {
-        sg.argmax_t = cand_argmax;
-        ggml_set_name(sg.argmax_t, "static_argmax");
-        ggml_set_output(sg.argmax_t);
-        ggml_build_forward_expand(sg.graph, sg.argmax_t);
+    bool is_vulkan = compute_backend_ &&
+                     std::string_view(ggml_backend_name(compute_backend_.get())).starts_with("Vulkan");
+#if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
+    is_vulkan = is_vulkan || (compute_backend_ && ggml_backend_is_vk(compute_backend_.get()));
+#endif
+    // On Vulkan (e.g. RADV Polaris), a 151k-vocab GGML_OP_ARGMAX reduction + barrier (~1.3 ms/tok)
+    // is slower than a 600 KB D2H logits copy + host AVX2 std::max_element (~0.25 ms/tok).
+    if (!is_vulkan) {
+        if (ggml_tensor* cand_argmax = ggml_argmax(sg.ctx.get(), sg.logits_t);
+            cand_argmax != nullptr && ggml_backend_supports_op(compute_backend_.get(), cand_argmax)) {
+            sg.argmax_t = cand_argmax;
+            ggml_set_name(sg.argmax_t, "static_argmax");
+            ggml_set_output(sg.argmax_t);
+            ggml_build_forward_expand(sg.graph, sg.argmax_t);
+        }
     }
 
     sg.allocr.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(compute_backend_.get())));
