@@ -421,6 +421,77 @@ int main() {
             std::cout << "[PASS] Multi-slot KV Snapshot restore parity & IoUringMadviseQueue\n";
         }
 
+        // 6. Massive prefill batch (B=64, only_last_logits=true) + GPU/CPU overlap parity
+        {
+            PipelineConfig cfg;
+            cfg.model_path = moe_path;
+            cfg.ctx_size = 128;
+            cfg.use_mmap = true;
+            cfg.experts_preload = ExpertPreloadPolicy::Ram;
+            cfg.hybrid_prefill_threshold = 32;
+            cfg.prefill_batch_size = 64;
+
+            std::vector<int32_t> tokens(64);
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                tokens[i] = static_cast<int32_t>((i * 7 + 3) % 32);
+            }
+
+            std::vector<float> ref_last;
+            {
+                PipelineConfig cfg_ref = cfg;
+                cfg_ref.hybrid_prefill_threshold = 0;
+                DoubleBufferedPipeline p_ref(cfg_ref);
+                TelemetryReport rep;
+                for (size_t i = 0; i < tokens.size(); ++i) {
+                    p_ref.run_token_step(tokens[i], static_cast<int32_t>(i), ref_last, rep);
+                }
+            }
+            {
+                DoubleBufferedPipeline p_batch(cfg);
+                std::vector<std::vector<float>> batch_logits;
+                TelemetryReport rep;
+                p_batch.run_token_batch(tokens, 0, batch_logits, rep, /*only_last_logits=*/true);
+                if (batch_logits.size() != 1) {
+                    throw std::runtime_error("Expected only_last_logits=true to return 1 logit vector");
+                }
+                assert_logits_close(ref_last, batch_logits[0], 2e-3f, "massive_prefill_b64_parity");
+            }
+            std::cout << "[PASS] Massive prefill batch (B=64, only_last_logits=true) parity\n";
+        }
+
+        // 7. RecurrentState + KV snapshot exact restore parity (enables pinned_slot on KDA/DeltaNet models)
+        {
+            PipelineConfig cfg_b3;
+            cfg_b3.model_path = b3_path;
+            cfg_b3.ctx_size = 32;
+            cfg_b3.use_mmap = true;
+            DoubleBufferedPipeline pipe(cfg_b3);
+            TelemetryReport rep;
+            std::vector<float> tmp, ref_next, got_next;
+
+            // Prefix [1, 2, 3] -> snapshot KV + RecurrentState -> step token 4
+            pipe.run_token_step(1, 0, tmp, rep);
+            pipe.run_token_step(2, 1, tmp, rep);
+            pipe.run_token_step(3, 2, tmp, rep);
+            KvSnapshot snap = pipe.export_kv_snapshot(3);
+            if (snap.recurrent_data.empty()) {
+                throw std::runtime_error("Expected non-empty recurrent_data in bailingmoe3 snapshot");
+            }
+            pipe.run_token_step(4, 3, ref_next, rep);
+
+            // Clobber state with unrelated sequence [15, 16, 17]
+            pipe.reset_kv_cache();
+            pipe.run_token_step(15, 0, tmp, rep);
+            pipe.run_token_step(16, 1, tmp, rep);
+            pipe.run_token_step(17, 2, tmp, rep);
+
+            // Restore pinned checkpoint [1, 2, 3] and verify exact parity for token 4
+            pipe.import_kv_snapshot(snap, 3);
+            pipe.run_token_step(4, 3, got_next, rep);
+            assert_logits_close(ref_next, got_next, 1e-4f, "recurrent_pinned_snapshot_parity");
+            std::cout << "[PASS] RecurrentState + KV pinned snapshot restore parity (bailingmoe3)\n";
+        }
+
         const size_t fds_end = count_open_fds();
         if (fds_end != fds_start) {
             throw std::runtime_error("FD leak detected: before=" + std::to_string(fds_start) +
