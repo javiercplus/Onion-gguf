@@ -40,6 +40,11 @@ struct TelemetryReport {
     size_t experts_loaded = 0;
     size_t experts_skipped = 0;
     double moe_io_savings_pct = 0.0;
+
+    // 3-tier MoE expert hit/miss breakdown
+    size_t expert_vram_hits = 0;
+    size_t expert_ram_hits = 0;
+    size_t expert_disk_misses = 0;
 };
 
 enum class BackendPreference {
@@ -49,18 +54,39 @@ enum class BackendPreference {
     Cpu,
 };
 
+enum class TierPolicy {
+    Auto = 0,
+    Vram,
+    Ram,
+    Disk,
+};
+
+enum class ExpertPreloadPolicy {
+    Auto = 0,
+    Vram,
+    Ram,
+    Disk,
+    None,
+};
+
 struct PipelineConfig {
     std::string model_path;
     size_t vram_budget_mb = 3500;
+    int64_t ram_budget_mb = -1;  // -1 = auto (up to 50% of MemAvailable), 0 = disabled
+    TierPolicy weights_tier = TierPolicy::Auto;
+    ExpertPreloadPolicy experts_preload = ExpertPreloadPolicy::Auto;
+    size_t experts_preload_cap_mb = 0;  // 0 = uncapped within VRAM/RAM budgets
     size_t ctx_size = 4096;
     ggml_type kv_type = GGML_TYPE_F16;
-    KvOffloadMode kv_offload_mode = KvOffloadMode::Vram;
-    bool kv_offload_nvme = false;
+    TierPolicy kv_offload = TierPolicy::Auto;
+    KvOffloadMode kv_offload_mode = KvOffloadMode::Vram;  // Legacy/explicit override
+    bool kv_offload_nvme = false;                         // Legacy alias for Disk
     std::string kv_offload_dir = "/tmp";
     bool use_gpu = true;
     int gpu_device = 0;
     BackendPreference backend = BackendPreference::Auto;
     bool flash_attn = true;
+    bool pinned_dma = true;
 };
 
 /**
@@ -113,6 +139,13 @@ public:
     [[nodiscard]] size_t ctx_size() const noexcept { return kv_cache_.ctx_size(); }
     [[nodiscard]] bool is_embed_on_cpu() const noexcept { return embed_on_cpu_; }
     [[nodiscard]] bool is_output_on_cpu() const noexcept { return output_on_cpu_; }
+    [[nodiscard]] size_t resolved_ram_budget_bytes() const noexcept { return resolved_ram_budget_bytes_; }
+    [[nodiscard]] size_t expert_vram_count() const noexcept { return expert_vram_count_; }
+    [[nodiscard]] size_t expert_ram_count() const noexcept { return expert_ram_count_; }
+    [[nodiscard]] size_t expert_total_count() const noexcept { return expert_total_count_; }
+    [[nodiscard]] size_t expert_vram_bytes() const noexcept { return expert_vram_bytes_; }
+    [[nodiscard]] size_t expert_ram_bytes() const noexcept { return expert_ram_bytes_; }
+    [[nodiscard]] bool expert_ram_pinned() const noexcept { return expert_ram_pinned_; }
 
 private:
     struct IoTask {
@@ -151,6 +184,13 @@ private:
     AlignedHostBuffer moe_host_buf_;
     VramRingBuffer moe_vram_buf_;
     size_t total_vram_bytes_ = 0;
+    size_t resolved_ram_budget_bytes_ = 0;
+    size_t expert_vram_count_ = 0;
+    size_t expert_ram_count_ = 0;
+    size_t expert_total_count_ = 0;
+    size_t expert_vram_bytes_ = 0;
+    size_t expert_ram_bytes_ = 0;
+    bool expert_ram_pinned_ = false;
 
     ggml_context_ptr resident_meta_ctx_;
     ggml_backend_buffer_ptr resident_buf_;

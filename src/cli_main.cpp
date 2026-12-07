@@ -156,13 +156,20 @@ void print_usage(const char* argv0) {
               << "  --cors-origin <origin>   CORS Access-Control-Allow-Origin (default: *)\n"
               << "  --no-prefix-cache        Disable longest-common-prefix KV caching in server\n"
               << "  --vram-budget <MB>       Max VRAM budget in MiB (default: 3500)\n"
+              << "  --ram-budget <MB|auto>   Max host RAM preload budget in MiB (default: auto=50% free; 0=off)\n"
+              << "  --weights-tier <mode>    Non-expert layer tier: auto|vram|ram|disk (default: auto)\n"
+              << "  --experts-preload <mode> MoE expert preload: auto|vram|ram|disk|none (default: auto)\n"
+              << "  --experts-preload-cap <MB> Optional cap on total expert preload memory in MiB\n"
               << "  --ctx-size <N>           KV cache context length (default: 4096)\n"
-              << "  --kv-type <f16|q8_0>     KV cache quantization type (default: f16)\n"
-              << "  --kv-offload-ram         Offload KV cache to pinned host RAM (PCIe DMA)\n"
-              << "  --kv-offload-disk        Offload KV cache blocks to disk via O_DIRECT\n"
+              << "  --kv-type <f16|q8_0|q4_0> KV cache quantization type (default: f16)\n"
+              << "  --kv-offload <mode>      KV cache tier: auto|vram|ram|disk (default: auto)\n"
+              << "  --kv-offload-ram         Alias for --kv-offload ram (pinned host RAM PCIe DMA)\n"
+              << "  --kv-offload-disk        Alias for --kv-offload disk (O_DIRECT disk spill)\n"
               << "  --kv-offload-dir <path>  Directory for disk KV offload (default: /tmp)\n"
               << "  -fa, --flash-attn        Enable fused FlashAttention (default: auto/ON)\n"
               << "  --no-flash-attn          Disable fused FlashAttention (use standard matmul)\n"
+              << "  --pinned-dma             Enable CUDA page-locked host DMA (default: ON)\n"
+              << "  --no-pinned-dma          Disable CUDA page-locked host DMA\n"
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
@@ -232,17 +239,69 @@ int main(int argc, char** argv) {
                 srv_cfg.prefix_cache = false;
             } else if (arg == "--vram-budget") {
                 cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
+            } else if (arg == "--ram-budget") {
+                const std::string rb = next_arg("--ram-budget");
+                if (rb == "auto") {
+                    cfg.ram_budget_mb = -1;
+                } else {
+                    const long long v = std::stoll(rb);
+                    if (v < 0) {
+                        throw std::invalid_argument("--ram-budget must be >= 0 or 'auto'");
+                    }
+                    cfg.ram_budget_mb = static_cast<int64_t>(v);
+                }
+            } else if (arg == "--weights-tier") {
+                const std::string wt = next_arg("--weights-tier");
+                if (wt == "auto") cfg.weights_tier = onion_gguf::TierPolicy::Auto;
+                else if (wt == "vram") cfg.weights_tier = onion_gguf::TierPolicy::Vram;
+                else if (wt == "ram") cfg.weights_tier = onion_gguf::TierPolicy::Ram;
+                else if (wt == "disk") cfg.weights_tier = onion_gguf::TierPolicy::Disk;
+                else throw std::invalid_argument("Unsupported --weights-tier: " + wt);
+            } else if (arg == "--experts-preload") {
+                const std::string ep = next_arg("--experts-preload");
+                if (ep == "auto") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Auto;
+                else if (ep == "vram") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Vram;
+                else if (ep == "ram") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Ram;
+                else if (ep == "disk") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Disk;
+                else if (ep == "none") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::None;
+                else throw std::invalid_argument("Unsupported --experts-preload: " + ep);
+            } else if (arg == "--experts-preload-cap") {
+                cfg.experts_preload_cap_mb = std::stoull(next_arg("--experts-preload-cap"));
             } else if (arg == "--ctx-size") {
                 cfg.ctx_size = std::stoull(next_arg("--ctx-size"));
             } else if (arg == "--kv-type") {
                 const std::string kv = next_arg("--kv-type");
                 if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
                 else if (kv == "q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
+                else if (kv == "q4_0") cfg.kv_type = GGML_TYPE_Q4_0;
                 else throw std::invalid_argument("Unsupported --kv-type: " + kv);
+            } else if (arg == "--kv-offload") {
+                const std::string ko = next_arg("--kv-offload");
+                if (ko == "auto") {
+                    cfg.kv_offload = onion_gguf::TierPolicy::Auto;
+                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
+                    cfg.kv_offload_nvme = false;
+                } else if (ko == "vram") {
+                    cfg.kv_offload = onion_gguf::TierPolicy::Vram;
+                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
+                    cfg.kv_offload_nvme = false;
+                } else if (ko == "ram") {
+                    cfg.kv_offload = onion_gguf::TierPolicy::Ram;
+                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+                    cfg.kv_offload_nvme = false;
+                } else if (ko == "disk") {
+                    cfg.kv_offload = onion_gguf::TierPolicy::Disk;
+                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk;
+                    cfg.kv_offload_nvme = true;
+                } else {
+                    throw std::invalid_argument("Unsupported --kv-offload: " + ko);
+                }
             } else if (arg == "--kv-offload-ram") {
+                cfg.kv_offload = onion_gguf::TierPolicy::Ram;
                 cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
                 cfg.kv_offload_nvme = false;
             } else if (arg == "--kv-offload-disk" || arg == "--kv-offload-nvme") {
+                cfg.kv_offload = onion_gguf::TierPolicy::Disk;
                 cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk;
                 cfg.kv_offload_nvme = true;
             } else if (arg == "--kv-offload-dir") {
@@ -251,6 +310,10 @@ int main(int argc, char** argv) {
                 cfg.flash_attn = true;
             } else if (arg == "--no-flash-attn") {
                 cfg.flash_attn = false;
+            } else if (arg == "--pinned-dma") {
+                cfg.pinned_dma = true;
+            } else if (arg == "--no-pinned-dma") {
+                cfg.pinned_dma = false;
             } else if (arg == "-n" || arg == "--n-predict") {
                 n_predict = std::stoi(next_arg("-n"));
             } else if (arg == "--temp") {
@@ -332,11 +395,22 @@ int main(int argc, char** argv) {
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
                   << "Backend    : " << pipeline.backend_device_info() << "\n"
                   << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n"
-                  << "I/O Engine : " << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
-                  << " (O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF")
-                  << ", PinnedDMA=" << (pipeline.is_host_dma_pinned() ? "ON" : "OFF") << ")\n"
-                  << "Pinned     : " << pipeline.pinned_layers() << " / " << hp.n_layers << " layers in VRAM\n"
-                  << "KV Cache   : ctx=" << pipeline.ctx_size()
+                  << "PinnedDMA  : " << (pipeline.is_host_dma_pinned() ? "ON" : "OFF")
+                  << " (I/O=" << (pipeline.is_io_uring_active() ? "io_uring" : "pread-fallback")
+                  << ", O_DIRECT=" << (pipeline.is_direct_io() ? "ON" : "OFF") << ")\n"
+                  << "Weights    : " << pipeline.pinned_layers() << " / " << hp.n_layers << " non-expert layers in VRAM\n";
+        if (pipeline.expert_total_count() > 0) {
+            const size_t disk_exps = pipeline.expert_total_count() -
+                                     pipeline.expert_vram_count() - pipeline.expert_ram_count();
+            std::cout << "Experts    : "
+                      << pipeline.expert_vram_count() << " VRAM ("
+                      << std::fixed << std::setprecision(1)
+                      << (static_cast<double>(pipeline.expert_vram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
+                      << pipeline.expert_ram_count() << (pipeline.expert_ram_pinned() ? " pinned RAM (" : " RAM (")
+                      << (static_cast<double>(pipeline.expert_ram_bytes()) / (1024.0 * 1024.0)) << " MiB), "
+                      << disk_exps << " Disk / " << pipeline.expert_total_count() << " total\n";
+        }
+        std::cout << "KV Cache   : ctx=" << pipeline.ctx_size()
                   << ", type=" << ggml_type_name(cfg.kv_type)
                   << (pipeline.is_q8_kv_fast_path() ? " (native CUDA)" : "")
                   << ", offload=" << kv_mode_str
@@ -348,9 +422,12 @@ int main(int argc, char** argv) {
                              " MiB " + (pipeline.is_kv_ram_pinned() ? "pinned " : "") + "RAM")
                           : std::string(""))
                   << ")\n"
-                  << "VRAM Usage : "
+                  << "Budgets    : VRAM "
                   << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
-                  << " MiB / " << cfg.vram_budget_mb << " MiB budget"
+                  << " / " << cfg.vram_budget_mb << " MiB"
+                  << " | RAM "
+                  << (static_cast<double>(pipeline.expert_ram_bytes() + pipeline.kv_cache_ram_bytes()) / (1024.0 * 1024.0))
+                  << " / " << (pipeline.resolved_ram_budget_bytes() / (1024ULL * 1024ULL)) << " MiB"
                   << ((pipeline.is_embed_on_cpu() || pipeline.is_output_on_cpu())
                           ? std::string(" [CPU fallback: ") +
                                 (pipeline.is_embed_on_cpu() ? "token_embd" : "") +
@@ -384,6 +461,7 @@ int main(int argc, char** argv) {
 
         double sum_nvme = 0.0, sum_pcie = 0.0, sum_gpu = 0.0, sum_wall = 0.0;
         size_t sum_loaded = 0, sum_skipped = 0;
+        size_t sum_vram_hits = 0, sum_ram_hits = 0, sum_disk_misses = 0;
         int steps_run = 0;
 
         std::vector<float> logits;
@@ -409,6 +487,9 @@ int main(int argc, char** argv) {
                 sum_wall += rep.wall_token_ms;
                 sum_loaded  += rep.experts_loaded;
                 sum_skipped += rep.experts_skipped;
+                sum_vram_hits   += rep.expert_vram_hits;
+                sum_ram_hits    += rep.expert_ram_hits;
+                sum_disk_misses += rep.expert_disk_misses;
                 ++steps_run;
             }
             next_tok = sampler.sample(logits);
@@ -431,6 +512,9 @@ int main(int argc, char** argv) {
                 sum_wall += rep.wall_token_ms;
                 sum_loaded  += rep.experts_loaded;
                 sum_skipped += rep.experts_skipped;
+                sum_vram_hits   += rep.expert_vram_hits;
+                sum_ram_hits    += rep.expert_ram_hits;
+                sum_disk_misses += rep.expert_disk_misses;
                 ++steps_run;
                 next_tok = sampler.sample(logits);
             }
@@ -448,6 +532,9 @@ int main(int argc, char** argv) {
                 sum_wall += rep.wall_token_ms;
                 sum_loaded  += rep.experts_loaded;
                 sum_skipped += rep.experts_skipped;
+                sum_vram_hits   += rep.expert_vram_hits;
+                sum_ram_hits    += rep.expert_ram_hits;
+                sum_disk_misses += rep.expert_disk_misses;
                 ++steps_run;
 
                 std::cout << std::fixed << std::setprecision(3)
@@ -474,6 +561,16 @@ int main(int argc, char** argv) {
                                         static_cast<double>(sum_loaded + sum_skipped)) * 100.0;
                 std::cout << "  MoE I/O Savings : " << savings << "% (" << sum_loaded << " loaded, "
                           << sum_skipped << " skipped)\n";
+                const size_t tier_total = sum_vram_hits + sum_ram_hits + sum_disk_misses;
+                if (tier_total > 0) {
+                    const double vp = 100.0 * static_cast<double>(sum_vram_hits) / static_cast<double>(tier_total);
+                    const double rp = 100.0 * static_cast<double>(sum_ram_hits) / static_cast<double>(tier_total);
+                    const double dp = 100.0 * static_cast<double>(sum_disk_misses) / static_cast<double>(tier_total);
+                    std::cout << std::fixed << std::setprecision(1)
+                              << "  Expert Tiers    : VRAM hits=" << sum_vram_hits << " (" << vp << "%)"
+                              << " | RAM DMA hits=" << sum_ram_hits << " (" << rp << "%)"
+                              << " | Disk I/O misses=" << sum_disk_misses << " (" << dp << "%)\n";
+                }
             }
         }
         return 0;
