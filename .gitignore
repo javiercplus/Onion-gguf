@@ -1,6 +1,5 @@
 build/
 build-*/
-third_party/
 *.gguf
 *.tmp
 compile_commands.json

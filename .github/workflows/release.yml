@@ -87,6 +87,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             g++-12 nvidia-cuda-toolkit
 
+      - name: Verify ggml submodule checkout
+        run: |
+          test -f third_party/ggml/CMakeLists.txt || {
+            echo "ERROR: third_party/ggml/CMakeLists.txt missing after submodule checkout" >&2
+            exit 1
+          }
+
       - name: Configure CMake
         run: |
           cmake -S . -B build -G Ninja ${{ matrix.cmake_flags }}
