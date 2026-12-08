@@ -332,6 +332,136 @@ void verify_model_on_backend(const std::string& label, const std::string& path, 
     (void)fds_after;
 }
 
+void write_synthetic_granite_moe_gguf(const std::string& path) {
+    constexpr int n_layers   = 2;
+    constexpr int n_embd     = 64;
+    constexpr int n_ff_exp   = 32;
+    constexpr int n_head     = 4;
+    constexpr int n_head_kv  = 2;
+    constexpr int head_dim   = 16;
+    constexpr int n_vocab    = 128;
+    constexpr int n_experts  = 4;
+    constexpr int top_k      = 2;
+
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(gguf_init_empty(), &gguf_free);
+    assert(gctx != nullptr);
+
+    gguf_set_val_str(gctx.get(), "general.architecture", "granitemoe");
+    gguf_set_val_u32(gctx.get(), "granitemoe.block_count", n_layers);
+    gguf_set_val_u32(gctx.get(), "granitemoe.embedding_length", n_embd);
+    gguf_set_val_u32(gctx.get(), "granitemoe.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gctx.get(), "granitemoe.attention.head_count", n_head);
+    gguf_set_val_u32(gctx.get(), "granitemoe.attention.head_count_kv", n_head_kv);
+    gguf_set_val_u32(gctx.get(), "granitemoe.attention.key_length", head_dim);
+    gguf_set_val_u32(gctx.get(), "granitemoe.attention.value_length", head_dim);
+    gguf_set_val_u32(gctx.get(), "granitemoe.rope.dimension_count", head_dim);
+    gguf_set_val_f32(gctx.get(), "granitemoe.rope.freq_base", 10000.0f);
+    gguf_set_val_f32(gctx.get(), "granitemoe.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(gctx.get(), "granitemoe.embedding_scale", 12.0f);
+    gguf_set_val_f32(gctx.get(), "granitemoe.residual_scale", 0.22f);
+    gguf_set_val_f32(gctx.get(), "granitemoe.attention.scale", 0.015625f);
+    gguf_set_val_f32(gctx.get(), "granitemoe.logit_scale", 6.0f);
+    gguf_set_val_u32(gctx.get(), "granitemoe.expert_count", n_experts);
+    gguf_set_val_u32(gctx.get(), "granitemoe.expert_used_count", top_k);
+    gguf_set_val_u32(gctx.get(), "granitemoe.context_length", 128);
+
+    constexpr size_t mem_size = 8ULL * 1024ULL * 1024ULL;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> wctx(
+        ggml_init({mem_size, nullptr, false}), &ggml_free);
+    assert(wctx != nullptr);
+
+    int seed = 1500;
+    auto add_1d = [&](const std::string& name, int64_t n0, float fixed_val = 0.0f, bool use_fixed = false) {
+        ggml_tensor* t = ggml_new_tensor_1d(wctx.get(), GGML_TYPE_F32, n0);
+        ggml_set_name(t, name.c_str());
+        float* d = static_cast<float*>(t->data);
+        for (int64_t i = 0; i < n0; ++i) d[i] = use_fixed ? fixed_val : det_weight(seed, static_cast<size_t>(i));
+        ++seed;
+        gguf_add_tensor(gctx.get(), t);
+    };
+    auto add_2d = [&](const std::string& name, int64_t n0, int64_t n1) {
+        ggml_tensor* t = ggml_new_tensor_2d(wctx.get(), GGML_TYPE_F32, n0, n1);
+        ggml_set_name(t, name.c_str());
+        float* d = static_cast<float*>(t->data);
+        for (int64_t i = 0; i < n0 * n1; ++i) d[i] = det_weight(seed, static_cast<size_t>(i));
+        ++seed;
+        gguf_add_tensor(gctx.get(), t);
+    };
+    auto add_3d = [&](const std::string& name, int64_t n0, int64_t n1, int64_t n2) {
+        ggml_tensor* t = ggml_new_tensor_3d(wctx.get(), GGML_TYPE_F32, n0, n1, n2);
+        ggml_set_name(t, name.c_str());
+        float* d = static_cast<float*>(t->data);
+        for (int64_t i = 0; i < n0 * n1 * n2; ++i) d[i] = det_weight(seed, static_cast<size_t>(i));
+        ++seed;
+        gguf_add_tensor(gctx.get(), t);
+    };
+
+    add_2d("token_embd.weight", n_embd, n_vocab);
+    add_1d("output_norm.weight", n_embd, 1.0f, true);
+    add_2d("output.weight", n_embd, n_vocab);
+
+    for (int l = 0; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_1d(p + "attn_norm.weight", n_embd, 1.0f, true);
+        add_2d(p + "attn_q.weight", n_embd, n_head * head_dim);
+        add_2d(p + "attn_k.weight", n_embd, n_head_kv * head_dim);
+        add_2d(p + "attn_v.weight", n_embd, n_head_kv * head_dim);
+        add_2d(p + "attn_output.weight", n_head * head_dim, n_embd);
+        add_1d(p + "ffn_norm.weight", n_embd, 1.0f, true);
+        add_2d(p + "ffn_gate_inp.weight", n_embd, n_experts);
+        add_3d(p + "ffn_gate_exps.weight", n_embd, n_ff_exp, n_experts);
+        add_3d(p + "ffn_up_exps.weight", n_embd, n_ff_exp, n_experts);
+        add_3d(p + "ffn_down_exps.weight", n_ff_exp, n_embd, n_experts);
+    }
+
+    const bool ok = gguf_write_to_file(gctx.get(), path.c_str(), false);
+    assert(ok);
+    (void)ok;
+}
+
+void verify_granite_moe_batch_parity(const std::string& path, bool try_cuda, size_t hybrid_threshold) {
+    onion_gguf::PipelineConfig cfg;
+    cfg.model_path = path;
+    cfg.ctx_size = 64;
+    cfg.vram_budget_mb = 64;
+    cfg.ram_budget_mb = 64;
+    cfg.use_gpu = try_cuda;
+    cfg.flash_attn = true;
+    cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Auto;
+    cfg.hybrid_prefill_threshold = hybrid_threshold;
+
+    onion_gguf::DoubleBufferedPipeline pipe(cfg);
+    if (try_cuda && std::string_view(pipe.backend_name()) == "CPU") {
+        std::cout << "[SKIP] granitemoe N=16 batch parity on CUDA0: no CUDA device\n";
+        return;
+    }
+
+    constexpr int N = 16;
+    const int32_t tokens[N] = {1, 5, 12, 33, 7, 21, 44, 9, 18, 63, 2, 14, 29, 55, 81, 3};
+    std::vector<std::vector<float>> single_logits(N);
+    onion_gguf::TelemetryReport rep;
+    for (int i = 0; i < N; ++i) {
+        pipe.run_token_step(tokens[i], i, single_logits[static_cast<size_t>(i)], rep);
+        assert(single_logits[static_cast<size_t>(i)].size() == 128);
+    }
+
+    pipe.reset_kv_cache();
+    std::vector<std::vector<float>> batch_logits;
+    pipe.run_token_batch(std::span<const int32_t>(tokens, N), 0, batch_logits, rep, false);
+    assert(batch_logits.size() == N);
+
+    float max_diff = 0.0f;
+    for (size_t b = 0; b < N; ++b) {
+        for (size_t i = 0; i < 128; ++i) {
+            max_diff = std::max(max_diff, std::fabs(single_logits[b][i] - batch_logits[b][i]));
+        }
+    }
+    assert(max_diff < 1e-3f);
+    std::cout << "[PASS] granitemoe N=16 batch parity (" << pipe.backend_name()
+              << ", hybrid_threshold=" << hybrid_threshold
+              << "): max_diff=" << max_diff << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -339,8 +469,10 @@ int main() {
 
     const std::string ling_path = "/tmp/onion_gguf_test_ling.gguf";
     const std::string granite_path = "/tmp/onion_gguf_test_granite_hybrid.gguf";
+    const std::string granite_moe_path = "/tmp/onion_gguf_test_granite_moe.gguf";
     write_synthetic_ling_gguf(ling_path);
     write_synthetic_granite_hybrid_gguf(granite_path);
+    write_synthetic_granite_moe_gguf(granite_moe_path);
 
     // Metadata verification
     {
@@ -370,9 +502,14 @@ int main() {
     verify_model_on_backend("bailingmoe2 (Ling)", ling_path, true, false);
     verify_model_on_backend("granitemoehybrid (Granite 4.0)", granite_path, false, true);
     verify_model_on_backend("granitemoehybrid (Granite 4.0)", granite_path, true, true);
+    verify_granite_moe_batch_parity(granite_moe_path, false, 0);
+    verify_granite_moe_batch_parity(granite_moe_path, false, 4);
+    verify_granite_moe_batch_parity(granite_moe_path, true, 0);
+    verify_granite_moe_batch_parity(granite_moe_path, true, 4);
 
     std::filesystem::remove(ling_path);
     std::filesystem::remove(granite_path);
+    std::filesystem::remove(granite_moe_path);
     std::cout << "ALL PHASE 11 LING & GRANITE TESTS PASSED.\n";
     return 0;
 }
