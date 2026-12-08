@@ -81,7 +81,7 @@ public:
 private:
     [[nodiscard]] bool is_allowed_tool_name(std::string_view name) const;
 
-    enum class Mode { Content, Reasoning, ToolCall };
+    enum class Mode { Content, Reasoning, ToolCall, HarmonyToolCall };
     bool tools_active_ = false;
     bool verbose_ = false;
     ReasoningFormat reasoning_format_ = ReasoningFormat::DeepSeek;
@@ -106,6 +106,7 @@ struct ServerConfig {
     size_t kv_slots = 2;         // Multi-slot RAM prefix cache (LRU); 0/1 = single active slot
     size_t kv_checkpoints = 32;  // Context checkpoint stride in tokens (0 disables)
     std::string kv_cache_dir = "auto";  // Persistent KV snapshot dir ("auto" = /dev/shm/onion-gguf-kv if fast, "none" = off)
+    bool clear_cache_on_start = false;  // Clear persisted KV snapshots in kv_cache_dir on server start
     bool speculative_ngram = false;     // Zero-VRAM Prompt Lookup N-gram speculative decoding
     int draft_max = 5;                  // Max N-gram draft tokens per speculative pass
     ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek;
@@ -155,6 +156,8 @@ private:
 
     void handle_health(int fd);
     void handle_models(int fd);
+    void handle_cache_stats(int fd);
+    void handle_cache_clear(int fd);
     void handle_chat_completions(int fd, const HttpRequest& req, uint64_t req_id);
     void handle_completions(int fd, const HttpRequest& req, uint64_t req_id);
 

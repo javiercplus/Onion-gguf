@@ -467,11 +467,64 @@ bool try_parse_qwen_xml_tool_call(std::string_view trimmed, ToolCall& out) {
     return true;
 }
 
+bool try_parse_harmony_tool_call(std::string_view text, ToolCall& out) {
+    const size_t to_pos = text.find("to=");
+    if (to_pos == std::string_view::npos) {
+        return false;
+    }
+    size_t name_start = to_pos + 3;
+    if (text.substr(name_start).starts_with("functions.")) {
+        name_start += 10;
+    }
+    size_t name_end = name_start;
+    while (name_end < text.size() &&
+           !std::isspace(static_cast<unsigned char>(text[name_end])) &&
+           text[name_end] != '<') {
+        ++name_end;
+    }
+    const std::string func_name = trim_ascii(text.substr(name_start, name_end - name_start));
+    if (func_name.empty()) {
+        return false;
+    }
+
+    constexpr std::string_view kMsgTag = "<|message|>";
+    const size_t msg_pos = text.find(kMsgTag, name_end);
+    if (msg_pos == std::string_view::npos) {
+        return false;
+    }
+    std::string_view payload = text.substr(msg_pos + kMsgTag.size());
+    for (const std::string_view stop : {"<|call|>", "<|end|>"}) {
+        if (const size_t sp = payload.find(stop); sp != std::string_view::npos) {
+            payload = payload.substr(0, sp);
+        }
+    }
+    const std::string args_trimmed = trim_ascii(payload);
+    std::string args_json = "{}";
+    if (!args_trimmed.empty()) {
+        try {
+            const JsonValue parsed = JsonParser(args_trimmed).parse();
+            args_json = json_stringify(parsed);
+        } catch (...) {
+            args_json = args_trimmed;
+        }
+    }
+
+    out.id = next_tool_call_id();
+    out.name = func_name;
+    out.arguments = std::move(args_json);
+    return true;
+}
+
 bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
     const std::string trimmed = trim_ascii(inner);
     if (trimmed.empty()) return false;
     if (trimmed.find("<function=") != std::string::npos) {
         if (try_parse_qwen_xml_tool_call(trimmed, out)) {
+            return true;
+        }
+    }
+    if (trimmed.find("to=") != std::string::npos && trimmed.find("<|message|>") != std::string::npos) {
+        if (try_parse_harmony_tool_call(trimmed, out)) {
             return true;
         }
     }
@@ -542,7 +595,8 @@ std::string decode_chat_piece(const GgufTokenizer& tok, int32_t id) {
         raw == "<parameter=" || raw == "</parameter>" ||
         raw == "<|channel|>" || raw == "<|message|>" ||
         raw == "<|end|>" || raw == "<|start|>" ||
-        raw == "analysis" || raw == "final") {
+        raw == "<|call|>" || raw == "<|constrain|>" ||
+        raw == "analysis" || raw == "final" || raw == "commentary") {
         return raw;
     }
     return tok.decode_token(id, /*skip_special=*/true);
@@ -651,12 +705,20 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
         "<|channel|>final<|message|>",
         "<|channel|>final",
     };
+    constexpr std::string_view kHarmonyCommentaryMarkers[] = {
+        "<|end|><|start|>assistant<|channel|>commentary ",
+        "<|start|>assistant<|channel|>commentary ",
+        "<|channel|>commentary ",
+    };
     constexpr std::string_view kHarmonyAllPrefixes[] = {
         "<|start|>assistant<|channel|>analysis<|message|>",
         "<|channel|>analysis<|message|>",
         "<|end|><|start|>assistant<|channel|>final<|message|>",
         "<|start|>assistant<|channel|>final<|message|>",
         "<|channel|>final<|message|>",
+        "<|end|><|start|>assistant<|channel|>commentary ",
+        "<|start|>assistant<|channel|>commentary ",
+        "<|channel|>commentary ",
     };
 
     const bool parse_reasoning = (reasoning_format_ == ReasoningFormat::DeepSeek);
@@ -762,6 +824,18 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                     if (matched_harmony_final) {
                         continue;
                     }
+                }
+                bool matched_harmony_commentary = false;
+                for (const auto marker : kHarmonyCommentaryMarkers) {
+                    if (buf_.starts_with(marker)) {
+                        buf_.erase(0, marker.size());
+                        mode_ = Mode::HarmonyToolCall;
+                        matched_harmony_commentary = true;
+                        break;
+                    }
+                }
+                if (matched_harmony_commentary) {
+                    continue;
                 }
                 if (buf_.starts_with(kToolOpen)) {
                     buf_.erase(0, kToolOpen.size());
@@ -946,6 +1020,18 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
             if (matched_harmony_close) {
                 continue;
             }
+            bool matched_harmony_commentary = false;
+            for (const auto marker : kHarmonyCommentaryMarkers) {
+                if (buf_.starts_with(marker)) {
+                    buf_.erase(0, marker.size());
+                    mode_ = Mode::HarmonyToolCall;
+                    matched_harmony_commentary = true;
+                    break;
+                }
+            }
+            if (matched_harmony_commentary) {
+                continue;
+            }
             bool wait_close_prefix = is_strict_prefix(buf_, kThinkClose);
             if (!wait_close_prefix) {
                 for (const auto marker : kHarmonyAllPrefixes) {
@@ -960,6 +1046,38 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
             }
             emit_text(StreamDeltaEvent::Kind::ReasoningContent, "<");
             buf_.erase(0, 1);
+        } else if (mode_ == Mode::HarmonyToolCall) {
+            constexpr std::string_view kCallEnd = "<|call|>";
+            constexpr std::string_view kEndTok = "<|end|>";
+            size_t close_pos = buf_.find(kCallEnd);
+            size_t close_len = kCallEnd.size();
+            if (close_pos == std::string::npos) {
+                close_pos = buf_.find(kEndTok);
+                close_len = kEndTok.size();
+            }
+            if (close_pos == std::string::npos) {
+                break;
+            }
+            const std::string inner = buf_.substr(0, close_pos);
+            buf_.erase(0, close_pos + close_len);
+            mode_ = Mode::Content;
+            trim_next_content_ws_ = true;
+
+            ToolCall tc;
+            if (try_parse_harmony_tool_call(inner, tc)) {
+                if (is_allowed_tool_name(tc.name)) {
+                    if (verbose_) {
+                        std::cerr << "[Tool Call] accepted (harmony): " << tc.name << "\n" << std::flush;
+                    }
+                    StreamDeltaEvent ev;
+                    ev.kind = StreamDeltaEvent::Kind::ToolCall;
+                    ev.tool_index = tool_call_count_++;
+                    ev.tool_call = std::move(tc);
+                    events.push_back(std::move(ev));
+                }
+            } else {
+                emit_text(StreamDeltaEvent::Kind::Content, inner);
+            }
         } else {  // Mode::ToolCall
             const size_t close_pos = buf_.find(kToolClose);
             if (close_pos == std::string::npos) {
@@ -1010,6 +1128,20 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::finish() {
         ev.kind = StreamDeltaEvent::Kind::ReasoningContent;
         ev.text = std::move(buf_);
         events.push_back(std::move(ev));
+    } else if (mode_ == Mode::HarmonyToolCall) {
+        ToolCall tc;
+        if (try_parse_harmony_tool_call(buf_, tc) && is_allowed_tool_name(tc.name)) {
+            StreamDeltaEvent ev;
+            ev.kind = StreamDeltaEvent::Kind::ToolCall;
+            ev.tool_index = tool_call_count_++;
+            ev.tool_call = std::move(tc);
+            events.push_back(std::move(ev));
+        } else {
+            StreamDeltaEvent ev;
+            ev.kind = StreamDeltaEvent::Kind::Content;
+            ev.text = std::move(buf_);
+            events.push_back(std::move(ev));
+        }
     } else if (mode_ == Mode::ToolCall) {
         ToolCall tc;
         if (try_parse_tool_call(buf_, tc)) {
@@ -1300,6 +1432,14 @@ void HttpServer::start() {
             if (mbps >= 80.0) {
                 active_kv_cache_dir_ = candidate_dir;
                 kv_cache_dir_mbps_ = mbps;
+                if (cfg_.clear_cache_on_start) {
+                    const size_t cleared = clear_kv_snapshot_dir(active_kv_cache_dir_);
+                    if (cfg_.verbose) {
+                        std::lock_guard<std::mutex> lck(log_mtx_);
+                        std::cerr << "[KV Cache Dir] --clear-cache removed " << cleared
+                                  << " persisted file(s) from " << active_kv_cache_dir_ << "\n" << std::flush;
+                    }
+                }
                 KvSnapshot loaded;
                 if (load_kv_snapshot_file(active_kv_cache_dir_, kv_model_key_ + ":tools", loaded)) {
                     pinned_slot_ = std::move(loaded);
@@ -1617,6 +1757,10 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
         handle_health(client_fd.get());
     } else if (req.method == "GET" && req.path == "/v1/models") {
         handle_models(client_fd.get());
+    } else if (req.method == "GET" && req.path == "/v1/cache/stats") {
+        handle_cache_stats(client_fd.get());
+    } else if (req.method == "POST" && req.path == "/v1/cache/clear") {
+        handle_cache_clear(client_fd.get());
     } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
         const uint64_t rid = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         const int raw_fd = client_fd.get();
@@ -1677,6 +1821,72 @@ size_t HttpServer::pinned_slot_token_count() const {
 
 bool HttpServer::pinned_slot_has_tools() const {
     return pinned_has_tools_;
+}
+
+void HttpServer::handle_cache_stats(int fd) {
+    std::lock_guard<std::mutex> lock(inference_mtx_);
+    const size_t active_tokens = std::min(cached_prompt_tokens_.size(), pipeline_.kv_cached_token_count());
+    const size_t dir_bytes = active_kv_cache_dir_.empty() ? 0 : kv_snapshot_dir_bytes(active_kv_cache_dir_);
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\"active_tokens\":" << active_tokens
+        << ",\"kv_cached_tokens\":" << pipeline_.kv_cached_token_count()
+        << ",\"ctx_size\":" << pipeline_.ctx_size()
+        << ",\"pinned_slot\":{\"tokens\":" << pinned_slot_.tokens.size()
+        << ",\"has_tools\":" << (pinned_has_tools_ ? "true" : "false")
+        << ",\"bytes\":" << pinned_slot_.total_bytes() << "}"
+        << ",\"prefix_slots\":[";
+    for (size_t i = 0; i < prefix_slots_.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"index\":" << i
+            << ",\"tokens\":" << prefix_slots_[i].tokens.size()
+            << ",\"bytes\":" << prefix_slots_[i].total_bytes() << "}";
+    }
+    oss << "]"
+        << ",\"context_checkpoints\":" << context_checkpoints_.size()
+        << ",\"kv_cache_dir\":{\"path\":\"" << json_escape(active_kv_cache_dir_) << "\""
+        << ",\"bytes\":" << dir_bytes
+        << ",\"read_mbps\":" << std::fixed << std::setprecision(1) << kv_cache_dir_mbps_ << "}"
+        << ",\"dynamic_expert_cache\":{\"enabled\":"
+        << (pipeline_.is_dynamic_expert_cache_enabled() ? "true" : "false")
+        << ",\"vram_experts\":" << pipeline_.expert_vram_count()
+        << ",\"ram_experts\":" << pipeline_.expert_ram_count()
+        << ",\"total_experts\":" << pipeline_.expert_total_count()
+        << ",\"total_swaps\":" << pipeline_.total_expert_swaps() << "}"
+        << "}";
+    send_json_response(fd, 200, "OK", oss.str());
+}
+
+void HttpServer::handle_cache_clear(int fd) {
+    if (scheduler_.active_count() > 0 || scheduler_.queued_count() > 0) {
+        send_error_with_type(fd, 409, "Conflict", "Cannot clear cache while requests are active or queued",
+                             "conflict_error");
+        return;
+    }
+    std::unique_lock<std::mutex> lock(inference_mtx_, std::try_to_lock);
+    if (!lock.owns_lock() || scheduler_.active_count() > 0 || scheduler_.queued_count() > 0) {
+        send_error_with_type(fd, 409, "Conflict", "Cannot clear cache while inference is in progress",
+                             "conflict_error");
+        return;
+    }
+
+    pipeline_.reset_kv_cache();
+    cached_prompt_tokens_.clear();
+    context_checkpoints_.clear();
+    prefix_slots_.clear();
+    pinned_slot_ = KvSnapshot{};
+    pinned_has_tools_ = false;
+    const size_t files_removed = active_kv_cache_dir_.empty() ? 0 : clear_kv_snapshot_dir(active_kv_cache_dir_);
+
+    {
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[Cache] cleared in-memory KV/prefix slots + " << files_removed
+                  << " persisted file(s)\n" << std::flush;
+    }
+    const std::string json =
+        std::string("{\"status\":\"cleared\",\"files_removed\":") + std::to_string(files_removed) + "}";
+    send_json_response(fd, 200, "OK", json);
 }
 
 void HttpServer::record_context_checkpoint(size_t pos) {

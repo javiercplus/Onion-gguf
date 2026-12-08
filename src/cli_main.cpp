@@ -153,6 +153,7 @@ void print_usage(const char* argv0) {
               << "  -m, --model <path>       Path to .gguf model file\n"
               << "  -p, --prompt <text>      Input prompt (default: \"Hello onion-gguf\")\n"
               << "  --serve                  Start OpenAI-compatible HTTP/1.1 + SSE server\n"
+              << "  --profile <name>         Preset profile: ide|agentic (sets optimal IDE/Zed defaults; subsequent flags override)\n"
               << "  --host <addr>            Server bind address (default: 127.0.0.1)\n"
               << "  --port <port>            Server listen port (default: 8080)\n"
               << "  --api-key <key>          Optional Bearer token required on /v1/*\n"
@@ -166,6 +167,8 @@ void print_usage(const char* argv0) {
               << "  --kv-slots <N>           Multi-slot RAM KV prefix cache slots in server (default: 2; 0/1=single)\n"
               << "  --kv-checkpoints <N>     Context checkpoint stride in tokens (default: 32; 0=off)\n"
               << "  --kv-cache-dir <path>    Persist pinned KV snapshots (auto=/dev/shm/onion-gguf-kv, none=off)\n"
+              << "  --clear-cache            Clear persisted KV snapshots in --kv-cache-dir on startup (or standalone if no model)\n"
+              << "  --clear-cache-only       Clear persisted KV snapshots in --kv-cache-dir and exit 0\n"
               << "  --speculative-ngram      Enable zero-VRAM Prompt Lookup N-gram speculative decoding\n"
               << "  --no-speculative-ngram   Disable N-gram speculative decoding\n"
               << "  --draft-max <N>          Max N-gram candidate tokens per speculative pass (default: 5)\n"
@@ -236,6 +239,8 @@ int main(int argc, char** argv) {
         std::string prompt = "Hello onion-gguf";
         int n_predict = 64;
         bool serve_mode = false;
+        bool clear_cache_flag = false;
+        bool clear_cache_only = false;
         bool log_tokens_explicit = false;
         bool log_tokens_val = false;
         if (argc > 0 && argv[0] != nullptr) {
@@ -270,6 +275,26 @@ int main(int argc, char** argv) {
                 prompt_explicit = true;
             } else if (arg == "--serve") {
                 serve_mode = true;
+            } else if (arg == "--profile") {
+                const std::string prof = next_arg("--profile");
+                if (prof == "ide" || prof == "agentic") {
+                    cfg.kv_offload = onion_gguf::TierPolicy::Ram;
+                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+                    cfg.kv_type = GGML_TYPE_Q4_0;
+                    cfg.prefill_batch_size = 512;
+                    cfg.eval_batch_size = 2048;
+                    cfg.kv_checkpoints = 32;
+                    srv_cfg.kv_checkpoints = 32;
+                    srv_cfg.kv_cache_dir = "/dev/shm/onion-gguf-kv";
+                    srv_cfg.speculative_ngram = true;
+                    srv_cfg.draft_max = 5;
+                    cfg.dynamic_expert_cache = true;
+                    srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
+                    srv_cfg.max_concurrent = 2;
+                    serve_mode = true;
+                } else {
+                    throw std::invalid_argument("Unsupported --profile: " + prof + " (expected ide|agentic)");
+                }
             } else if (arg == "--host") {
                 srv_cfg.host = next_arg("--host");
             } else if (arg == "--port") {
@@ -307,6 +332,12 @@ int main(int argc, char** argv) {
                 srv_cfg.kv_checkpoints = cp;
             } else if (arg == "--kv-cache-dir") {
                 srv_cfg.kv_cache_dir = next_arg("--kv-cache-dir");
+            } else if (arg == "--clear-cache") {
+                srv_cfg.clear_cache_on_start = true;
+                clear_cache_flag = true;
+            } else if (arg == "--clear-cache-only") {
+                srv_cfg.clear_cache_on_start = true;
+                clear_cache_only = true;
             } else if (arg == "--speculative-ngram") {
                 srv_cfg.speculative_ngram = true;
             } else if (arg == "--no-speculative-ngram") {
@@ -510,6 +541,20 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (clear_cache_only || (clear_cache_flag && cfg.model_path.empty() && !synth_moe && !synth_dense)) {
+            std::string target_dir = srv_cfg.kv_cache_dir;
+            if (target_dir == "auto") {
+                target_dir = "/dev/shm/onion-gguf-kv";
+            }
+            if (target_dir == "none" || target_dir.empty()) {
+                std::cout << "KV cache dir disabled; nothing to clear.\n";
+                return 0;
+            }
+            const size_t removed = onion_gguf::clear_kv_snapshot_dir(target_dir);
+            std::cout << "Cleared " << removed << " persisted KV snapshot file(s) from " << target_dir << "\n";
+            return 0;
+        }
+
         if (port_explicit && !prompt_explicit && !chat_flag && !interactive_flag) {
             serve_mode = true;
         }
@@ -651,7 +696,7 @@ int main(int argc, char** argv) {
                       << ", reasoning=" << (srv_cfg.reasoning_format == onion_gguf::ReasoningFormat::DeepSeek ? "deepseek" : "none")
                       << ", log_tokens=" << (srv_cfg.log_tokens ? "ON" : "OFF")
                       << ")\n"
-                      << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
+                      << "Endpoints  : GET /health, GET /v1/models, GET /v1/cache/stats, POST /v1/cache/clear, POST /v1/chat/completions, POST /v1/completions\n"
                       << "Press Ctrl+C (SIGINT/SIGTERM) to stop.\n"
                       << std::flush;
             while (!g_shutdown_requested.load(std::memory_order_acquire) && server.is_running()) {

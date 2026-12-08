@@ -184,4 +184,15 @@ bool load_kv_snapshot_file(const std::string& dir,
                            std::string_view model_key,
                            KvSnapshot& out_snap);
 
+/**
+ * Removes persisted `.kvsnap`, `.kv`, and `.kvsnap.tmp.*` files in `dir`.
+ * Returns the number of files removed (0 if `dir` does not exist).
+ */
+[[nodiscard]] size_t clear_kv_snapshot_dir(const std::string& dir);
+
+/**
+ * Returns total size in bytes of persisted `.kvsnap` / `.kv` files in `dir`.
+ */
+[[nodiscard]] size_t kv_snapshot_dir_bytes(const std::string& dir);
+
 }  // namespace onion_gguf

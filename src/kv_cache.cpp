@@ -692,4 +692,52 @@ bool load_kv_snapshot_file(const std::string& dir,
     }
 }
 
+size_t clear_kv_snapshot_dir(const std::string& dir) {
+    if (dir.empty()) {
+        return 0;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec || !std::filesystem::is_directory(dir, ec)) {
+        return 0;
+    }
+    size_t removed = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.ends_with(".kvsnap") || fname.ends_with(".kv") ||
+            fname.find(".kvsnap.tmp.") != std::string::npos) {
+            if (std::filesystem::remove(entry.path(), ec) && !ec) {
+                ++removed;
+            }
+        }
+    }
+    return removed;
+}
+
+size_t kv_snapshot_dir_bytes(const std::string& dir) {
+    if (dir.empty()) {
+        return 0;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec || !std::filesystem::is_directory(dir, ec)) {
+        return 0;
+    }
+    size_t total = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.ends_with(".kvsnap") || fname.ends_with(".kv")) {
+            const uint64_t sz = entry.file_size(ec);
+            if (!ec) {
+                total += static_cast<size_t>(sz);
+            }
+        }
+    }
+    return total;
+}
+
 }  // namespace onion_gguf
