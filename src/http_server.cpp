@@ -2265,8 +2265,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
         (cfg_.chat_template == ChatTemplateFamily::Auto)
             ? detect_chat_template(tokenizer_.chat_template(), pipeline_.index().hparams().arch)
             : cfg_.chat_template;
-    const std::string formatted_prompt =
-        format_chat_messages(active_tmpl, messages, tools, tool_choice, true);
+    const std::string formatted_prompt = !cfg_.custom_chat_template.empty()
+        ? render_custom_chat_template(cfg_.custom_chat_template, messages, tools, tool_choice, true)
+        : format_chat_messages(active_tmpl, messages, tools, tool_choice, true);
 
     SamplingConfig samp_cfg;
     int max_tokens = 4096;
@@ -2357,8 +2358,11 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
             }
         }
         if (!sys_only.empty() || tools_active) {
-            const std::string static_str =
-                format_chat_messages(active_tmpl, sys_only, tools, tool_choice, /*add_generation_prompt=*/false);
+            const std::string static_str = !cfg_.custom_chat_template.empty()
+                ? render_custom_chat_template(
+                    cfg_.custom_chat_template, sys_only, tools, tool_choice, /*add_generation_prompt=*/false)
+                : format_chat_messages(
+                    active_tmpl, sys_only, tools, tool_choice, /*add_generation_prompt=*/false);
             std::vector<int32_t> static_ids;
             if (!tokenizer_.empty()) {
                 static_ids = tokenizer_.encode(static_str, /*allow_special=*/true);

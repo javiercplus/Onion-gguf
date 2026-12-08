@@ -67,4 +67,22 @@ struct ChatMessage {
                                                std::string_view tool_choice = "auto",
                                                bool add_generation_prompt = true);
 
+/**
+ * Loads an external chat template file from disk. Throws std::runtime_error
+ * if the file cannot be opened or is empty.
+ */
+[[nodiscard]] std::string load_chat_template_file(const std::string& path);
+
+/**
+ * Renders an external chat template supporting {{ system_prompt }}, {{ tools }},
+ * {{ messages }}, {% if tools %}...{% endif %}, and {% for message in messages %}
+ * with {{ message.role }} and {{ message.content }}.
+ */
+[[nodiscard]] std::string render_custom_chat_template(
+    std::string_view tmpl,
+    const std::vector<ChatMessage>& messages,
+    const std::vector<ToolFunctionDef>& tools = {},
+    std::string_view tool_choice = "auto",
+    bool add_generation_prompt = true);
+
 }  // namespace onion_gguf

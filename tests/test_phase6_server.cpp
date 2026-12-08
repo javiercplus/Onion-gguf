@@ -1383,6 +1383,30 @@ void test_chatml_tools_schema_and_tool_response() {
     std::cout << "[PASS] Test 12: ChatML #Tools schema & <tool_response> formatting verified.\n";
 }
 
+void test_custom_chat_template_file() {
+    const std::string tmpl_path = "/tmp/onion_gguf_custom_tmpl.jinja";
+    TempFileGuard guard{tmpl_path};
+    {
+        std::ofstream ofs(tmpl_path, std::ios::binary);
+        ofs << "<sys>{{ system_prompt }}{% if tools %}\n{{ tools }}{% endif %}</sys>\n"
+            << "{% for message in messages %}[{{ message.role }}]{{ message.content }}[/{{ message.role }}]\n{% endfor %}";
+    }
+
+    const std::string loaded = onion_gguf::load_chat_template_file(tmpl_path);
+    std::vector<onion_gguf::ToolFunctionDef> tools = {
+        {"search", "Search web", R"({"type":"object"})"}
+    };
+    std::vector<onion_gguf::ChatMessage> msgs;
+    msgs.emplace_back("user", "Hello");
+    msgs.emplace_back("tool", "ok");
+
+    const std::string out = onion_gguf::render_custom_chat_template(loaded, msgs, tools, "auto", true);
+    CHECK(out.find("<sys>You are a helpful assistant.\n# Tools") != std::string::npos);
+    CHECK(out.find("[user]Hello[/user]") != std::string::npos);
+    CHECK(out.find("[user]<tool_response>\nok\n</tool_response>[/user]") != std::string::npos);
+    std::cout << "[PASS] Test 13: External --chat-template-file loading & rendering verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1401,6 +1425,7 @@ int main() {
     test_cache_endpoints_and_harmony_tool_calls(tmp_path);
     test_per_model_kv_cache_isolation();
     test_chatml_tools_schema_and_tool_response();
+    test_custom_chat_template_file();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

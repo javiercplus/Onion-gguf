@@ -224,7 +224,8 @@ void print_usage(const char* argv0) {
               << "  --chat, -i               Interactive multi-turn chat in terminal (or wrap -p with chat template)\n"
               << "  --system <text>          Optional system prompt for --chat / -i mode\n"
               << "  --no-chat                Disable auto chat template even if chat_template exists\n"
-              << "  --chat-template <name>   Chat template: auto|chatml|llama3|mistral|deepseek|harmony|granite|ling\n"
+              << "  --chat-template <name>   Chat template: auto|chatml|llama3|mistral|deepseek|harmony|granite|ling (or file path)\n"
+              << "  --chat-template-file <p> Load external chat template file (.jinja / .txt)\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
               << "  -t, --threads <N>        CPU thread cap (default: 0 = auto physical cores)\n"
               << "  --backend <mode>         Backend selection: auto|cuda|vulkan|cpu (default: auto)\n"
@@ -542,7 +543,18 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     bind_flag(table, {"--system"}, [&](std::string_view f) { opts.system_prompt = next_arg(f); });
     bind_flag(table, {"--no-chat"}, [&](std::string_view) { opts.no_chat_flag = true; });
     bind_flag(table, {"--chat-template"}, [&](std::string_view f) {
-        opts.srv_cfg.chat_template = onion_gguf::parse_chat_template_name(next_arg(f));
+        const std::string val = next_arg(f);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(val, ec) ||
+            val.find('/') != std::string::npos ||
+            val.ends_with(".jinja") || val.ends_with(".txt")) {
+            opts.srv_cfg.custom_chat_template = onion_gguf::load_chat_template_file(val);
+        } else {
+            opts.srv_cfg.chat_template = onion_gguf::parse_chat_template_name(val);
+        }
+    });
+    bind_flag(table, {"--chat-template-file"}, [&](std::string_view f) {
+        opts.srv_cfg.custom_chat_template = onion_gguf::load_chat_template_file(next_arg(f));
     });
     bind_flag(table, {"--gpu-device"}, [&](std::string_view f) { opts.cfg.gpu_device = std::stoi(next_arg(f)); });
     bind_flag(table, {"-t", "--threads"}, [&](std::string_view f) {

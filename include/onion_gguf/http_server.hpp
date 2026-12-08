@@ -113,6 +113,7 @@ struct ServerConfig {
     bool verbose = false;
     bool log_tokens = false;
     ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
+    std::string custom_chat_template;  // Optional external template loaded via --chat-template-file
     int backlog = 64;
 };
 
