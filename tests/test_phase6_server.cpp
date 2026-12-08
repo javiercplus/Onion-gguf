@@ -517,7 +517,7 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
     {
         onion_gguf::PipelineConfig pcfg;
         pcfg.model_path = model_path;
-        pcfg.ctx_size = 1024;
+        pcfg.ctx_size = 2048;
         pcfg.use_gpu = false;
         onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
         onion_gguf::GgufTokenizer tokenizer;
@@ -1359,6 +1359,30 @@ void test_per_model_kv_cache_isolation() {
     std::cout << "[PASS] Test 11: Per-model --kv-cache-dir isolation & selective clear verified.\n";
 }
 
+void test_chatml_tools_schema_and_tool_response() {
+    std::vector<onion_gguf::ToolFunctionDef> tools = {
+        {"web_search", "Search DuckDuckGo", R"({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]})"}
+    };
+    std::vector<onion_gguf::ChatMessage> msgs;
+    msgs.emplace_back("user", "Search latest C++20 news");
+    onion_gguf::ChatMessage asst("assistant", "");
+    asst.tool_calls.push_back({"call_1", "web_search", R"({"q":"C++20"})"});
+    msgs.push_back(std::move(asst));
+    msgs.emplace_back("tool", R"({"results":["C++20 modules"]})");
+
+    const std::string prompt = onion_gguf::format_chat_messages(
+        onion_gguf::ChatTemplateFamily::ChatML, msgs, tools, "auto", true);
+
+    CHECK(prompt.find("<|im_start|>system\nYou are a helpful assistant.") != std::string::npos);
+    CHECK(prompt.find("# Tools") != std::string::npos);
+    CHECK(prompt.find("<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"web_search\"") != std::string::npos);
+    CHECK(prompt.find("</tools>") != std::string::npos);
+    CHECK(prompt.find("For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:") != std::string::npos);
+    CHECK(prompt.find("{\"name\": <function-name>, \"arguments\": <args-json-object>}") != std::string::npos);
+    CHECK(prompt.find("<|im_start|>user\n<tool_response>\n{\"results\":[\"C++20 modules\"]}\n</tool_response><|im_end|>") != std::string::npos);
+    std::cout << "[PASS] Test 12: ChatML #Tools schema & <tool_response> formatting verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1376,6 +1400,7 @@ int main() {
     test_multiturn_tools_max_completion_and_sse_usage(tmp_path);
     test_cache_endpoints_and_harmony_tool_calls(tmp_path);
     test_per_model_kv_cache_isolation();
+    test_chatml_tools_schema_and_tool_response();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

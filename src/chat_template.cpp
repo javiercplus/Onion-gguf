@@ -69,6 +69,10 @@ std::string build_tools_system_block(const std::vector<ToolFunctionDef>& tools,
     }
     out +=
         "</tools>\n\n"
+        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        "<tool_call>\n"
+        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+        "</tool_call>\n\n"
         "Tools are optional. For normal conversation, explanations, or writing code snippets directly in chat, "
         "respond directly in plain text or Markdown without calling any tool. "
         "Only emit <tool_call> when an external tool from <tools> is strictly required and matches one of the declared function names.";
@@ -356,7 +360,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                 effective.push_back(messages[i]);
             }
         } else {
-            effective.push_back(ChatMessage{"system", tools_block});
+            effective.push_back(ChatMessage{"system", "You are a helpful assistant.\n\n" + tools_block});
             for (const auto& m : messages) {
                 effective.push_back(m);
             }
