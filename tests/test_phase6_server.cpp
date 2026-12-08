@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <fstream>
 #include <malloc.h>
 #include <netinet/in.h>
 #include <stdexcept>
@@ -1317,6 +1318,47 @@ void test_cache_endpoints_and_harmony_tool_calls(const std::string& path) {
     std::cout << "[PASS] Test 10: Harmony commentary tool_calls + GET /v1/cache/stats & POST /v1/cache/clear verified.\n";
 }
 
+void test_per_model_kv_cache_isolation() {
+    const std::string base_dir = "/tmp/onion_gguf_test_kv_isolation";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+
+    const std::string dir_a = onion_gguf::resolve_model_kv_cache_dir(
+        base_dir, "qwen3-30b-a3b.gguf", "qwen3moe", 151936, 48, 2048, 4, GGML_TYPE_Q4_0);
+    const std::string dir_b = onion_gguf::resolve_model_kv_cache_dir(
+        base_dir, "granite-3.1-3b.gguf", "granitemoe", 49152, 40, 1536, 8, GGML_TYPE_Q4_0);
+
+    CHECK(!dir_a.empty());
+    CHECK(!dir_b.empty());
+    CHECK(dir_a != dir_b);
+
+    std::filesystem::create_directories(dir_a, ec);
+    std::filesystem::create_directories(dir_b, ec);
+
+    const std::string snap_a = (std::filesystem::path(dir_a) / "pinned.kvsnap").string();
+    const std::string snap_b = (std::filesystem::path(dir_b) / "pinned.kvsnap").string();
+    {
+        std::ofstream fa(snap_a, std::ios::binary);
+        fa << "snap_a";
+        std::ofstream fb(snap_b, std::ios::binary);
+        fb << "snap_b";
+    }
+
+    // Clearing dir_a (non-recursive) must remove snap_a but preserve snap_b
+    const size_t removed_a = onion_gguf::clear_kv_snapshot_dir(dir_a, false);
+    CHECK(removed_a == 1);
+    CHECK(!std::filesystem::exists(snap_a));
+    CHECK(std::filesystem::exists(snap_b));
+
+    // Recursive clear on base_dir must remove snap_b and empty subdirectories
+    const size_t removed_all = onion_gguf::clear_kv_snapshot_dir(base_dir, true);
+    CHECK(removed_all == 1);
+    CHECK(!std::filesystem::exists(snap_b));
+
+    std::filesystem::remove_all(base_dir, ec);
+    std::cout << "[PASS] Test 11: Per-model --kv-cache-dir isolation & selective clear verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1333,6 +1375,7 @@ int main() {
     test_qwen_xml_tool_calls_and_pinned_tools_priority(tmp_path);
     test_multiturn_tools_max_completion_and_sse_usage(tmp_path);
     test_cache_endpoints_and_harmony_tool_calls(tmp_path);
+    test_per_model_kv_cache_isolation();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

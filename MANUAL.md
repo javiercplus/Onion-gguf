@@ -105,9 +105,9 @@ cmake --build build-cpu -j
 | `--queue-timeout-ms <ms>` | `60000` | Max FIFO queue wait time before HTTP `503 Service Unavailable` |
 | `--kv-slots <N>` | `2` | Multi-slot RAM KV prefix cache slots (`0`/`1` = single active slot) |
 | `--kv-checkpoints <N>` | `32` | Context checkpoint stride in tokens (`0` disables) |
-| `--kv-cache-dir <path>` | `auto` | Persist pinned KV snapshots (`auto` = `/dev/shm/onion-gguf-kv` if `>= 80 MB/s`, `none` = off) |
-| `--clear-cache` | `off` | Clear persisted KV snapshots in `--kv-cache-dir` on startup (or standalone if no model) |
-| `--clear-cache-only` | `off` | Clear persisted KV snapshots in `--kv-cache-dir` and exit `0` |
+| `--kv-cache-dir <path>` | `auto` | Persist pinned KV snapshots in `<path>/<model>-<hash16>` (`auto` = `/dev/shm/onion-gguf-kv` if `>= 80 MB/s`, `none` = off) |
+| `--clear-cache` | `off` | Clear persisted KV snapshots for the active model on startup (or entire `--kv-cache-dir` if no model) |
+| `--clear-cache-only` | `off` | Clear all persisted KV snapshots (including model subdirectories) in `--kv-cache-dir` and exit `0` |
 | `--speculative-ngram` / `--no-speculative-ngram` | `off` | Enable zero-VRAM Prompt Lookup N-gram speculative decoding (`n=3..4`) |
 | `--draft-max <N>` | `5` | Max N-gram candidate tokens per speculative pass (`1..16`) |
 | `--dynamic-expert-cache` / `--no-dynamic-expert-cache` | `off` | Promote hot RAM/disk MoE experts into cold VRAM slots between idle turns |

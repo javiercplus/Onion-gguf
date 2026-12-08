@@ -185,10 +185,26 @@ bool load_kv_snapshot_file(const std::string& dir,
                            KvSnapshot& out_snap);
 
 /**
- * Removes persisted `.kvsnap`, `.kv`, and `.kvsnap.tmp.*` files in `dir`.
- * Returns the number of files removed (0 if `dir` does not exist).
+ * Computes a deterministic per-model subdirectory under `base_dir`:
+ * `<base_dir>/<model_slug>-<hash16>` using a 64-bit FNV-1a fingerprint of
+ * model identity, architecture, dimensions, and KV cache type.
  */
-[[nodiscard]] size_t clear_kv_snapshot_dir(const std::string& dir);
+[[nodiscard]] std::string resolve_model_kv_cache_dir(
+    const std::string& base_dir,
+    const std::string& model_id,
+    const std::string& arch,
+    int64_t n_vocab,
+    int64_t n_layers,
+    int64_t n_embd,
+    int64_t n_head_kv,
+    ggml_type kv_type);
+
+/**
+ * Removes persisted `.kvsnap`, `.kv`, and `.kvsnap.tmp.*` files in `dir`.
+ * When `recursive` is true, also clears all model subdirectories and removes
+ * empty subdirectories. Returns the number of files removed.
+ */
+[[nodiscard]] size_t clear_kv_snapshot_dir(const std::string& dir, bool recursive = false);
 
 /**
  * Returns total size in bytes of persisted `.kvsnap` / `.kv` files in `dir`.

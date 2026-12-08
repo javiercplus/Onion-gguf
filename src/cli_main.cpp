@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
                 std::cout << "KV cache dir disabled; nothing to clear.\n";
                 return 0;
             }
-            const size_t removed = onion_gguf::clear_kv_snapshot_dir(target_dir);
+            const size_t removed = onion_gguf::clear_kv_snapshot_dir(target_dir, true);
             std::cout << "Cleared " << removed << " persisted KV snapshot file(s) from " << target_dir << "\n";
             return 0;
         }

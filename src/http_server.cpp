@@ -1437,7 +1437,12 @@ void HttpServer::start() {
         if (!candidate_dir.empty()) {
             const double mbps = probe_storage_read_mbps(candidate_dir);
             if (mbps >= 80.0) {
-                active_kv_cache_dir_ = candidate_dir;
+                const auto& hp = pipeline_.index().hparams();
+                active_kv_cache_dir_ = resolve_model_kv_cache_dir(
+                    candidate_dir, cfg_.model_id, hp.arch,
+                    hp.n_vocab, hp.n_layers, hp.n_embd, hp.n_head_kv, pipeline_.kv_type());
+                std::error_code dir_ec;
+                std::filesystem::create_directories(active_kv_cache_dir_, dir_ec);
                 kv_cache_dir_mbps_ = mbps;
                 if (cfg_.clear_cache_on_start) {
                     const size_t cleared = clear_kv_snapshot_dir(active_kv_cache_dir_);
