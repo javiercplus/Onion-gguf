@@ -158,6 +158,7 @@ private:
     void handle_models(int fd);
     void handle_cache_stats(int fd);
     void handle_cache_clear(int fd);
+    void enqueue_inference_request(UniqueFd client_fd, HttpRequest req);
     void handle_chat_completions(int fd, const HttpRequest& req, uint64_t req_id);
     void handle_completions(int fd, const HttpRequest& req, uint64_t req_id);
 

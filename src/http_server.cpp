@@ -1,6 +1,7 @@
 #include "onion_gguf/http_server.hpp"
 
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -515,19 +516,7 @@ bool try_parse_harmony_tool_call(std::string_view text, ToolCall& out) {
     return true;
 }
 
-bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
-    const std::string trimmed = trim_ascii(inner);
-    if (trimmed.empty()) return false;
-    if (trimmed.find("<function=") != std::string::npos) {
-        if (try_parse_qwen_xml_tool_call(trimmed, out)) {
-            return true;
-        }
-    }
-    if (trimmed.find("to=") != std::string::npos && trimmed.find("<|message|>") != std::string::npos) {
-        if (try_parse_harmony_tool_call(trimmed, out)) {
-            return true;
-        }
-    }
+bool try_parse_json_tool_call(std::string_view trimmed, ToolCall& out) {
     try {
         const JsonValue val = JsonParser(trimmed).parse();
         if (!val.is_object()) return false;
@@ -563,6 +552,24 @@ bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
     } catch (...) {
         return false;
     }
+}
+
+using ToolCallExtractor = bool (*)(std::string_view, ToolCall&);
+constexpr std::array<ToolCallExtractor, 3> kToolCallExtractors = {
+    try_parse_qwen_xml_tool_call,
+    try_parse_harmony_tool_call,
+    try_parse_json_tool_call,
+};
+
+bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
+    const std::string trimmed = trim_ascii(inner);
+    if (trimmed.empty()) return false;
+    for (ToolCallExtractor extract : kToolCallExtractors) {
+        if (extract(trimmed, out)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string format_tool_calls_json(const std::vector<ToolCall>& calls) {
@@ -1731,6 +1738,34 @@ bool HttpServer::check_auth(const HttpRequest& req) const {
     return it->second == expected;
 }
 
+void HttpServer::enqueue_inference_request(UniqueFd client_fd, HttpRequest req) {
+    const uint64_t rid = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+    const int raw_fd = client_fd.get();
+    const std::string req_method = req.method;
+    const std::string req_path = req.path;
+    QueuedRequest item{std::move(client_fd), std::move(req), rid, std::chrono::steady_clock::now()};
+    size_t active_now = 0;
+    size_t queued_now = 0;
+    if (!scheduler_.try_enqueue(std::move(item), active_now, queued_now)) {
+        {
+            std::lock_guard<std::mutex> lck(log_mtx_);
+            std::cerr << "[HTTP] id=" << rid << " " << req_method << " " << req_path
+                      << " | status=429 (queue full: active=" << active_now
+                      << "/" << scheduler_.max_concurrent() << ", queued=" << queued_now
+                      << "/" << scheduler_.max_queue_size() << ")\n" << std::flush;
+        }
+        send_error_with_type(raw_fd, 429, "Too Many Requests", "Server queue full", "rate_limit_error");
+        return;
+    }
+    if (cfg_.verbose) {
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[Queue] enqueued id=" << rid
+                  << " | active=" << active_now << "/" << scheduler_.max_concurrent()
+                  << " | queued=" << queued_now << "/" << scheduler_.max_queue_size() << "\n"
+                  << std::flush;
+    }
+}
+
 void HttpServer::handle_connection(UniqueFd client_fd) {
     HttpRequest req;
     if (!read_http_request(client_fd.get(), req)) {
@@ -1753,43 +1788,27 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
         return;
     }
 
-    if (req.method == "GET" && req.path == "/health") {
-        handle_health(client_fd.get());
-    } else if (req.method == "GET" && req.path == "/v1/models") {
-        handle_models(client_fd.get());
-    } else if (req.method == "GET" && req.path == "/v1/cache/stats") {
-        handle_cache_stats(client_fd.get());
-    } else if (req.method == "POST" && req.path == "/v1/cache/clear") {
-        handle_cache_clear(client_fd.get());
-    } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
-        const uint64_t rid = next_req_id_.fetch_add(1, std::memory_order_relaxed);
-        const int raw_fd = client_fd.get();
-        const std::string req_method = req.method;
-        const std::string req_path = req.path;
-        QueuedRequest item{std::move(client_fd), std::move(req), rid, std::chrono::steady_clock::now()};
-        size_t active_now = 0;
-        size_t queued_now = 0;
-        if (!scheduler_.try_enqueue(std::move(item), active_now, queued_now)) {
-            {
-                std::lock_guard<std::mutex> lck(log_mtx_);
-                std::cerr << "[HTTP] id=" << rid << " " << req_method << " " << req_path
-                          << " | status=429 (queue full: active=" << active_now
-                          << "/" << scheduler_.max_concurrent() << ", queued=" << queued_now
-                          << "/" << scheduler_.max_queue_size() << ")\n" << std::flush;
-            }
-            send_error_with_type(raw_fd, 429, "Too Many Requests", "Server queue full", "rate_limit_error");
+    struct RouteEntry {
+        std::string_view method;
+        std::string_view path;
+        void (*dispatch)(HttpServer&, UniqueFd, HttpRequest);
+    };
+    static constexpr std::array<RouteEntry, 6> kRoutes = {{
+        {"GET",  "/health",              [](HttpServer& s, UniqueFd fd, HttpRequest) { s.handle_health(fd.get()); }},
+        {"GET",  "/v1/models",           [](HttpServer& s, UniqueFd fd, HttpRequest) { s.handle_models(fd.get()); }},
+        {"GET",  "/v1/cache/stats",      [](HttpServer& s, UniqueFd fd, HttpRequest) { s.handle_cache_stats(fd.get()); }},
+        {"POST", "/v1/cache/clear",      [](HttpServer& s, UniqueFd fd, HttpRequest) { s.handle_cache_clear(fd.get()); }},
+        {"POST", "/v1/chat/completions", [](HttpServer& s, UniqueFd fd, HttpRequest r) { s.enqueue_inference_request(std::move(fd), std::move(r)); }},
+        {"POST", "/v1/completions",      [](HttpServer& s, UniqueFd fd, HttpRequest r) { s.enqueue_inference_request(std::move(fd), std::move(r)); }},
+    }};
+
+    for (const auto& route : kRoutes) {
+        if (req.method == route.method && req.path == route.path) {
+            route.dispatch(*this, std::move(client_fd), std::move(req));
             return;
         }
-        if (cfg_.verbose) {
-            std::lock_guard<std::mutex> lck(log_mtx_);
-            std::cerr << "[Queue] enqueued id=" << rid
-                      << " | active=" << active_now << "/" << scheduler_.max_concurrent()
-                      << " | queued=" << queued_now << "/" << scheduler_.max_queue_size() << "\n"
-                      << std::flush;
-        }
-    } else {
-        send_error(client_fd.get(), 404, "Not Found", "Unknown endpoint: " + req.path);
     }
+    send_error(client_fd.get(), 404, "Not Found", "Unknown endpoint: " + req.path);
 }
 
 void HttpServer::handle_health(int fd) {

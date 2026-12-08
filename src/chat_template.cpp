@@ -1,9 +1,11 @@
 #include "onion_gguf/chat_template.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <stdexcept>
+#include <utility>
 
 namespace onion_gguf {
 
@@ -227,34 +229,80 @@ std::string format_tool_response_content(const ChatMessage& m) {
     return out;
 }
 
+constexpr std::array<std::pair<std::string_view, ChatTemplateFamily>, 14> kChatTemplateAliases = {{
+    {"auto",     ChatTemplateFamily::Auto},
+    {"chatml",   ChatTemplateFamily::ChatML},
+    {"llama3",   ChatTemplateFamily::Llama3},
+    {"llama-3",  ChatTemplateFamily::Llama3},
+    {"gemma",    ChatTemplateFamily::Gemma},
+    {"gemma2",   ChatTemplateFamily::Gemma},
+    {"gemma3",   ChatTemplateFamily::Gemma},
+    {"mistral",  ChatTemplateFamily::Mistral},
+    {"mixtral",  ChatTemplateFamily::Mistral},
+    {"deepseek", ChatTemplateFamily::DeepSeek},
+    {"harmony",  ChatTemplateFamily::Harmony},
+    {"gpt-oss",  ChatTemplateFamily::Harmony},
+    {"granite",  ChatTemplateFamily::Granite},
+    {"ling",     ChatTemplateFamily::Ling},
+}};
+
+constexpr std::array<std::pair<ChatTemplateFamily, const char*>, 9> kChatTemplateCanonicalNames = {{
+    {ChatTemplateFamily::Auto,     "auto"},
+    {ChatTemplateFamily::ChatML,   "chatml"},
+    {ChatTemplateFamily::Llama3,   "llama3"},
+    {ChatTemplateFamily::Gemma,    "gemma"},
+    {ChatTemplateFamily::Mistral,  "mistral"},
+    {ChatTemplateFamily::DeepSeek, "deepseek"},
+    {ChatTemplateFamily::Harmony,  "harmony"},
+    {ChatTemplateFamily::Granite,  "granite"},
+    {ChatTemplateFamily::Ling,     "ling"},
+}};
+
+constexpr std::array<std::pair<std::string_view, ChatTemplateFamily>, 11> kTemplateDetectRules = {{
+    {"<|start|>",               ChatTemplateFamily::Harmony},
+    {"<|channel|>",             ChatTemplateFamily::Harmony},
+    {"<|start_of_role|>",       ChatTemplateFamily::Granite},
+    {"<role>HUMAN</role>",      ChatTemplateFamily::Ling},
+    {"<role>ASSISTANT</role>",  ChatTemplateFamily::Ling},
+    {"<|im_start|>",            ChatTemplateFamily::ChatML},
+    {"<|start_header_id|>",     ChatTemplateFamily::Llama3},
+    {"<start_of_turn>",         ChatTemplateFamily::Gemma},
+    {"[INST]",                  ChatTemplateFamily::Mistral},
+    {"<|User|>",                ChatTemplateFamily::DeepSeek},
+    {"<｜User｜>",              ChatTemplateFamily::DeepSeek},
+}};
+
+constexpr std::array<std::pair<std::string_view, ChatTemplateFamily>, 7> kArchDetectRules = {{
+    {"gpt-oss",  ChatTemplateFamily::Harmony},
+    {"granite",  ChatTemplateFamily::Granite},
+    {"bailing",  ChatTemplateFamily::Ling},
+    {"gemma",    ChatTemplateFamily::Gemma},
+    {"deepseek", ChatTemplateFamily::DeepSeek},
+    {"mistral",  ChatTemplateFamily::Mistral},
+    {"mixtral",  ChatTemplateFamily::Mistral},
+}};
+
 }  // namespace
 
 ChatTemplateFamily parse_chat_template_name(std::string_view name) {
     const std::string low = to_lower_copy(name);
-    if (low == "auto") return ChatTemplateFamily::Auto;
-    if (low == "chatml") return ChatTemplateFamily::ChatML;
-    if (low == "llama3" || low == "llama-3") return ChatTemplateFamily::Llama3;
-    if (low == "gemma" || low == "gemma2" || low == "gemma3") return ChatTemplateFamily::Gemma;
-    if (low == "mistral" || low == "mixtral") return ChatTemplateFamily::Mistral;
-    if (low == "deepseek") return ChatTemplateFamily::DeepSeek;
-    if (low == "harmony" || low == "gpt-oss") return ChatTemplateFamily::Harmony;
-    if (low == "granite") return ChatTemplateFamily::Granite;
-    if (low == "ling" || low == "bailing") return ChatTemplateFamily::Ling;
+    if (low == "bailing") {
+        return ChatTemplateFamily::Ling;
+    }
+    for (const auto& [alias, fam] : kChatTemplateAliases) {
+        if (low == alias) {
+            return fam;
+        }
+    }
     throw std::invalid_argument("Unsupported --chat-template: " + std::string(name) +
                                 " (expected auto|chatml|llama3|gemma|mistral|deepseek|harmony|granite|ling)");
 }
 
 const char* chat_template_name(ChatTemplateFamily family) noexcept {
-    switch (family) {
-        case ChatTemplateFamily::Auto:     return "auto";
-        case ChatTemplateFamily::ChatML:   return "chatml";
-        case ChatTemplateFamily::Llama3:   return "llama3";
-        case ChatTemplateFamily::Gemma:    return "gemma";
-        case ChatTemplateFamily::Mistral:  return "mistral";
-        case ChatTemplateFamily::DeepSeek: return "deepseek";
-        case ChatTemplateFamily::Harmony:  return "harmony";
-        case ChatTemplateFamily::Granite:  return "granite";
-        case ChatTemplateFamily::Ling:     return "ling";
+    for (const auto& [fam, label] : kChatTemplateCanonicalNames) {
+        if (fam == family) {
+            return label;
+        }
     }
     return "chatml";
 }
@@ -262,53 +310,18 @@ const char* chat_template_name(ChatTemplateFamily family) noexcept {
 ChatTemplateFamily detect_chat_template(std::string_view gguf_template,
                                         std::string_view arch) noexcept {
     if (!gguf_template.empty()) {
-        if (gguf_template.find("<|start|>") != std::string_view::npos ||
-            gguf_template.find("<|channel|>") != std::string_view::npos) {
-            return ChatTemplateFamily::Harmony;
-        }
-        if (gguf_template.find("<|start_of_role|>") != std::string_view::npos) {
-            return ChatTemplateFamily::Granite;
-        }
-        if (gguf_template.find("<role>HUMAN</role>") != std::string_view::npos ||
-            gguf_template.find("<role>ASSISTANT</role>") != std::string_view::npos) {
-            return ChatTemplateFamily::Ling;
-        }
-        if (gguf_template.find("<|im_start|>") != std::string_view::npos) {
-            return ChatTemplateFamily::ChatML;
-        }
-        if (gguf_template.find("<|start_header_id|>") != std::string_view::npos) {
-            return ChatTemplateFamily::Llama3;
-        }
-        if (gguf_template.find("<start_of_turn>") != std::string_view::npos) {
-            return ChatTemplateFamily::Gemma;
-        }
-        if (gguf_template.find("[INST]") != std::string_view::npos) {
-            return ChatTemplateFamily::Mistral;
-        }
-        if (gguf_template.find("<|User|>") != std::string_view::npos ||
-            gguf_template.find("<｜User｜>") != std::string_view::npos) {
-            return ChatTemplateFamily::DeepSeek;
+        for (const auto& [needle, fam] : kTemplateDetectRules) {
+            if (gguf_template.find(needle) != std::string_view::npos) {
+                return fam;
+            }
         }
     }
 
     const std::string a = to_lower_copy(arch);
-    if (a.find("gpt-oss") != std::string::npos) {
-        return ChatTemplateFamily::Harmony;
-    }
-    if (a.find("granite") != std::string::npos) {
-        return ChatTemplateFamily::Granite;
-    }
-    if (a.find("bailing") != std::string::npos) {
-        return ChatTemplateFamily::Ling;
-    }
-    if (a.find("gemma") != std::string::npos) {
-        return ChatTemplateFamily::Gemma;
-    }
-    if (a.find("deepseek") != std::string::npos) {
-        return ChatTemplateFamily::DeepSeek;
-    }
-    if (a.find("mistral") != std::string::npos || a.find("mixtral") != std::string::npos) {
-        return ChatTemplateFamily::Mistral;
+    for (const auto& [needle, fam] : kArchDetectRules) {
+        if (a.find(needle) != std::string::npos) {
+            return fam;
+        }
     }
     return ChatTemplateFamily::ChatML;
 }
