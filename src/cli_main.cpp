@@ -237,6 +237,7 @@ void print_usage(const char* argv0) {
 }
 
 struct CliOptions {
+    std::string chat_template_file;
     onion_gguf::PipelineConfig cfg;
     onion_gguf::SpeculativeConfig spec_cfg;
     onion_gguf::SamplingConfig samp_cfg;
@@ -548,13 +549,15 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
         if (std::filesystem::is_regular_file(val, ec) ||
             val.find('/') != std::string::npos ||
             val.ends_with(".jinja") || val.ends_with(".txt")) {
+            opts.chat_template_file = val;
             opts.srv_cfg.custom_chat_template = onion_gguf::load_chat_template_file(val);
         } else {
             opts.srv_cfg.chat_template = onion_gguf::parse_chat_template_name(val);
         }
     });
     bind_flag(table, {"--chat-template-file"}, [&](std::string_view f) {
-        opts.srv_cfg.custom_chat_template = onion_gguf::load_chat_template_file(next_arg(f));
+        opts.chat_template_file = next_arg(f);
+        opts.srv_cfg.custom_chat_template = onion_gguf::load_chat_template_file(opts.chat_template_file);
     });
     bind_flag(table, {"--gpu-device"}, [&](std::string_view f) { opts.cfg.gpu_device = std::stoi(next_arg(f)); });
     bind_flag(table, {"-t", "--threads"}, [&](std::string_view f) {
@@ -680,7 +683,11 @@ int main(int argc, char** argv) {
             (srv_cfg.chat_template == onion_gguf::ChatTemplateFamily::Auto)
                 ? onion_gguf::detect_chat_template(tokenizer.chat_template(), hp.arch)
                 : srv_cfg.chat_template;
-        srv_cfg.chat_template = active_chat_tmpl;
+        const std::string chat_tmpl_desc = !opts.chat_template_file.empty()
+            ? ("file (" + opts.chat_template_file + ")")
+            : ((srv_cfg.chat_template == onion_gguf::ChatTemplateFamily::Auto && tokenizer.has_chat_template())
+                ? (std::string("gguf-embedded (") + onion_gguf::chat_template_name(active_chat_tmpl) + ")")
+                : (std::string("builtin (") + onion_gguf::chat_template_name(active_chat_tmpl) + ")"));
 
         const auto kv_mode = pipeline.kv_offload_mode();
         const char* kv_mode_str =
@@ -694,7 +701,7 @@ int main(int argc, char** argv) {
                   << ", experts=" << hp.n_experts << ", top_k=" << hp.n_experts_used << ")\n"
                   << "Backend    : " << pipeline.backend_device_info() << "\n"
                   << "Threads    : " << pipeline.n_threads() << " CPU threads\n"
-                  << "ChatTmpl   : " << onion_gguf::chat_template_name(active_chat_tmpl) << "\n"
+                  << "ChatTmpl   : " << chat_tmpl_desc << "\n"
                   << "FlashAttn  : " << (pipeline.is_flash_attn_active() ? "ON" : "OFF") << "\n";
         if (spec_decoder) {
             std::cout << "Speculative  : "
