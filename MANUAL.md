@@ -100,7 +100,7 @@ cmake --build build-cpu -j
 | `--cors-origin <origin>` | `*` | `Access-Control-Allow-Origin` header value |
 | `--no-prefix-cache` | `off` | Disable longest-common-prefix (LCP) KV cache reuse in server mode |
 | `--unified-kv` / `--no-unified-kv` | `on` | Share a unified RAM KV pool across concurrent slots |
-| `--max-concurrent`, `--parallel <N>` | `2` | Concurrent inference slots (`1..16`) |
+| `--max-concurrent`, `--parallel <N>` | `1` | Concurrent inference slots (`1..16`) |
 | `--max-queue-size <N>` | `32` | Max FIFO waiting requests before HTTP `429 Too Many Requests` |
 | `--queue-timeout-ms <ms>` | `60000` | Max FIFO queue wait time before HTTP `503 Service Unavailable` |
 | `--kv-slots <N>` | `2` | Multi-slot RAM KV prefix cache slots (`0`/`1` = single active slot) |
