@@ -1220,6 +1220,103 @@ void test_multiturn_tools_max_completion_and_sse_usage(const std::string& path) 
     std::cout << "[PASS] Test 9: Multi-tool indexing, multi-turn assistant(content:null)+tool history, max_completion_tokens, and SSE usage verified.\n";
 }
 
+void test_cache_endpoints_and_harmony_tool_calls(const std::string& path) {
+    // 1. Harmony (gpt-oss) commentary tool_call parsing across split chunks
+    {
+        onion_gguf::AssistantStreamParser parser(
+            std::vector<std::string>{"list_directory", "read_file"},
+            /*verbose=*/false,
+            onion_gguf::ReasoningFormat::DeepSeek);
+        const std::string raw =
+            "<|channel|>analysis<|message|>inspect repo<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.list_directory <|constrain|>json<|message|>{\"path\":\"src\"}<|call|>"
+            "<|start|>assistant<|channel|>commentary to=functions.read_file<|message|>{\"path\":\"a.cpp\"}<|call|>";
+        std::string reasoning;
+        std::string content;
+        std::vector<onion_gguf::ToolCall> tools;
+        for (size_t i = 0; i < raw.size(); i += 5) {
+            for (const auto& ev : parser.feed(std::string_view(raw).substr(i, 5))) {
+                if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) reasoning += ev.text;
+                else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) content += ev.text;
+                else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) tools.push_back(ev.tool_call);
+            }
+        }
+        for (const auto& ev : parser.finish()) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) reasoning += ev.text;
+            else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) content += ev.text;
+            else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) tools.push_back(ev.tool_call);
+        }
+        CHECK(reasoning == "inspect repo");
+        CHECK(content.empty());
+        CHECK(tools.size() == 2);
+        CHECK(tools[0].name == "list_directory");
+        CHECK(tools[0].arguments == "{\"path\":\"src\"}");
+        CHECK(tools[1].name == "read_file");
+        CHECK(tools[1].arguments == "{\"path\":\"a.cpp\"}");
+    }
+
+    // 2. GET /v1/cache/stats & POST /v1/cache/clear with temp kv_cache_dir
+    {
+        const std::string kv_dir = "/tmp/onion_gguf_http_cache_test";
+        std::filesystem::remove_all(kv_dir);
+        struct Cleanup {
+            std::string dir;
+            ~Cleanup() { std::filesystem::remove_all(dir); }
+        } cleanup{kv_dir};
+
+        onion_gguf::PipelineConfig pcfg;
+        pcfg.model_path = path;
+        pcfg.ctx_size = 2048;
+        pcfg.use_gpu = true;
+        onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+        onion_gguf::GgufTokenizer tokenizer;
+
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.prefix_cache = true;
+        scfg.kv_cache_dir = kv_dir;
+        scfg.log_tokens = false;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        const std::string chat_body =
+            "{\"max_tokens\":2,\"temperature\":0,\"tools\":[{"
+            "\"type\":\"function\",\"function\":{\"name\":\"list_directory\","
+            "\"parameters\":{\"type\":\"object\"}}}],"
+            "\"messages\":[{\"role\":\"system\",\"content\":\"Zed agent system prompt.\"},"
+            "{\"role\":\"user\",\"content\":\"List\"}]}";
+        const std::string chat_req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body;
+        CHECK(http_exchange(port, chat_req).find("200 OK") != std::string::npos);
+
+        const std::string stats1 = http_exchange(
+            port, "GET /v1/cache/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        CHECK(stats1.find("200 OK") != std::string::npos);
+        CHECK(stats1.find("\"has_tools\":true") != std::string::npos);
+        CHECK(stats1.find("\"dynamic_expert_cache\":") != std::string::npos);
+        CHECK(stats1.find("\"bytes\":0") == std::string::npos);
+
+        const std::string clr = http_exchange(
+            port, "POST /v1/cache/clear HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        CHECK(clr.find("200 OK") != std::string::npos);
+        CHECK(clr.find("\"status\":\"cleared\"") != std::string::npos);
+        CHECK(clr.find("\"files_removed\":1") != std::string::npos);
+        CHECK(server.pinned_slot_token_count() == 0);
+        CHECK(!server.pinned_slot_has_tools());
+
+        const std::string stats2 = http_exchange(
+            port, "GET /v1/cache/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        CHECK(stats2.find("\"active_tokens\":0") != std::string::npos);
+        CHECK(stats2.find("\"bytes\":0") != std::string::npos);
+
+        server.stop();
+    }
+
+    std::cout << "[PASS] Test 10: Harmony commentary tool_calls + GET /v1/cache/stats & POST /v1/cache/clear verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1235,6 +1332,7 @@ int main() {
     test_reasoning_format_and_harmony_streaming();
     test_qwen_xml_tool_calls_and_pinned_tools_priority(tmp_path);
     test_multiturn_tools_max_completion_and_sse_usage(tmp_path);
+    test_cache_endpoints_and_harmony_tool_calls(tmp_path);
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
