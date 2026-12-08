@@ -791,15 +791,17 @@ KvOffloadMode resolve_kv_offload_mode(const PipelineConfig& config,
                                       ggml_type resolved_kv_type,
                                       size_t ring_slot_bytes,
                                       size_t ram_budget_bytes) {
-    if (config.kv_offload_nvme || config.kv_offload == TierPolicy::Disk ||
-        config.kv_offload_mode == KvOffloadMode::Disk) {
+    if (config.kv_offload_nvme || config.kv_offload_mode == KvOffloadMode::Disk) {
         return KvOffloadMode::Disk;
     }
-    if (config.kv_offload == TierPolicy::Ram || config.kv_offload_mode == KvOffloadMode::Ram) {
+    if (config.kv_offload_mode == KvOffloadMode::Ram) {
         return KvOffloadMode::Ram;
     }
-    if (config.kv_offload == TierPolicy::Vram) {
-        return KvOffloadMode::Vram;
+    switch (config.kv_offload) {
+        case TierPolicy::Disk: return KvOffloadMode::Disk;
+        case TierPolicy::Ram:  return KvOffloadMode::Ram;
+        case TierPolicy::Vram: return KvOffloadMode::Vram;
+        case TierPolicy::Auto: break;
     }
     // TierPolicy::Auto: VRAM if fits in vram_budget, else pinned RAM if fits in ram_budget, else Disk
     const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
@@ -964,57 +966,60 @@ ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& co
     const BackendPreference pref =
         config.use_gpu ? config.backend : BackendPreference::Cpu;
 
-    if (pref == BackendPreference::Cuda) {
+    switch (pref) {
+        case BackendPreference::Cuda: {
 #if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
-        if (ggml_backend_cuda_get_device_count() > 0) {
-            ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
-            if (ptr) {
-                return ptr;
+            if (ggml_backend_cuda_get_device_count() > 0) {
+                ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
+                if (ptr) {
+                    return ptr;
+                }
             }
-        }
-        throw std::runtime_error(
-            "DoubleBufferedPipeline: --backend cuda requested, but failed to initialize CUDA device " +
-            std::to_string(config.gpu_device));
+            throw std::runtime_error(
+                "DoubleBufferedPipeline: --backend cuda requested, but failed to initialize CUDA device " +
+                std::to_string(config.gpu_device));
 #else
-        throw std::runtime_error(
-            "DoubleBufferedPipeline: --backend cuda requested, but built without ONION_GGUF_CUDA=ON");
+            throw std::runtime_error(
+                "DoubleBufferedPipeline: --backend cuda requested, but built without ONION_GGUF_CUDA=ON");
 #endif
-    }
-
-    if (pref == BackendPreference::Vulkan) {
+        }
+        case BackendPreference::Vulkan: {
 #if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
-        if (ggml_backend_vk_get_device_count() > 0) {
-            ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
-            if (ptr) {
-                return ptr;
+            if (ggml_backend_vk_get_device_count() > 0) {
+                ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
+                if (ptr) {
+                    return ptr;
+                }
             }
-        }
-        throw std::runtime_error(
-            "DoubleBufferedPipeline: --backend vulkan requested, but failed to initialize Vulkan device " +
-            std::to_string(config.gpu_device));
+            throw std::runtime_error(
+                "DoubleBufferedPipeline: --backend vulkan requested, but failed to initialize Vulkan device " +
+                std::to_string(config.gpu_device));
 #else
-        throw std::runtime_error(
-            "DoubleBufferedPipeline: --backend vulkan requested, but built without ONION_GGUF_VULKAN=ON");
+            throw std::runtime_error(
+                "DoubleBufferedPipeline: --backend vulkan requested, but built without ONION_GGUF_VULKAN=ON");
 #endif
-    }
-
-    if (pref == BackendPreference::Auto) {
+        }
+        case BackendPreference::Auto: {
 #if defined(ONION_GGUF_HAS_CUDA) || defined(ONION_GGUF_USE_CUDA)
-        if (ggml_backend_cuda_get_device_count() > 0) {
-            ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
-            if (ptr) {
-                return ptr;
+            if (ggml_backend_cuda_get_device_count() > 0) {
+                ggml_backend_ptr ptr(ggml_backend_cuda_init(config.gpu_device));
+                if (ptr) {
+                    return ptr;
+                }
             }
-        }
 #endif
 #if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
-        if (ggml_backend_vk_get_device_count() > 0) {
-            ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
-            if (ptr) {
-                return ptr;
+            if (ggml_backend_vk_get_device_count() > 0) {
+                ggml_backend_ptr ptr(ggml_backend_vk_init(static_cast<size_t>(config.gpu_device)));
+                if (ptr) {
+                    return ptr;
+                }
             }
-        }
 #endif
+            break;
+        }
+        case BackendPreference::Cpu:
+            break;
     }
 
     ggml_backend_ptr cpu(ggml_backend_cpu_init());

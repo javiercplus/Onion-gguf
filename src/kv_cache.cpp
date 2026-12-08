@@ -160,40 +160,47 @@ KvCache::KvCache(ggml_backend_t backend,
     (void)allow_pinned_dma;
 #endif
 
-    if (offload_mode_ == KvOffloadMode::Ram) {
-        const size_t total_ram = static_cast<size_t>(n_layers_) * 2ULL * layer_aligned_bytes_;
-        ram_store_ = AlignedHostBuffer(total_ram, pin_host);
-        ram_bytes_ = ram_store_.capacity();
-        std::memset(ram_store_.data(), 0, ram_store_.capacity());
-    } else if (offload_mode_ == KvOffloadMode::Disk) {
-        if (offload_dir.empty()) {
-            offload_dir = "/tmp";
+    switch (offload_mode_) {
+        case KvOffloadMode::Vram:
+            break;
+        case KvOffloadMode::Ram: {
+            const size_t total_ram = static_cast<size_t>(n_layers_) * 2ULL * layer_aligned_bytes_;
+            ram_store_ = AlignedHostBuffer(total_ram, pin_host);
+            ram_bytes_ = ram_store_.capacity();
+            std::memset(ram_store_.data(), 0, ram_store_.capacity());
+            break;
         }
-        while (offload_dir.size() > 1 && offload_dir.back() == '/') {
-            offload_dir.pop_back();
-        }
-        std::string tmpl_str = offload_dir + "/onion_gguf_kv_XXXXXX";
-        std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
-        tmpl.push_back('\0');
-        const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
-        if (fd < 0) {
-            throw std::runtime_error(std::string("KvCache: mkostemp failed in ") + offload_dir + ": " + std::strerror(errno));
-        }
-        spill_fd_.reset(fd);
-        ::unlink(tmpl.data());  // Auto-reclaimed by kernel on close/exit
+        case KvOffloadMode::Disk: {
+            if (offload_dir.empty()) {
+                offload_dir = "/tmp";
+            }
+            while (offload_dir.size() > 1 && offload_dir.back() == '/') {
+                offload_dir.pop_back();
+            }
+            std::string tmpl_str = offload_dir + "/onion_gguf_kv_XXXXXX";
+            std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
+            tmpl.push_back('\0');
+            const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+            if (fd < 0) {
+                throw std::runtime_error(std::string("KvCache: mkostemp failed in ") + offload_dir + ": " + std::strerror(errno));
+            }
+            spill_fd_.reset(fd);
+            ::unlink(tmpl.data());  // Auto-reclaimed by kernel on close/exit
 
-        const int flags = ::fcntl(spill_fd_.get(), F_GETFL, 0);
-        if (flags >= 0 && ::fcntl(spill_fd_.get(), F_SETFL, flags | O_DIRECT) == 0) {
-            spill_o_direct_ = true;
-        }
+            const int flags = ::fcntl(spill_fd_.get(), F_GETFL, 0);
+            if (flags >= 0 && ::fcntl(spill_fd_.get(), F_SETFL, flags | O_DIRECT) == 0) {
+                spill_o_direct_ = true;
+            }
 
-        const off_t total_spill = static_cast<off_t>(static_cast<size_t>(n_layers_) * 2ULL * layer_aligned_bytes_);
-        if (::ftruncate(spill_fd_.get(), total_spill) != 0) {
-            throw std::runtime_error(std::string("KvCache: ftruncate failed: ") + std::strerror(errno));
-        }
+            const off_t total_spill = static_cast<off_t>(static_cast<size_t>(n_layers_) * 2ULL * layer_aligned_bytes_);
+            if (::ftruncate(spill_fd_.get(), total_spill) != 0) {
+                throw std::runtime_error(std::string("KvCache: ftruncate failed: ") + std::strerror(errno));
+            }
 
-        bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, pin_host);
-        std::memset(bounce_buf_.data(), 0, bounce_buf_.capacity());
+            bounce_buf_ = AlignedHostBuffer(layer_aligned_bytes_, pin_host);
+            std::memset(bounce_buf_.data(), 0, bounce_buf_.capacity());
+            break;
+        }
     }
 }
 
@@ -259,21 +266,26 @@ KvSnapshot KvCache::export_prefix_snapshot(size_t n_tokens) const {
         auto& vd = snap.v_data[static_cast<size_t>(l)];
         kd.resize(copy_bytes);
         vd.resize(copy_bytes);
-        if (offload_mode_ == KvOffloadMode::Vram) {
-            ggml_backend_tensor_get(k_caches_[static_cast<size_t>(l)], kd.data(), 0, copy_bytes);
-            ggml_backend_tensor_get(v_caches_[static_cast<size_t>(l)], vd.data(), 0, copy_bytes);
-        } else if (offload_mode_ == KvOffloadMode::Ram) {
-            std::memcpy(kd.data(), ram_layer_ptr(l, 0), copy_bytes);
-            std::memcpy(vd.data(), ram_layer_ptr(l, 1), copy_bytes);
-        } else {
-            const size_t aligned_read = align_up_size(copy_bytes, kDirectIoBlockSize);
-            AlignedHostBuffer tmp(aligned_read, false);
-            const uint64_t k_off = static_cast<uint64_t>(l * 2) * layer_aligned_bytes_;
-            const uint64_t v_off = static_cast<uint64_t>(l * 2 + 1) * layer_aligned_bytes_;
-            pread_all(spill_fd_.get(), tmp.data(), aligned_read, k_off);
-            std::memcpy(kd.data(), tmp.data(), copy_bytes);
-            pread_all(spill_fd_.get(), tmp.data(), aligned_read, v_off);
-            std::memcpy(vd.data(), tmp.data(), copy_bytes);
+        switch (offload_mode_) {
+            case KvOffloadMode::Vram:
+                ggml_backend_tensor_get(k_caches_[static_cast<size_t>(l)], kd.data(), 0, copy_bytes);
+                ggml_backend_tensor_get(v_caches_[static_cast<size_t>(l)], vd.data(), 0, copy_bytes);
+                break;
+            case KvOffloadMode::Ram:
+                std::memcpy(kd.data(), ram_layer_ptr(l, 0), copy_bytes);
+                std::memcpy(vd.data(), ram_layer_ptr(l, 1), copy_bytes);
+                break;
+            case KvOffloadMode::Disk: {
+                const size_t aligned_read = align_up_size(copy_bytes, kDirectIoBlockSize);
+                AlignedHostBuffer tmp(aligned_read, false);
+                const uint64_t k_off = static_cast<uint64_t>(l * 2) * layer_aligned_bytes_;
+                const uint64_t v_off = static_cast<uint64_t>(l * 2 + 1) * layer_aligned_bytes_;
+                pread_all(spill_fd_.get(), tmp.data(), aligned_read, k_off);
+                std::memcpy(kd.data(), tmp.data(), copy_bytes);
+                pread_all(spill_fd_.get(), tmp.data(), aligned_read, v_off);
+                std::memcpy(vd.data(), tmp.data(), copy_bytes);
+                break;
+            }
         }
     }
     return snap;
@@ -295,23 +307,28 @@ void KvCache::import_prefix_snapshot(const KvSnapshot& snap, size_t n_tokens) {
             clear();
             return;
         }
-        if (offload_mode_ == KvOffloadMode::Vram) {
-            ggml_backend_tensor_set(k_caches_[static_cast<size_t>(l)], kd.data(), 0, copy_bytes);
-            ggml_backend_tensor_set(v_caches_[static_cast<size_t>(l)], vd.data(), 0, copy_bytes);
-        } else if (offload_mode_ == KvOffloadMode::Ram) {
-            std::memcpy(ram_layer_ptr(l, 0), kd.data(), copy_bytes);
-            std::memcpy(ram_layer_ptr(l, 1), vd.data(), copy_bytes);
-        } else {
-            const size_t aligned_write = align_up_size(copy_bytes, kDirectIoBlockSize);
-            AlignedHostBuffer tmp(aligned_write, false);
-            std::memset(tmp.data(), 0, aligned_write);
-            const uint64_t k_off = static_cast<uint64_t>(l * 2) * layer_aligned_bytes_;
-            const uint64_t v_off = static_cast<uint64_t>(l * 2 + 1) * layer_aligned_bytes_;
-            std::memcpy(tmp.data(), kd.data(), copy_bytes);
-            pwrite_all(spill_fd_.get(), tmp.data(), aligned_write, k_off);
-            std::memset(tmp.data(), 0, aligned_write);
-            std::memcpy(tmp.data(), vd.data(), copy_bytes);
-            pwrite_all(spill_fd_.get(), tmp.data(), aligned_write, v_off);
+        switch (offload_mode_) {
+            case KvOffloadMode::Vram:
+                ggml_backend_tensor_set(k_caches_[static_cast<size_t>(l)], kd.data(), 0, copy_bytes);
+                ggml_backend_tensor_set(v_caches_[static_cast<size_t>(l)], vd.data(), 0, copy_bytes);
+                break;
+            case KvOffloadMode::Ram:
+                std::memcpy(ram_layer_ptr(l, 0), kd.data(), copy_bytes);
+                std::memcpy(ram_layer_ptr(l, 1), vd.data(), copy_bytes);
+                break;
+            case KvOffloadMode::Disk: {
+                const size_t aligned_write = align_up_size(copy_bytes, kDirectIoBlockSize);
+                AlignedHostBuffer tmp(aligned_write, false);
+                std::memset(tmp.data(), 0, aligned_write);
+                const uint64_t k_off = static_cast<uint64_t>(l * 2) * layer_aligned_bytes_;
+                const uint64_t v_off = static_cast<uint64_t>(l * 2 + 1) * layer_aligned_bytes_;
+                std::memcpy(tmp.data(), kd.data(), copy_bytes);
+                pwrite_all(spill_fd_.get(), tmp.data(), aligned_write, k_off);
+                std::memset(tmp.data(), 0, aligned_write);
+                std::memcpy(tmp.data(), vd.data(), copy_bytes);
+                pwrite_all(spill_fd_.get(), tmp.data(), aligned_write, v_off);
+                break;
+            }
         }
     }
     cached_tokens_.assign(snap.tokens.begin(), snap.tokens.begin() + static_cast<std::ptrdiff_t>(count));
