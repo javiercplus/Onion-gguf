@@ -9,6 +9,7 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -16,11 +17,17 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <functional>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -228,318 +235,384 @@ void print_usage(const char* argv0) {
               << "  -h, --help               Show this help\n";
 }
 
+struct CliOptions {
+    onion_gguf::PipelineConfig cfg;
+    onion_gguf::SpeculativeConfig spec_cfg;
+    onion_gguf::SamplingConfig samp_cfg;
+    onion_gguf::ServerConfig srv_cfg;
+    std::string prompt = "Hello onion-gguf";
+    std::string system_prompt;
+    int n_predict = 64;
+    bool serve_mode = false;
+    bool clear_cache_flag = false;
+    bool clear_cache_only = false;
+    bool log_tokens_explicit = false;
+    bool log_tokens_val = false;
+    bool benchmark = false;
+    bool synth_moe = false;
+    bool synth_dense = false;
+    bool chat_flag = false;
+    bool interactive_flag = false;
+    bool no_chat_flag = false;
+    bool prompt_explicit = false;
+    bool port_explicit = false;
+};
+
+template <typename T>
+T parse_enum(std::string_view value,
+             std::span<const std::pair<std::string_view, T>> table,
+             std::string_view flag_name,
+             std::string_view expected_desc = {}) {
+    for (const auto& [name, val] : table) {
+        if (value == name) {
+            return val;
+        }
+    }
+    std::string msg = "Unsupported ";
+    msg += flag_name;
+    msg += ": ";
+    msg += value;
+    if (!expected_desc.empty()) {
+        msg += " (expected ";
+        msg += expected_desc;
+        msg += ")";
+    }
+    throw std::invalid_argument(msg);
+}
+
+using FlagHandler = std::function<void(std::string_view)>;
+using FlagTable = std::unordered_map<std::string_view, FlagHandler>;
+
+void bind_flag(FlagTable& table,
+               std::initializer_list<std::string_view> names,
+               FlagHandler fn) {
+    for (std::string_view name : names) {
+        table.emplace(name, fn);
+    }
+}
+
+std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
+    CliOptions opts;
+    if (argc > 0 && argv[0] != nullptr) {
+        const std::string prog = std::filesystem::path(argv[0]).filename().string();
+        if (prog == "onion-gguf-server") {
+            opts.serve_mode = true;
+        }
+    }
+
+    int i = 1;
+    auto next_arg = [&](std::string_view flag) -> std::string {
+        if (i + 1 >= argc) {
+            throw std::invalid_argument(std::string("Missing value for ") + std::string(flag));
+        }
+        return argv[++i];
+    };
+
+    static constexpr std::array<std::pair<std::string_view, onion_gguf::TierPolicy>, 4> kTierTable = {{
+        {"auto", onion_gguf::TierPolicy::Auto},
+        {"vram", onion_gguf::TierPolicy::Vram},
+        {"ram",  onion_gguf::TierPolicy::Ram},
+        {"disk", onion_gguf::TierPolicy::Disk},
+    }};
+    static constexpr std::array<std::pair<std::string_view, onion_gguf::ExpertPreloadPolicy>, 5> kExpertTable = {{
+        {"auto", onion_gguf::ExpertPreloadPolicy::Auto},
+        {"vram", onion_gguf::ExpertPreloadPolicy::Vram},
+        {"ram",  onion_gguf::ExpertPreloadPolicy::Ram},
+        {"disk", onion_gguf::ExpertPreloadPolicy::Disk},
+        {"none", onion_gguf::ExpertPreloadPolicy::None},
+    }};
+    static constexpr std::array<std::pair<std::string_view, ggml_type>, 4> kKvTypeTable = {{
+        {"auto", GGML_TYPE_COUNT},
+        {"f16",  GGML_TYPE_F16},
+        {"q8_0", GGML_TYPE_Q8_0},
+        {"q4_0", GGML_TYPE_Q4_0},
+    }};
+    static constexpr std::array<std::pair<std::string_view, onion_gguf::ReasoningFormat>, 2> kReasoningTable = {{
+        {"deepseek", onion_gguf::ReasoningFormat::DeepSeek},
+        {"none",     onion_gguf::ReasoningFormat::None},
+    }};
+    static constexpr std::array<std::pair<std::string_view, onion_gguf::BackendPreference>, 4> kBackendTable = {{
+        {"auto",   onion_gguf::BackendPreference::Auto},
+        {"cuda",   onion_gguf::BackendPreference::Cuda},
+        {"vulkan", onion_gguf::BackendPreference::Vulkan},
+        {"cpu",    onion_gguf::BackendPreference::Cpu},
+    }};
+
+    bool help_requested = false;
+    FlagTable table;
+
+    bind_flag(table, {"-m", "--model"}, [&](std::string_view f) { opts.cfg.model_path = next_arg(f); });
+    bind_flag(table, {"-p", "--prompt"}, [&](std::string_view f) {
+        opts.prompt = next_arg(f);
+        opts.prompt_explicit = true;
+    });
+    bind_flag(table, {"--serve"}, [&](std::string_view) { opts.serve_mode = true; });
+    bind_flag(table, {"--profile"}, [&](std::string_view f) {
+        const std::string prof = next_arg(f);
+        if (prof != "ide" && prof != "agentic") {
+            throw std::invalid_argument("Unsupported --profile: " + prof + " (expected ide|agentic)");
+        }
+        opts.cfg.kv_offload = onion_gguf::TierPolicy::Ram;
+        opts.cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+        opts.cfg.kv_type = GGML_TYPE_Q4_0;
+        opts.cfg.prefill_batch_size = 512;
+        opts.cfg.eval_batch_size = 2048;
+        opts.cfg.kv_checkpoints = 32;
+        opts.srv_cfg.kv_checkpoints = 32;
+        opts.srv_cfg.kv_cache_dir = "/dev/shm/onion-gguf-kv";
+        opts.srv_cfg.speculative_ngram = true;
+        opts.srv_cfg.draft_max = 5;
+        opts.cfg.dynamic_expert_cache = true;
+        opts.srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
+        opts.srv_cfg.max_concurrent = 1;
+        opts.serve_mode = true;
+    });
+    bind_flag(table, {"--host"}, [&](std::string_view f) { opts.srv_cfg.host = next_arg(f); });
+    bind_flag(table, {"--port"}, [&](std::string_view f) {
+        const int p = std::stoi(next_arg(f));
+        if (p < 0 || p > 65535) {
+            throw std::invalid_argument("Invalid --port value");
+        }
+        opts.srv_cfg.port = static_cast<uint16_t>(p);
+        opts.port_explicit = true;
+    });
+    bind_flag(table, {"--api-key"}, [&](std::string_view f) { opts.srv_cfg.api_key = next_arg(f); });
+    bind_flag(table, {"--cors-origin"}, [&](std::string_view f) { opts.srv_cfg.cors_origin = next_arg(f); });
+    bind_flag(table, {"--no-prefix-cache"}, [&](std::string_view) { opts.srv_cfg.prefix_cache = false; });
+    bind_flag(table, {"--unified-kv"}, [&](std::string_view) { opts.srv_cfg.unified_kv = true; });
+    bind_flag(table, {"--no-unified-kv"}, [&](std::string_view) { opts.srv_cfg.unified_kv = false; });
+    bind_flag(table, {"--max-concurrent", "--parallel"}, [&](std::string_view f) {
+        const size_t mc = std::stoull(next_arg(f));
+        if (mc < 1 || mc > 16) {
+            throw std::invalid_argument("--max-concurrent/--parallel must be between 1 and 16");
+        }
+        opts.srv_cfg.max_concurrent = mc;
+    });
+    bind_flag(table, {"--max-queue-size"}, [&](std::string_view f) {
+        opts.srv_cfg.max_queue_size = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--queue-timeout-ms"}, [&](std::string_view f) {
+        opts.srv_cfg.queue_timeout_ms = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--kv-slots"}, [&](std::string_view f) {
+        opts.srv_cfg.kv_slots = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--kv-checkpoints"}, [&](std::string_view f) {
+        const size_t cp = std::stoull(next_arg(f));
+        opts.cfg.kv_checkpoints = cp;
+        opts.srv_cfg.kv_checkpoints = cp;
+    });
+    bind_flag(table, {"--kv-cache-dir"}, [&](std::string_view f) { opts.srv_cfg.kv_cache_dir = next_arg(f); });
+    bind_flag(table, {"--clear-cache"}, [&](std::string_view) {
+        opts.srv_cfg.clear_cache_on_start = true;
+        opts.clear_cache_flag = true;
+    });
+    bind_flag(table, {"--clear-cache-only"}, [&](std::string_view) {
+        opts.srv_cfg.clear_cache_on_start = true;
+        opts.clear_cache_only = true;
+    });
+    bind_flag(table, {"--speculative-ngram"}, [&](std::string_view) { opts.srv_cfg.speculative_ngram = true; });
+    bind_flag(table, {"--no-speculative-ngram"}, [&](std::string_view) { opts.srv_cfg.speculative_ngram = false; });
+    bind_flag(table, {"--draft-max"}, [&](std::string_view f) {
+        const int dm = std::stoi(next_arg(f));
+        if (dm < 1 || dm > 16) {
+            throw std::invalid_argument("--draft-max must be between 1 and 16");
+        }
+        opts.srv_cfg.draft_max = dm;
+    });
+    bind_flag(table, {"--dynamic-expert-cache"}, [&](std::string_view) { opts.cfg.dynamic_expert_cache = true; });
+    bind_flag(table, {"--no-dynamic-expert-cache"}, [&](std::string_view) { opts.cfg.dynamic_expert_cache = false; });
+    bind_flag(table, {"--reasoning-format"}, [&](std::string_view f) {
+        opts.srv_cfg.reasoning_format = parse_enum<onion_gguf::ReasoningFormat>(
+            next_arg(f), kReasoningTable, "--reasoning-format", "deepseek|none");
+    });
+    bind_flag(table, {"--vram-budget"}, [&](std::string_view f) {
+        opts.cfg.vram_budget_mb = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--ram-budget"}, [&](std::string_view f) {
+        const std::string rb = next_arg(f);
+        if (rb == "auto") {
+            opts.cfg.ram_budget_mb = -1;
+            return;
+        }
+        const long long v = std::stoll(rb);
+        if (v < 0) {
+            throw std::invalid_argument("--ram-budget must be >= 0 or 'auto'");
+        }
+        opts.cfg.ram_budget_mb = static_cast<int64_t>(v);
+    });
+    bind_flag(table, {"--weights-tier"}, [&](std::string_view f) {
+        opts.cfg.weights_tier = parse_enum<onion_gguf::TierPolicy>(next_arg(f), kTierTable, "--weights-tier");
+    });
+    bind_flag(table, {"--experts-preload"}, [&](std::string_view f) {
+        opts.cfg.experts_preload = parse_enum<onion_gguf::ExpertPreloadPolicy>(
+            next_arg(f), kExpertTable, "--experts-preload");
+    });
+    bind_flag(table, {"--experts-preload-cap"}, [&](std::string_view f) {
+        opts.cfg.experts_preload_cap_mb = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--expert-profile-tokens"}, [&](std::string_view f) {
+        opts.cfg.expert_profile_tokens = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--expert-map-save"}, [&](std::string_view f) { opts.cfg.expert_map_save_path = next_arg(f); });
+    bind_flag(table, {"--expert-map-load"}, [&](std::string_view f) { opts.cfg.expert_map_load_path = next_arg(f); });
+    bind_flag(table, {"--draft-model"}, [&](std::string_view f) { opts.spec_cfg.draft_model_path = next_arg(f); });
+    bind_flag(table, {"--draft-steps"}, [&](std::string_view f) {
+        opts.spec_cfg.draft_steps = std::max(1, std::stoi(next_arg(f)));
+    });
+    bind_flag(table, {"--draft-vram-budget"}, [&](std::string_view f) {
+        const std::string db = next_arg(f);
+        opts.spec_cfg.draft_vram_budget_mb = (db == "auto") ? 0 : std::stoull(db);
+    });
+    bind_flag(table, {"--ctx-size"}, [&](std::string_view f) { opts.cfg.ctx_size = std::stoull(next_arg(f)); });
+    bind_flag(table, {"--kv-type"}, [&](std::string_view f) {
+        opts.cfg.kv_type = parse_enum<ggml_type>(next_arg(f), kKvTypeTable, "--kv-type");
+    });
+    bind_flag(table, {"--kv-offload"}, [&](std::string_view f) {
+        const auto tier = parse_enum<onion_gguf::TierPolicy>(next_arg(f), kTierTable, "--kv-offload");
+        opts.cfg.kv_offload = tier;
+        opts.cfg.kv_offload_nvme = (tier == onion_gguf::TierPolicy::Disk);
+        switch (tier) {
+            case onion_gguf::TierPolicy::Ram:  opts.cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram; break;
+            case onion_gguf::TierPolicy::Disk: opts.cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk; break;
+            case onion_gguf::TierPolicy::Auto:
+            case onion_gguf::TierPolicy::Vram: opts.cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Vram; break;
+        }
+    });
+    bind_flag(table, {"--kv-offload-ram"}, [&](std::string_view) {
+        opts.cfg.kv_offload = onion_gguf::TierPolicy::Ram;
+        opts.cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
+        opts.cfg.kv_offload_nvme = false;
+    });
+    bind_flag(table, {"--kv-offload-disk", "--kv-offload-nvme"}, [&](std::string_view) {
+        opts.cfg.kv_offload = onion_gguf::TierPolicy::Disk;
+        opts.cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk;
+        opts.cfg.kv_offload_nvme = true;
+    });
+    bind_flag(table, {"--kv-offload-dir"}, [&](std::string_view f) { opts.cfg.kv_offload_dir = next_arg(f); });
+    bind_flag(table, {"-fa", "--flash-attn"}, [&](std::string_view) { opts.cfg.flash_attn = true; });
+    bind_flag(table, {"--no-flash-attn"}, [&](std::string_view) { opts.cfg.flash_attn = false; });
+    bind_flag(table, {"--pinned-dma"}, [&](std::string_view) { opts.cfg.pinned_dma = true; });
+    bind_flag(table, {"--no-pinned-dma"}, [&](std::string_view) { opts.cfg.pinned_dma = false; });
+    bind_flag(table, {"--mmap"}, [&](std::string_view) { opts.cfg.use_mmap = true; });
+    bind_flag(table, {"--no-mmap"}, [&](std::string_view) { opts.cfg.use_mmap = false; });
+    bind_flag(table, {"--pinned"}, [&](std::string_view) {
+        opts.cfg.use_mmap = false;
+        opts.cfg.pinned_dma = true;
+    });
+    bind_flag(table, {"--hybrid-prefill-threshold"}, [&](std::string_view f) {
+        opts.cfg.hybrid_prefill_threshold = std::stoull(next_arg(f));
+    });
+    bind_flag(table, {"--prefill-batch-size"}, [&](std::string_view f) {
+        opts.cfg.prefill_batch_size = std::max<size_t>(1, std::stoull(next_arg(f)));
+    });
+    bind_flag(table, {"--eval-batch-size"}, [&](std::string_view f) {
+        opts.cfg.eval_batch_size = std::max<size_t>(1, std::stoull(next_arg(f)));
+    });
+    bind_flag(table, {"-v", "--verbose"}, [&](std::string_view) {
+        opts.cfg.verbose = true;
+        opts.srv_cfg.verbose = true;
+    });
+    bind_flag(table, {"--log-tokens"}, [&](std::string_view) {
+        opts.log_tokens_explicit = true;
+        opts.log_tokens_val = true;
+    });
+    bind_flag(table, {"--no-log-tokens"}, [&](std::string_view) {
+        opts.log_tokens_explicit = true;
+        opts.log_tokens_val = false;
+    });
+    bind_flag(table, {"-n", "--n-predict"}, [&](std::string_view f) { opts.n_predict = std::stoi(next_arg(f)); });
+    bind_flag(table, {"--temp"}, [&](std::string_view f) { opts.samp_cfg.temp = std::stof(next_arg(f)); });
+    bind_flag(table, {"--top-k"}, [&](std::string_view f) { opts.samp_cfg.top_k = std::stoi(next_arg(f)); });
+    bind_flag(table, {"--top-p"}, [&](std::string_view f) { opts.samp_cfg.top_p = std::stof(next_arg(f)); });
+    bind_flag(table, {"--min-p"}, [&](std::string_view f) { opts.samp_cfg.min_p = std::stof(next_arg(f)); });
+    bind_flag(table, {"--repeat-penalty"}, [&](std::string_view f) {
+        opts.samp_cfg.repeat_penalty = std::stof(next_arg(f));
+    });
+    bind_flag(table, {"--repeat-last-n"}, [&](std::string_view f) {
+        opts.samp_cfg.repeat_last_n = std::stoi(next_arg(f));
+    });
+    bind_flag(table, {"--seed"}, [&](std::string_view f) { opts.samp_cfg.seed = std::stoull(next_arg(f)); });
+    bind_flag(table, {"--greedy"}, [&](std::string_view) { opts.samp_cfg.greedy = true; });
+    bind_flag(table, {"--chat"}, [&](std::string_view) { opts.chat_flag = true; });
+    bind_flag(table, {"-i", "--interactive"}, [&](std::string_view) {
+        opts.interactive_flag = true;
+        opts.chat_flag = true;
+    });
+    bind_flag(table, {"--system"}, [&](std::string_view f) { opts.system_prompt = next_arg(f); });
+    bind_flag(table, {"--no-chat"}, [&](std::string_view) { opts.no_chat_flag = true; });
+    bind_flag(table, {"--chat-template"}, [&](std::string_view f) {
+        opts.srv_cfg.chat_template = onion_gguf::parse_chat_template_name(next_arg(f));
+    });
+    bind_flag(table, {"--gpu-device"}, [&](std::string_view f) { opts.cfg.gpu_device = std::stoi(next_arg(f)); });
+    bind_flag(table, {"-t", "--threads"}, [&](std::string_view f) {
+        const int t = std::stoi(next_arg(f));
+        if (t < 0) {
+            throw std::invalid_argument("--threads must be >= 0 (0 = auto)");
+        }
+        opts.cfg.n_threads = t;
+    });
+    bind_flag(table, {"--backend"}, [&](std::string_view f) {
+        const auto pref = parse_enum<onion_gguf::BackendPreference>(
+            next_arg(f), kBackendTable, "--backend", "auto|cuda|vulkan|cpu");
+        opts.cfg.backend = pref;
+        opts.cfg.use_gpu = (pref != onion_gguf::BackendPreference::Cpu);
+    });
+    bind_flag(table, {"--cpu"}, [&](std::string_view) {
+        opts.cfg.backend = onion_gguf::BackendPreference::Cpu;
+        opts.cfg.use_gpu = false;
+    });
+    bind_flag(table, {"--benchmark"}, [&](std::string_view) { opts.benchmark = true; });
+    bind_flag(table, {"--synthetic-moe"}, [&](std::string_view) { opts.synth_moe = true; });
+    bind_flag(table, {"--synthetic-dense"}, [&](std::string_view) { opts.synth_dense = true; });
+    bind_flag(table, {"-h", "--help"}, [&](std::string_view) {
+        print_usage(argv[0]);
+        help_requested = true;
+    });
+
+    for (; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        const auto it = table.find(arg);
+        if (it == table.end()) {
+            throw std::invalid_argument("Unknown argument: " + std::string(arg));
+        }
+        it->second(arg);
+        if (help_requested) {
+            return std::nullopt;
+        }
+    }
+    return opts;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
-        onion_gguf::PipelineConfig cfg;
-        onion_gguf::SpeculativeConfig spec_cfg;
-        onion_gguf::SamplingConfig samp_cfg;
-        onion_gguf::ServerConfig srv_cfg;
-        std::string prompt = "Hello onion-gguf";
-        int n_predict = 64;
-        bool serve_mode = false;
-        bool clear_cache_flag = false;
-        bool clear_cache_only = false;
-        bool log_tokens_explicit = false;
-        bool log_tokens_val = false;
-        if (argc > 0 && argv[0] != nullptr) {
-            const std::string prog = std::filesystem::path(argv[0]).filename().string();
-            if (prog == "onion-gguf-server") {
-                serve_mode = true;
-            }
+        auto opts_opt = parse_cli_args(argc, argv);
+        if (!opts_opt) {
+            return 0;
         }
-        bool benchmark = false;
-        bool synth_moe = false;
-        bool synth_dense = false;
-        bool chat_flag = false;
-        bool interactive_flag = false;
-        bool no_chat_flag = false;
-        bool prompt_explicit = false;
-        bool port_explicit = false;
-        std::string system_prompt;
-
-        for (int i = 1; i < argc; ++i) {
-            const std::string arg = argv[i];
-            auto next_arg = [&](const char* flag) -> std::string {
-                if (i + 1 >= argc) {
-                    throw std::invalid_argument(std::string("Missing value for ") + flag);
-                }
-                return argv[++i];
-            };
-
-            if (arg == "-m" || arg == "--model") {
-                cfg.model_path = next_arg(arg.c_str());
-            } else if (arg == "-p" || arg == "--prompt") {
-                prompt = next_arg(arg.c_str());
-                prompt_explicit = true;
-            } else if (arg == "--serve") {
-                serve_mode = true;
-            } else if (arg == "--profile") {
-                const std::string prof = next_arg("--profile");
-                if (prof == "ide" || prof == "agentic") {
-                    cfg.kv_offload = onion_gguf::TierPolicy::Ram;
-                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
-                    cfg.kv_type = GGML_TYPE_Q4_0;
-                    cfg.prefill_batch_size = 512;
-                    cfg.eval_batch_size = 2048;
-                    cfg.kv_checkpoints = 32;
-                    srv_cfg.kv_checkpoints = 32;
-                    srv_cfg.kv_cache_dir = "/dev/shm/onion-gguf-kv";
-                    srv_cfg.speculative_ngram = true;
-                    srv_cfg.draft_max = 5;
-                    cfg.dynamic_expert_cache = true;
-                    srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
-                    srv_cfg.max_concurrent = 1;
-                    serve_mode = true;
-                } else {
-                    throw std::invalid_argument("Unsupported --profile: " + prof + " (expected ide|agentic)");
-                }
-            } else if (arg == "--host") {
-                srv_cfg.host = next_arg("--host");
-            } else if (arg == "--port") {
-                const int p = std::stoi(next_arg("--port"));
-                if (p < 0 || p > 65535) {
-                    throw std::invalid_argument("Invalid --port value");
-                }
-                srv_cfg.port = static_cast<uint16_t>(p);
-                port_explicit = true;
-            } else if (arg == "--api-key") {
-                srv_cfg.api_key = next_arg("--api-key");
-            } else if (arg == "--cors-origin") {
-                srv_cfg.cors_origin = next_arg("--cors-origin");
-            } else if (arg == "--no-prefix-cache") {
-                srv_cfg.prefix_cache = false;
-            } else if (arg == "--unified-kv") {
-                srv_cfg.unified_kv = true;
-            } else if (arg == "--no-unified-kv") {
-                srv_cfg.unified_kv = false;
-            } else if (arg == "--max-concurrent" || arg == "--parallel") {
-                const size_t mc = std::stoull(next_arg(arg.c_str()));
-                if (mc < 1 || mc > 16) {
-                    throw std::invalid_argument("--max-concurrent/--parallel must be between 1 and 16");
-                }
-                srv_cfg.max_concurrent = mc;
-            } else if (arg == "--max-queue-size") {
-                srv_cfg.max_queue_size = std::stoull(next_arg("--max-queue-size"));
-            } else if (arg == "--queue-timeout-ms") {
-                srv_cfg.queue_timeout_ms = std::stoull(next_arg("--queue-timeout-ms"));
-            } else if (arg == "--kv-slots") {
-                srv_cfg.kv_slots = std::stoull(next_arg("--kv-slots"));
-            } else if (arg == "--kv-checkpoints") {
-                const size_t cp = std::stoull(next_arg("--kv-checkpoints"));
-                cfg.kv_checkpoints = cp;
-                srv_cfg.kv_checkpoints = cp;
-            } else if (arg == "--kv-cache-dir") {
-                srv_cfg.kv_cache_dir = next_arg("--kv-cache-dir");
-            } else if (arg == "--clear-cache") {
-                srv_cfg.clear_cache_on_start = true;
-                clear_cache_flag = true;
-            } else if (arg == "--clear-cache-only") {
-                srv_cfg.clear_cache_on_start = true;
-                clear_cache_only = true;
-            } else if (arg == "--speculative-ngram") {
-                srv_cfg.speculative_ngram = true;
-            } else if (arg == "--no-speculative-ngram") {
-                srv_cfg.speculative_ngram = false;
-            } else if (arg == "--draft-max") {
-                const int dm = std::stoi(next_arg("--draft-max"));
-                if (dm < 1 || dm > 16) {
-                    throw std::invalid_argument("--draft-max must be between 1 and 16");
-                }
-                srv_cfg.draft_max = dm;
-            } else if (arg == "--dynamic-expert-cache") {
-                cfg.dynamic_expert_cache = true;
-            } else if (arg == "--no-dynamic-expert-cache") {
-                cfg.dynamic_expert_cache = false;
-            } else if (arg == "--reasoning-format") {
-                const std::string rf = next_arg("--reasoning-format");
-                if (rf == "deepseek") srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
-                else if (rf == "none") srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::None;
-                else throw std::invalid_argument("Unsupported --reasoning-format: " + rf + " (expected deepseek|none)");
-            } else if (arg == "--vram-budget") {
-                cfg.vram_budget_mb = std::stoull(next_arg("--vram-budget"));
-            } else if (arg == "--ram-budget") {
-                const std::string rb = next_arg("--ram-budget");
-                if (rb == "auto") {
-                    cfg.ram_budget_mb = -1;
-                } else {
-                    const long long v = std::stoll(rb);
-                    if (v < 0) {
-                        throw std::invalid_argument("--ram-budget must be >= 0 or 'auto'");
-                    }
-                    cfg.ram_budget_mb = static_cast<int64_t>(v);
-                }
-            } else if (arg == "--weights-tier") {
-                const std::string wt = next_arg("--weights-tier");
-                if (wt == "auto") cfg.weights_tier = onion_gguf::TierPolicy::Auto;
-                else if (wt == "vram") cfg.weights_tier = onion_gguf::TierPolicy::Vram;
-                else if (wt == "ram") cfg.weights_tier = onion_gguf::TierPolicy::Ram;
-                else if (wt == "disk") cfg.weights_tier = onion_gguf::TierPolicy::Disk;
-                else throw std::invalid_argument("Unsupported --weights-tier: " + wt);
-            } else if (arg == "--experts-preload") {
-                const std::string ep = next_arg("--experts-preload");
-                if (ep == "auto") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Auto;
-                else if (ep == "vram") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Vram;
-                else if (ep == "ram") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Ram;
-                else if (ep == "disk") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::Disk;
-                else if (ep == "none") cfg.experts_preload = onion_gguf::ExpertPreloadPolicy::None;
-                else throw std::invalid_argument("Unsupported --experts-preload: " + ep);
-            } else if (arg == "--experts-preload-cap") {
-                cfg.experts_preload_cap_mb = std::stoull(next_arg("--experts-preload-cap"));
-            } else if (arg == "--expert-profile-tokens") {
-                cfg.expert_profile_tokens = std::stoull(next_arg("--expert-profile-tokens"));
-            } else if (arg == "--expert-map-save") {
-                cfg.expert_map_save_path = next_arg("--expert-map-save");
-            } else if (arg == "--expert-map-load") {
-                cfg.expert_map_load_path = next_arg("--expert-map-load");
-            } else if (arg == "--draft-model") {
-                spec_cfg.draft_model_path = next_arg("--draft-model");
-            } else if (arg == "--draft-steps") {
-                spec_cfg.draft_steps = std::max(1, std::stoi(next_arg("--draft-steps")));
-            } else if (arg == "--draft-vram-budget") {
-                const std::string db = next_arg("--draft-vram-budget");
-                spec_cfg.draft_vram_budget_mb = (db == "auto") ? 0 : std::stoull(db);
-            } else if (arg == "--ctx-size") {
-                cfg.ctx_size = std::stoull(next_arg("--ctx-size"));
-            } else if (arg == "--kv-type") {
-                const std::string kv = next_arg("--kv-type");
-                if (kv == "auto") cfg.kv_type = GGML_TYPE_COUNT;
-                else if (kv == "f16") cfg.kv_type = GGML_TYPE_F16;
-                else if (kv == "q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
-                else if (kv == "q4_0") cfg.kv_type = GGML_TYPE_Q4_0;
-                else throw std::invalid_argument("Unsupported --kv-type: " + kv);
-            } else if (arg == "--kv-offload") {
-                const std::string ko = next_arg("--kv-offload");
-                if (ko == "auto") {
-                    cfg.kv_offload = onion_gguf::TierPolicy::Auto;
-                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
-                    cfg.kv_offload_nvme = false;
-                } else if (ko == "vram") {
-                    cfg.kv_offload = onion_gguf::TierPolicy::Vram;
-                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Vram;
-                    cfg.kv_offload_nvme = false;
-                } else if (ko == "ram") {
-                    cfg.kv_offload = onion_gguf::TierPolicy::Ram;
-                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
-                    cfg.kv_offload_nvme = false;
-                } else if (ko == "disk") {
-                    cfg.kv_offload = onion_gguf::TierPolicy::Disk;
-                    cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk;
-                    cfg.kv_offload_nvme = true;
-                } else {
-                    throw std::invalid_argument("Unsupported --kv-offload: " + ko);
-                }
-            } else if (arg == "--kv-offload-ram") {
-                cfg.kv_offload = onion_gguf::TierPolicy::Ram;
-                cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Ram;
-                cfg.kv_offload_nvme = false;
-            } else if (arg == "--kv-offload-disk" || arg == "--kv-offload-nvme") {
-                cfg.kv_offload = onion_gguf::TierPolicy::Disk;
-                cfg.kv_offload_mode = onion_gguf::KvOffloadMode::Disk;
-                cfg.kv_offload_nvme = true;
-            } else if (arg == "--kv-offload-dir") {
-                cfg.kv_offload_dir = next_arg("--kv-offload-dir");
-            } else if (arg == "-fa" || arg == "--flash-attn") {
-                cfg.flash_attn = true;
-            } else if (arg == "--no-flash-attn") {
-                cfg.flash_attn = false;
-            } else if (arg == "--pinned-dma") {
-                cfg.pinned_dma = true;
-            } else if (arg == "--no-pinned-dma") {
-                cfg.pinned_dma = false;
-            } else if (arg == "--mmap") {
-                cfg.use_mmap = true;
-            } else if (arg == "--no-mmap") {
-                cfg.use_mmap = false;
-            } else if (arg == "--pinned") {
-                cfg.use_mmap = false;
-                cfg.pinned_dma = true;
-            } else if (arg == "--hybrid-prefill-threshold") {
-                cfg.hybrid_prefill_threshold = std::stoull(next_arg("--hybrid-prefill-threshold"));
-            } else if (arg == "--prefill-batch-size") {
-                cfg.prefill_batch_size = std::max<size_t>(1, std::stoull(next_arg("--prefill-batch-size")));
-            } else if (arg == "--eval-batch-size") {
-                cfg.eval_batch_size = std::max<size_t>(1, std::stoull(next_arg("--eval-batch-size")));
-            } else if (arg == "-v" || arg == "--verbose") {
-                cfg.verbose = true;
-                srv_cfg.verbose = true;
-            } else if (arg == "--log-tokens") {
-                log_tokens_explicit = true;
-                log_tokens_val = true;
-            } else if (arg == "--no-log-tokens") {
-                log_tokens_explicit = true;
-                log_tokens_val = false;
-            } else if (arg == "-n" || arg == "--n-predict") {
-                n_predict = std::stoi(next_arg("-n"));
-            } else if (arg == "--temp") {
-                samp_cfg.temp = std::stof(next_arg("--temp"));
-            } else if (arg == "--top-k") {
-                samp_cfg.top_k = std::stoi(next_arg("--top-k"));
-            } else if (arg == "--top-p") {
-                samp_cfg.top_p = std::stof(next_arg("--top-p"));
-            } else if (arg == "--min-p") {
-                samp_cfg.min_p = std::stof(next_arg("--min-p"));
-            } else if (arg == "--repeat-penalty") {
-                samp_cfg.repeat_penalty = std::stof(next_arg("--repeat-penalty"));
-            } else if (arg == "--repeat-last-n") {
-                samp_cfg.repeat_last_n = std::stoi(next_arg("--repeat-last-n"));
-            } else if (arg == "--seed") {
-                samp_cfg.seed = std::stoull(next_arg("--seed"));
-            } else if (arg == "--greedy") {
-                samp_cfg.greedy = true;
-            } else if (arg == "--chat") {
-                chat_flag = true;
-            } else if (arg == "-i" || arg == "--interactive") {
-                interactive_flag = true;
-                chat_flag = true;
-            } else if (arg == "--system") {
-                system_prompt = next_arg("--system");
-            } else if (arg == "--no-chat") {
-                no_chat_flag = true;
-            } else if (arg == "--chat-template") {
-                srv_cfg.chat_template = onion_gguf::parse_chat_template_name(next_arg("--chat-template"));
-            } else if (arg == "--gpu-device") {
-                cfg.gpu_device = std::stoi(next_arg("--gpu-device"));
-            } else if (arg == "-t" || arg == "--threads") {
-                const int t = std::stoi(next_arg(arg.c_str()));
-                if (t < 0) {
-                    throw std::invalid_argument("--threads must be >= 0 (0 = auto)");
-                }
-                cfg.n_threads = t;
-            } else if (arg == "--backend") {
-                const std::string b = next_arg("--backend");
-                if (b == "auto") {
-                    cfg.backend = onion_gguf::BackendPreference::Auto;
-                    cfg.use_gpu = true;
-                } else if (b == "cuda") {
-                    cfg.backend = onion_gguf::BackendPreference::Cuda;
-                    cfg.use_gpu = true;
-                } else if (b == "vulkan") {
-                    cfg.backend = onion_gguf::BackendPreference::Vulkan;
-                    cfg.use_gpu = true;
-                } else if (b == "cpu") {
-                    cfg.backend = onion_gguf::BackendPreference::Cpu;
-                    cfg.use_gpu = false;
-                } else {
-                    throw std::invalid_argument("Unsupported --backend: " + b + " (expected auto|cuda|vulkan|cpu)");
-                }
-            } else if (arg == "--cpu") {
-                cfg.backend = onion_gguf::BackendPreference::Cpu;
-                cfg.use_gpu = false;
-            } else if (arg == "--benchmark") {
-                benchmark = true;
-            } else if (arg == "--synthetic-moe") {
-                synth_moe = true;
-            } else if (arg == "--synthetic-dense") {
-                synth_dense = true;
-            } else if (arg == "-h" || arg == "--help") {
-                print_usage(argv[0]);
-                return 0;
-            } else {
-                throw std::invalid_argument("Unknown argument: " + arg);
-            }
-        }
+        CliOptions& opts = *opts_opt;
+        auto& cfg = opts.cfg;
+        auto& spec_cfg = opts.spec_cfg;
+        auto& samp_cfg = opts.samp_cfg;
+        auto& srv_cfg = opts.srv_cfg;
+        const std::string& prompt = opts.prompt;
+        const std::string& system_prompt = opts.system_prompt;
+        const int n_predict = opts.n_predict;
+        bool serve_mode = opts.serve_mode;
+        const bool clear_cache_flag = opts.clear_cache_flag;
+        const bool clear_cache_only = opts.clear_cache_only;
+        const bool log_tokens_explicit = opts.log_tokens_explicit;
+        const bool log_tokens_val = opts.log_tokens_val;
+        const bool benchmark = opts.benchmark;
+        const bool synth_moe = opts.synth_moe;
+        const bool synth_dense = opts.synth_dense;
+        const bool chat_flag = opts.chat_flag;
+        const bool interactive_flag = opts.interactive_flag;
+        const bool no_chat_flag = opts.no_chat_flag;
+        const bool prompt_explicit = opts.prompt_explicit;
+        const bool port_explicit = opts.port_explicit;
 
         if (clear_cache_only || (clear_cache_flag && cfg.model_path.empty() && !synth_moe && !synth_dense)) {
             std::string target_dir = srv_cfg.kv_cache_dir;
