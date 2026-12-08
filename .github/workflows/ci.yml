@@ -1,0 +1,39 @@
+name: CI (CPU)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ liburing-dev
+
+      - name: Configure (CPU Release)
+        run: |
+          cmake -S . -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DONION_GGUF_CUDA=OFF \
+            -DONION_GGUF_VULKAN=OFF
+
+      - name: Build
+        run: cmake --build build-cpu -j
+
+      - name: Run CTest
+        run: ctest --test-dir build-cpu --output-on-failure
+
+      - name: Smoke test CLI
+        run: |
+          ./build-cpu/onion-gguf-cli --help
+          ./build-cpu/onion-gguf-cli --synthetic-dense -n 8
