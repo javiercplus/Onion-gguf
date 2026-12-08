@@ -93,11 +93,30 @@ cmake --build build-cpu -j
 | `--synthetic-moe` | `off` | Genera y mide un modelo GGUF sintético Qwen MoE |
 | `--synthetic-dense` | `off` | Genera y mide un modelo GGUF sintético denso |
 | `--serve` | `off` | Inicia el servidor HTTP/1.1 + SSE compatible con OpenAI |
+| `--profile <nombre>` | *(ninguno)* | Perfil preconfigurado: `ide` \| `agentic` (aplica valores óptimos para Zed/IDEs; flags posteriores los sobrescriben) |
 | `--host <addr>` | `127.0.0.1` | Dirección IP de escucha |
 | `--port <port>` | `8080` | Puerto de escucha |
 | `--api-key <key>` | *(ninguna)* | Exige `Authorization: Bearer <key>` en `/v1/*` |
 | `--cors-origin <origin>` | `*` | Valor del encabezado `Access-Control-Allow-Origin` |
 | `--no-prefix-cache` | `off` | Desactiva la reutilización de prefijo común (LCP) en modo servidor |
+| `--unified-kv` / `--no-unified-kv` | `on` | Comparte un pool unificado de caché KV en RAM entre slots concurrentes |
+| `--max-concurrent`, `--parallel <N>` | `2` | Slots de inferencia concurrentes (`1..16`) |
+| `--max-queue-size <N>` | `32` | Máximo de peticiones FIFO en espera antes de responder HTTP `429` |
+| `--queue-timeout-ms <ms>` | `60000` | Tiempo máximo de espera en cola FIFO antes de responder HTTP `503` |
+| `--kv-slots <N>` | `2` | Slots multi-turno en RAM para caché de prefijos (`0`/`1` = slot único) |
+| `--kv-checkpoints <N>` | `32` | Intervalo de *Context Checkpoints* en tokens (`0` desactiva) |
+| `--kv-cache-dir <ruta>` | `auto` | Persistencia de snapshots KV (`auto` = `/dev/shm/onion-gguf-kv` si `>= 80 MB/s`, `none` = off) |
+| `--clear-cache` | `off` | Limpia snapshots KV en `--kv-cache-dir` al arrancar (o solo si no se pasa modelo) |
+| `--clear-cache-only` | `off` | Limpia snapshots KV en `--kv-cache-dir` y sale con código `0` |
+| `--speculative-ngram` / `--no-speculative-ngram` | `off` | Activa decodificación especulativa Prompt Lookup N-gram (`0 MB` VRAM extra) |
+| `--draft-max <N>` | `5` | Máximo de tokens candidatos N-gram por ronda (`1..16`) |
+| `--dynamic-expert-cache` / `--no-dynamic-expert-cache` | `off` | Promueve expertos MoE calientes de RAM/disco hacia VRAM entre turnos inactivos |
+| `--reasoning-format <fmt>` | `deepseek` | Formato de pensamiento: `deepseek` (`reasoning_content`) o `none` (crudo en `content`) |
+| `--prefill-batch-size <N>` | `512` | Tamaño de lote físico de prefill |
+| `--eval-batch-size <N>` | `2048` | Tamaño de lote lógico de evaluación |
+| `-v, --verbose` | `off` | Imprime logs HTTP, prefill, estado del parser y métricas en `stderr` |
+| `--log-tokens` / `--no-log-tokens` | `auto` | Muestra `[AI Think]`, `[AI Out]` y `[AI Tool]` en vivo en `stderr` (activo con `-v`) |
+| `--chat`, `-i` | `off` | Chat interactivo multi-turno en terminal (`/clear`, `/stats`, `/exit`) |
 | `-h, --help` | — | Muestra la ayuda |
 
 ---
@@ -178,9 +197,15 @@ Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-
 
 ## 4. Servidor HTTP/1.1 + SSE Compatible con OpenAI
 
-Inicia el servidor una vez para fijar capas en VRAM y mantener `io_uring` listo entre peticiones:
+Inicia el servidor una vez para fijar capas en VRAM y mantener `io_uring` listo entre peticiones (o usa `--profile ide` para Zed y agentes de código):
 
 ```bash
+# Perfil rápido para Zed / IDE agéntico
+./build-cuda/onion-gguf-cli --profile ide \
+  -m /ruta/al/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
+  --vram-budget 3500 --port 8080 -v
+
+# Configuración manual del servidor
 ./build/onion-gguf-server \
   -m /ruta/al/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
   --vram-budget 6500 --host 0.0.0.0 --port 8080 \
@@ -192,9 +217,12 @@ Inicia el servidor una vez para fijar capas en VRAM y mantener `io_uring` listo 
 | Método y Ruta | Autenticación | Descripción |
 | :--- | :--- | :--- |
 | `OPTIONS *` | Omitida | Respuesta inmediata `204 No Content` CORS preflight (`Access-Control-Max-Age: 86400`) |
-| `GET /health` | Opcional | Devuelve `{"status":"ok","backend":"Vulkan0","pinned_layers":36,"total_layers":36}` |
+| `GET /health` | Opcional | Devuelve backend, capas fijadas, `active_requests`, `max_concurrent`, `queued_requests`, `max_queue_size`, `unified_kv`, `kv_checkpoints` |
 | `GET /v1/models` | Opcional | Lista de modelos en formato OpenAI |
-| `POST /v1/chat/completions` | Opcional | Completaciones multi-turno con `reasoning_content` (`<think>`) y `tools` / `tool_calls` (`stream: true` SSE o JSON) |
+| `GET /v1/cache/stats` | Opcional | Estadísticas de tokens cacheados, `Pinned Slot #0` (`tokens`, `has_tools`), checkpoints, `--kv-cache-dir` y `DynamicExpertCache` |
+| `POST /v1/cache/clear` | Opcional | Limpia caché KV/prefijos/checkpoints/`Pinned Slot #0` y archivos en `--kv-cache-dir` (`409 Conflict` si hay peticiones activas/encoladas) |
+| `POST /v1/chat/completions` | Opcional | Completaciones multi-turno con `reasoning_content`, `tool_calls` (JSON/Qwen-XML/Harmony), `max_completion_tokens` (default `4096`) y `usage` en SSE |
+| `POST /v1/completions` | Opcional | Completaciones de texto (JSON o SSE con `usage`) |
 
 ### Ejemplos con `curl`
 

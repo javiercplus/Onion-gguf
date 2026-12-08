@@ -94,8 +94,9 @@ xychart-beta
 | **Hybrid SATA SSD Streaming** | `10 / 36` | `ctx=4096 f16` (VRAM) | `929.24 MiB` | `4568.956 ms` | **0.219 tok/s** |
 | **Hybrid Mechanical HDD Streaming** | `10 / 36` | `ctx=4096 f16` (VRAM) | `929.24 MiB` | `15418.840 ms` | **0.065 tok/s** |
 
-### OpenAI-Compatible Server (`reasoning_content` & `tools` / `tool_calls`)
-- **`POST /v1/chat/completions`** natively supports **OpenAI Reasoning (`reasoning_content`)** via `<think>...</think>` extraction and **OpenAI Function Tool Calling** (`tools`, `tool_choice`, `role: "tool"`, and `tool_calls` with `finish_reason: "tool_calls"`) in both non-streaming JSON and SSE streaming (`"stream": true`) — drop-in compatible with **Open WebUI**, **Cline**, **Roo Code**, and **OpenCode**.
+### OpenAI-Compatible Server (`reasoning_content`, `tools` / `tool_calls`, & IDE Profile)
+- **`POST /v1/chat/completions`** & **`POST /v1/completions`** natively support **OpenAI Reasoning (`reasoning_content`)** (`--reasoning-format deepseek|none`, `<think>...</think>` and Harmony `analysis`/`final`), **OpenAI Function Tool Calling** (JSON `<tool_call>`, Qwen XML `<function=...><parameter=...>`, and Harmony `commentary to=functions.*`, multi-tool indexing, `role: "tool"`), `max_completion_tokens` (default `4096`), and SSE `usage` reporting — drop-in compatible with **Zed**, **Open WebUI**, **Cline**, **Roo Code**, and **OpenCode**.
+- **IDE Acceleration Stack (`--profile ide`):** Combines `Q4_0` RAM KV cache (`--kv-offload ram`), `eval=2048`/`batch=512` prefill, 32-token `Context Checkpoints`, `/dev/shm/onion-gguf-kv` snapshot persistence (`>= 80 MB/s` probed), zero-VRAM **Prompt Lookup N-gram Speculative Decoding** (`--speculative-ngram --draft-max 5`), **Dynamic Hot-Expert VRAM Promotion** (`--dynamic-expert-cache`), FIFO `RequestScheduler` (`--max-concurrent`, `429`/`503`), and live cache control (`GET /v1/cache/stats`, `POST /v1/cache/clear`, `--clear-cache`).
 
 ## Dependencies & Quick Build
 
@@ -154,11 +155,17 @@ ctest --test-dir build-cpu --output-on-failure
   --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
 ```
 
-**OpenAI-Compatible HTTP/SSE Server:**
+**OpenAI-Compatible HTTP/SSE Server (IDE / Zed Preset Profile):**
 ```bash
-./build-cuda/onion-gguf-server -m Qwen3-30B-A3B-Q4_K_M.gguf \
-  --vram-budget 3200 --ram-budget auto --experts-preload auto --kv-offload auto --flash-attn \
-  --host 0.0.0.0 --port 8080 --cors-origin "*"
+# One-flag IDE preset (Q4_0 RAM KV, batch=512/eval=2048, checkpoints=32, /dev/shm KV persistence,
+# N-gram speculative decoding, dynamic expert cache, DeepSeek reasoning separation, port 8080)
+./build-cuda/onion-gguf-cli --profile ide -m Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
+  --vram-budget 3500 --port 8080 -v
+
+# Clear persisted KV snapshots from /dev/shm/onion-gguf-kv (standalone or on startup)
+./build-cuda/onion-gguf-cli --clear-cache-only
+curl -s http://127.0.0.1:8080/v1/cache/stats
+curl -s -X POST http://127.0.0.1:8080/v1/cache/clear
 ```
 
 ## Documentation

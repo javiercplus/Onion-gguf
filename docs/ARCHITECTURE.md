@@ -4,12 +4,13 @@
 
 ```mermaid
 flowchart TD
-    CLI["onion-gguf-cli / onion-gguf-server (src/cli_main.cpp)"] --> SRV["HttpServer (http_server.hpp)"]
+    CLI["onion-gguf-cli / onion-gguf-server (src/cli_main.cpp)"] --> SRV["HttpServer + RequestScheduler + /v1/cache/* (http_server.hpp)"]
     CLI --> PIPE["DoubleBufferedPipeline (pipeline.hpp)"]
-    CLI --> SPEC["SpeculativeDecoder (speculative.hpp)"]
+    CLI --> SPEC["SpeculativeDecoder + PromptNgramIndex (speculative.hpp)"]
     CLI --> TOK["GgufTokenizer, Sampler & ChatTemplate (tokenizer/sampler/chat_template.hpp)"]
     SRV --> PIPE
     SRV --> TOK
+    SRV --> SPEC
     SPEC --> PIPE
 
     PIPE --> PARSER["GgufIndex / MoeExpertTable (gguf_parser.hpp)"]
