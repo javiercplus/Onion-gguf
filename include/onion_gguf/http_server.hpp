@@ -110,6 +110,7 @@ struct ServerConfig {
     int draft_max = 5;                  // Max N-gram draft tokens per speculative pass
     ReasoningFormat reasoning_format = ReasoningFormat::DeepSeek;
     bool verbose = false;
+    bool log_tokens = false;
     ChatTemplateFamily chat_template = ChatTemplateFamily::Auto;
     int backlog = 64;
 };
@@ -140,6 +141,8 @@ public:
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
     [[nodiscard]] const ServerConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] size_t pinned_slot_token_count() const;
+    [[nodiscard]] bool pinned_slot_has_tools() const;
 
 private:
     void accept_loop(std::stop_token stoken);
@@ -152,8 +155,8 @@ private:
 
     void handle_health(int fd);
     void handle_models(int fd);
-    void handle_chat_completions(int fd, const HttpRequest& req);
-    void handle_completions(int fd, const HttpRequest& req);
+    void handle_chat_completions(int fd, const HttpRequest& req, uint64_t req_id);
+    void handle_completions(int fd, const HttpRequest& req, uint64_t req_id);
 
     size_t prepare_prefix_cache(const std::vector<int32_t>& prompt_ids);
     void save_active_prefix_slot();
@@ -217,8 +220,10 @@ private:
     std::atomic<uint64_t> next_req_id_{1};
     RequestScheduler scheduler_;
     std::mutex inference_mtx_;
+    mutable std::mutex log_mtx_;
     std::vector<int32_t> cached_prompt_tokens_;
     KvSnapshot pinned_slot_;              // Slot 0: auto-anchored IDE system+tools prefix (immune to LRU eviction)
+    bool pinned_has_tools_ = false;
     std::string active_kv_cache_dir_;
     double kv_cache_dir_mbps_ = 0.0;
     std::string kv_model_key_;

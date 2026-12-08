@@ -350,9 +350,131 @@ std::string json_stringify(const JsonValue& v) {
     return "null";
 }
 
+bool is_valid_json_number(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    size_t i = 0;
+    if (s[i] == '-') {
+        ++i;
+        if (i >= s.size()) return false;
+    }
+    if (s[i] == '0') {
+        ++i;
+        if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+            return false;
+        }
+    } else if (std::isdigit(static_cast<unsigned char>(s[i]))) {
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+    } else {
+        return false;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+        if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+    }
+    return i == s.size();
+}
+
+std::string_view strip_outer_newlines(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == '\n' || s.front() == '\r')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
+    return s;
+}
+
+std::string serialize_xml_param_value(std::string_view raw_val) {
+    const std::string_view val = strip_outer_newlines(raw_val);
+    const std::string trimmed = trim_ascii(val);
+    if (trimmed == "true" || trimmed == "false" || trimmed == "null") {
+        return trimmed;
+    }
+    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+        try {
+            const JsonValue parsed = JsonParser(trimmed).parse();
+            return json_stringify(parsed);
+        } catch (...) {
+        }
+    }
+    if (is_valid_json_number(trimmed)) {
+        return trimmed;
+    }
+    return "\"" + json_escape(val) + "\"";
+}
+
+bool try_parse_qwen_xml_tool_call(std::string_view trimmed, ToolCall& out) {
+    constexpr std::string_view kFnOpen = "<function=";
+    constexpr std::string_view kFnClose = "</function>";
+    constexpr std::string_view kParamOpen = "<parameter=";
+    constexpr std::string_view kParamClose = "</parameter>";
+
+    const size_t fn_pos = trimmed.find(kFnOpen);
+    if (fn_pos == std::string_view::npos) {
+        return false;
+    }
+    const size_t fn_name_start = fn_pos + kFnOpen.size();
+    const size_t fn_gt = trimmed.find('>', fn_name_start);
+    if (fn_gt == std::string_view::npos) {
+        return false;
+    }
+    const std::string func_name = trim_ascii(trimmed.substr(fn_name_start, fn_gt - fn_name_start));
+    if (func_name.empty()) {
+        return false;
+    }
+
+    size_t body_end = trimmed.find(kFnClose, fn_gt + 1);
+    if (body_end == std::string_view::npos) {
+        body_end = trimmed.size();
+    }
+    const std::string_view body = trimmed.substr(fn_gt + 1, body_end - (fn_gt + 1));
+
+    std::string args_json = "{";
+    bool first_param = true;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t p_pos = body.find(kParamOpen, pos);
+        if (p_pos == std::string_view::npos) {
+            break;
+        }
+        const size_t p_name_start = p_pos + kParamOpen.size();
+        const size_t p_gt = body.find('>', p_name_start);
+        if (p_gt == std::string_view::npos) {
+            break;
+        }
+        const std::string key = trim_ascii(body.substr(p_name_start, p_gt - p_name_start));
+        const size_t val_start = p_gt + 1;
+        const size_t p_end = body.find(kParamClose, val_start);
+        if (p_end == std::string_view::npos) {
+            break;
+        }
+        const std::string_view raw_val = body.substr(val_start, p_end - val_start);
+        if (!key.empty()) {
+            if (!first_param) args_json += ",";
+            first_param = false;
+            args_json += "\"" + json_escape(key) + "\":" + serialize_xml_param_value(raw_val);
+        }
+        pos = p_end + kParamClose.size();
+    }
+    args_json += "}";
+
+    out.id = next_tool_call_id();
+    out.name = func_name;
+    out.arguments = std::move(args_json);
+    return true;
+}
+
 bool try_parse_tool_call(std::string_view inner, ToolCall& out) {
     const std::string trimmed = trim_ascii(inner);
     if (trimmed.empty()) return false;
+    if (trimmed.find("<function=") != std::string::npos) {
+        if (try_parse_qwen_xml_tool_call(trimmed, out)) {
+            return true;
+        }
+    }
     try {
         const JsonValue val = JsonParser(trimmed).parse();
         if (!val.is_object()) return false;
@@ -416,12 +538,42 @@ std::string decode_chat_piece(const GgufTokenizer& tok, int32_t id) {
     // Preserve structural reasoning & tool-call markers even when GGUF marks them special tokens.
     if (raw == "<think>" || raw == "</think>" ||
         raw == "<tool_call>" || raw == "</tool_call>" ||
+        raw == "<function=" || raw == "</function>" ||
+        raw == "<parameter=" || raw == "</parameter>" ||
         raw == "<|channel|>" || raw == "<|message|>" ||
         raw == "<|end|>" || raw == "<|start|>" ||
         raw == "analysis" || raw == "final") {
         return raw;
     }
     return tok.decode_token(id, /*skip_special=*/true);
+}
+
+std::string make_user_preview(std::string_view text, size_t max_chars = 80) {
+    std::string out;
+    out.reserve(std::min(text.size(), max_chars));
+    bool last_ws = false;
+    for (unsigned char c : text) {
+        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (!out.empty() && !last_ws) {
+                out.push_back(' ');
+                last_ws = true;
+            }
+        } else if (c >= 0x20) {
+            out.push_back(static_cast<char>(c));
+            last_ws = false;
+        }
+        if (out.size() >= max_chars) {
+            break;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    if (text.size() > max_chars && out.size() >= 3) {
+        out.resize(max_chars - 3);
+        out += "...";
+    }
+    return out;
 }
 
 size_t find_balanced_json_end(std::string_view s) noexcept {
@@ -1149,14 +1301,26 @@ void HttpServer::start() {
                 active_kv_cache_dir_ = candidate_dir;
                 kv_cache_dir_mbps_ = mbps;
                 KvSnapshot loaded;
-                if (load_kv_snapshot_file(active_kv_cache_dir_, kv_model_key_, loaded)) {
+                if (load_kv_snapshot_file(active_kv_cache_dir_, kv_model_key_ + ":tools", loaded)) {
                     pinned_slot_ = std::move(loaded);
+                    pinned_has_tools_ = true;
                     if (cfg_.verbose) {
+                        std::lock_guard<std::mutex> lck(log_mtx_);
+                        std::cerr << "[KV Cache Dir] restored Pinned Slot #0 (tools, " << pinned_slot_.tokens.size()
+                                  << " tokens) from " << active_kv_cache_dir_
+                                  << " (" << std::fixed << std::setprecision(1) << mbps << " MB/s)\n" << std::flush;
+                    }
+                } else if (load_kv_snapshot_file(active_kv_cache_dir_, kv_model_key_, loaded)) {
+                    pinned_slot_ = std::move(loaded);
+                    pinned_has_tools_ = false;
+                    if (cfg_.verbose) {
+                        std::lock_guard<std::mutex> lck(log_mtx_);
                         std::cerr << "[KV Cache Dir] restored Pinned Slot #0 (" << pinned_slot_.tokens.size()
                                   << " tokens) from " << active_kv_cache_dir_
                                   << " (" << std::fixed << std::setprecision(1) << mbps << " MB/s)\n" << std::flush;
                     }
                 } else if (cfg_.verbose) {
+                    std::lock_guard<std::mutex> lck(log_mtx_);
                     std::cerr << "[KV Cache Dir] enabled: " << active_kv_cache_dir_
                               << " (" << std::fixed << std::setprecision(1) << mbps << " MB/s)\n" << std::flush;
                 }
@@ -1243,22 +1407,29 @@ void HttpServer::worker_loop(std::stop_token stoken) {
                 const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - item.enqueued_at).count();
                 if (static_cast<size_t>(std::max<int64_t>(0, waited_ms)) > cfg_.queue_timeout_ms) {
+                    {
+                        std::lock_guard<std::mutex> lck(log_mtx_);
+                        std::cerr << "[HTTP] id=" << item.req_id << " " << item.req.method << " " << item.req.path
+                                  << " | status=503 (queue timeout " << waited_ms << " ms)\n" << std::flush;
+                    }
                     send_error_with_type(item.client_fd.get(), 503, "Service Unavailable",
                                          "Request timed out waiting in queue", "timeout_error");
                     continue;
                 }
             }
             if (is_client_disconnected(item.client_fd.get())) {
-                if (cfg_.verbose) {
-                    std::cerr << "[Queue] dropped id=" << item.req_id << " (client disconnected while queued)\n" << std::flush;
+                {
+                    std::lock_guard<std::mutex> lck(log_mtx_);
+                    std::cerr << "[HTTP] id=" << item.req_id << " " << item.req.method << " " << item.req.path
+                              << " | status=aborted (client disconnected while queued)\n" << std::flush;
                 }
                 continue;
             }
 
             if (item.req.path == "/v1/chat/completions") {
-                handle_chat_completions(item.client_fd.get(), item.req);
+                handle_chat_completions(item.client_fd.get(), item.req, item.req_id);
             } else if (item.req.path == "/v1/completions") {
-                handle_completions(item.client_fd.get(), item.req);
+                handle_completions(item.client_fd.get(), item.req, item.req_id);
             }
         }
 
@@ -1449,12 +1620,16 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
     } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
         const uint64_t rid = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         const int raw_fd = client_fd.get();
+        const std::string req_method = req.method;
+        const std::string req_path = req.path;
         QueuedRequest item{std::move(client_fd), std::move(req), rid, std::chrono::steady_clock::now()};
         size_t active_now = 0;
         size_t queued_now = 0;
         if (!scheduler_.try_enqueue(std::move(item), active_now, queued_now)) {
-            if (cfg_.verbose) {
-                std::cerr << "[Queue] rejected id=" << rid << " (429 queue full: active=" << active_now
+            {
+                std::lock_guard<std::mutex> lck(log_mtx_);
+                std::cerr << "[HTTP] id=" << rid << " " << req_method << " " << req_path
+                          << " | status=429 (queue full: active=" << active_now
                           << "/" << scheduler_.max_concurrent() << ", queued=" << queued_now
                           << "/" << scheduler_.max_queue_size() << ")\n" << std::flush;
             }
@@ -1462,6 +1637,7 @@ void HttpServer::handle_connection(UniqueFd client_fd) {
             return;
         }
         if (cfg_.verbose) {
+            std::lock_guard<std::mutex> lck(log_mtx_);
             std::cerr << "[Queue] enqueued id=" << rid
                       << " | active=" << active_now << "/" << scheduler_.max_concurrent()
                       << " | queued=" << queued_now << "/" << scheduler_.max_queue_size() << "\n"
@@ -1493,6 +1669,14 @@ void HttpServer::handle_models(int fd) {
         json_escape(cfg_.model_id) +
         "\",\"object\":\"model\",\"owned_by\":\"onion-gguf\"}]}";
     send_json_response(fd, 200, "OK", json);
+}
+
+size_t HttpServer::pinned_slot_token_count() const {
+    return pinned_slot_.tokens.size();
+}
+
+bool HttpServer::pinned_slot_has_tools() const {
+    return pinned_has_tools_;
 }
 
 void HttpServer::record_context_checkpoint(size_t pos) {
@@ -1693,7 +1877,7 @@ size_t HttpServer::prepare_prefix_cache(const std::vector<int32_t>& prompt_ids) 
     return active_lcp;
 }
 
-void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
+void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_t req_id) {
     JsonValue root;
     try {
         root = JsonParser(req.body).parse();
@@ -1951,29 +2135,49 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     std::cout << "Prefix Cache: reused " << cached_prefix << "/" << prompt_ids.size()
               << " prompt tokens (prefilled " << eval_tokens << " tokens)\n" << std::flush;
 
-    // Determine whether we should anchor pinned_slot_ (Slot 0) when crossing static_prefix_len
+    // Determine whether we should anchor pinned_slot_ (Slot 0) when crossing static_prefix_len.
+    // Prioritize tool-bearing prompts (Zed agent main loop) and never overwrite a tool-bearing
+    // Pinned Slot #0 with auxiliary tool-less requests (title generation / simple chat).
     size_t pin_target_pos = 0;
     if (cfg_.prefix_cache && static_prefix_len >= 16 && cached_prefix < static_prefix_len) {
         const bool already_pinned =
             pinned_slot_.tokens.size() == static_prefix_len &&
+            pinned_has_tools_ == tools_active &&
             std::equal(pinned_slot_.tokens.begin(), pinned_slot_.tokens.end(), prompt_ids.begin());
         if (!already_pinned) {
-            pin_target_pos = static_prefix_len;
+            bool should_pin = false;
+            if (pinned_slot_.tokens.empty()) {
+                should_pin = true;
+            } else if (!pinned_has_tools_) {
+                should_pin = tools_active ||
+                             (static_prefix_len >= 2048 && pinned_slot_.tokens.size() < 2048);
+            } else {
+                should_pin = tools_active;
+            }
+            if (should_pin) {
+                pin_target_pos = static_prefix_len;
+            }
         }
     }
 
-    const auto req_t0 = std::chrono::steady_clock::now();
-    if (cfg_.verbose) {
-        std::cerr << "[Request] POST /v1/chat/completions | stream=" << (stream ? "true" : "false")
-                  << " | max_tokens=" << max_tokens
-                  << " | prompt_tokens=" << prompt_ids.size()
-                  << " | cached_tokens=" << cached_prefix
-                  << " | tools=[";
-        for (size_t ti = 0; ti < allowed_tool_names.size(); ++ti) {
-            if (ti > 0) std::cerr << ", ";
-            std::cerr << allowed_tool_names[ti];
+    std::string last_user_msg;
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (it->role == "user" && !it->content.empty()) {
+            last_user_msg = it->content;
+            break;
         }
-        std::cerr << "]\n" << std::flush;
+    }
+    const std::string user_preview = make_user_preview(last_user_msg, 80);
+
+    const auto req_t0 = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[HTTP] id=" << req_id << " " << req.method << " " << req.path
+                  << " | stream=" << (stream ? "true" : "false")
+                  << " | prompt_tokens=" << prompt_ids.size()
+                  << " | cached=" << cached_prefix
+                  << " | tools=" << tools.size()
+                  << " | user_preview=\"" << user_preview << "\"\n" << std::flush;
     }
 
     auto emit_sse_chunk = [&](std::string_view delta_json, const char* finish_reason) -> bool {
@@ -2053,11 +2257,15 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             prefilled_so_far += chunk;
             if (pin_target_pos > 0 && i == pin_target_pos) {
                 pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                pinned_has_tools_ = tools_active;
                 if (!active_kv_cache_dir_.empty()) {
-                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
+                    const std::string& persist_key = tools_active ? (kv_model_key_ + ":tools") : kv_model_key_;
+                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, persist_key);
                 }
                 if (cfg_.verbose) {
-                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
+                    std::lock_guard<std::mutex> lck(log_mtx_);
+                    std::cerr << "[Pinned Slot #0] anchored "
+                              << (tools_active ? "system+tools" : "system") << " prefix ("
                               << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
                               << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
                               << " MiB)\n" << std::flush;
@@ -2095,11 +2303,15 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             ++prefilled_so_far;
             if (pin_target_pos > 0 && (i + 1) == pin_target_pos) {
                 pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
+                pinned_has_tools_ = tools_active;
                 if (!active_kv_cache_dir_.empty()) {
-                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
+                    const std::string& persist_key = tools_active ? (kv_model_key_ + ":tools") : kv_model_key_;
+                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, persist_key);
                 }
                 if (cfg_.verbose) {
-                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
+                    std::lock_guard<std::mutex> lck(log_mtx_);
+                    std::cerr << "[Pinned Slot #0] anchored "
+                              << (tools_active ? "system+tools" : "system") << " prefix ("
                               << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
                               << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
                               << " MiB)\n" << std::flush;
@@ -2138,7 +2350,52 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     AssistantStreamParser stream_parser(allowed_tool_names, cfg_.verbose, cfg_.reasoning_format);
     const auto decode_t0 = std::chrono::steady_clock::now();
 
+    enum class LogState { None, Think, Out };
+    LogState log_state = LogState::None;
+    auto close_log_line = [&]() {
+        if (log_state == LogState::Think) {
+            std::cerr << "\033[0m\n" << std::flush;
+        } else if (log_state == LogState::Out) {
+            std::cerr << "\n" << std::flush;
+        }
+        log_state = LogState::None;
+    };
+
+    auto log_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) {
+        if (!cfg_.log_tokens || evs.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        for (const auto& ev : evs) {
+            switch (ev.kind) {
+                case StreamDeltaEvent::Kind::ReasoningContent:
+                    if (log_state != LogState::Think) {
+                        close_log_line();
+                        std::cerr << "\033[90m[AI Think id=" << req_id << "] ";
+                        log_state = LogState::Think;
+                    }
+                    std::cerr << ev.text << std::flush;
+                    break;
+                case StreamDeltaEvent::Kind::Content:
+                    if (log_state != LogState::Out) {
+                        close_log_line();
+                        std::cerr << "[AI Out id=" << req_id << "] ";
+                        log_state = LogState::Out;
+                    }
+                    std::cerr << ev.text << std::flush;
+                    break;
+                case StreamDeltaEvent::Kind::ToolCall:
+                    close_log_line();
+                    std::cerr << "\033[36m[AI Tool id=" << req_id << "] "
+                              << ev.tool_call.name << "(" << ev.tool_call.arguments << ")\033[0m\n"
+                              << std::flush;
+                    break;
+            }
+        }
+    };
+
     auto emit_stream_events = [&](const std::vector<StreamDeltaEvent>& evs) -> bool {
+        log_stream_events(evs);
         for (const auto& ev : evs) {
             std::string delta_json;
             switch (ev.kind) {
@@ -2196,10 +2453,14 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
             break;
         }
 
-        if (stream && !piece.empty()) {
-            client_alive = emit_stream_events(stream_parser.feed(piece));
-            if (!client_alive) {
-                break;
+        if (!piece.empty()) {
+            if (stream) {
+                client_alive = emit_stream_events(stream_parser.feed(piece));
+                if (!client_alive) {
+                    break;
+                }
+            } else if (cfg_.log_tokens) {
+                log_stream_events(stream_parser.feed(piece));
             }
         }
 
@@ -2254,12 +2515,18 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     }
 
     auto log_turn_done = [&]() {
+        if (cfg_.log_tokens) {
+            std::lock_guard<std::mutex> lck(log_mtx_);
+            close_log_line();
+        }
         if (!cfg_.verbose) return;
         const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_t0).count();
         const double dec_tps = (completion_tokens > 0 && dec_sec > 0.0)
                                    ? static_cast<double>(completion_tokens) / dec_sec
                                    : 0.0;
-        std::cerr << "[Done] prompt_tokens=" << prompt_ids.size()
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[Done] id=" << req_id
+                  << " | prompt_tokens=" << prompt_ids.size()
                   << " | cached_tokens=" << cached_prefix
                   << " | completion_tokens=" << completion_tokens
                   << " | TTFT=" << std::fixed << std::setprecision(1) << ttft_ms << " ms"
@@ -2285,6 +2552,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
         return;
     }
 
+    if (!stream && cfg_.log_tokens) {
+        log_stream_events(stream_parser.finish());
+    }
     AssistantStreamParser non_stream_parser(allowed_tool_names, cfg_.verbose, cfg_.reasoning_format);
     const ParsedAssistantOutput parsed = parse_assistant_output_impl(generated_text, non_stream_parser, cfg_.reasoning_format);
     if (!parsed.tool_calls.empty()) {
@@ -2321,7 +2591,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req) {
     send_json_response(fd, 200, "OK", json);
 }
 
-void HttpServer::handle_completions(int fd, const HttpRequest& req) {
+void HttpServer::handle_completions(int fd, const HttpRequest& req, uint64_t req_id) {
     JsonValue root;
     try {
         root = JsonParser(req.body).parse();
@@ -2416,11 +2686,14 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
     size_t pin_target_pos = 0;
 
     const auto req_t0 = std::chrono::steady_clock::now();
-    if (cfg_.verbose) {
-        std::cerr << "[Request] POST /v1/completions | stream=" << (stream ? "true" : "false")
-                  << " | max_tokens=" << max_tokens
+    {
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[HTTP] id=" << req_id << " " << req.method << " " << req.path
+                  << " | stream=" << (stream ? "true" : "false")
                   << " | prompt_tokens=" << prompt_ids.size()
-                  << " | cached_tokens=" << cached_prefix << "\n" << std::flush;
+                  << " | cached=" << cached_prefix
+                  << " | tools=0"
+                  << " | user_preview=\"" << make_user_preview(raw_prompt, 80) << "\"\n" << std::flush;
     }
 
     bool client_alive = true;
@@ -2481,19 +2754,6 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
             }
             i += chunk;
             prefilled_so_far += chunk;
-            if (pin_target_pos > 0 && i == pin_target_pos) {
-                pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
-                if (!active_kv_cache_dir_.empty()) {
-                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
-                }
-                if (cfg_.verbose) {
-                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
-                              << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
-                              << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
-                              << " MiB)\n" << std::flush;
-                }
-                pin_target_pos = 0;
-            }
             if (cfg_.kv_checkpoints > 0 &&
                 (context_checkpoints_.empty() || i >= context_checkpoints_.back().pos + cfg_.kv_checkpoints)) {
                 record_context_checkpoint(i);
@@ -2523,19 +2783,6 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
                 cached_prompt_tokens_.push_back(prompt_ids[i]);
             }
             ++prefilled_so_far;
-            if (pin_target_pos > 0 && (i + 1) == pin_target_pos) {
-                pinned_slot_ = pipeline_.export_kv_snapshot(pin_target_pos);
-                if (!active_kv_cache_dir_.empty()) {
-                    save_kv_snapshot_file(active_kv_cache_dir_, pinned_slot_, kv_model_key_);
-                }
-                if (cfg_.verbose) {
-                    std::cerr << "[Pinned Slot #0] anchored system+tools prefix ("
-                              << pin_target_pos << " tokens, " << std::fixed << std::setprecision(1)
-                              << (static_cast<double>(pinned_slot_.total_bytes()) / (1024.0 * 1024.0))
-                              << " MiB)\n" << std::flush;
-                }
-                pin_target_pos = 0;
-            }
             if (cfg_.kv_checkpoints > 0 && ((i + 1) % cfg_.kv_checkpoints == 0)) {
                 record_context_checkpoint(i + 1);
             }
@@ -2664,7 +2911,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req) {
         const double dec_tps = (completion_tokens > 0 && dec_sec > 0.0)
                                    ? static_cast<double>(completion_tokens) / dec_sec
                                    : 0.0;
-        std::cerr << "[Done] prompt_tokens=" << prompt_ids.size()
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[Done] id=" << req_id
+                  << " | prompt_tokens=" << prompt_ids.size()
                   << " | cached_tokens=" << cached_prefix
                   << " | completion_tokens=" << completion_tokens
                   << " | TTFT=" << std::fixed << std::setprecision(1) << ttft_ms << " ms"

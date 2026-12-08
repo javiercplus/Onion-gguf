@@ -200,6 +200,8 @@ void print_usage(const char* argv0) {
               << "  --prefill-batch-size <N> Physical prefill batch size (default: 512)\n"
               << "  --eval-batch-size <N>    Logical evaluation batch size (default: 2048)\n"
               << "  -v, --verbose            Print real-time request, prefill, parser state, and turn metrics to stderr\n"
+              << "  --log-tokens             Stream live AI thinking/content/tool_calls to stderr (default: ON with -v)\n"
+              << "  --no-log-tokens          Disable live AI token streaming on stderr even when -v is set\n"
               << "  -n, --n-predict <N>      Max tokens to generate (default: 64)\n"
               << "  --temp <float>           Sampling temperature (default: 0.7)\n"
               << "  --top-k <int>            Top-k sampling (default: 40)\n"
@@ -234,6 +236,8 @@ int main(int argc, char** argv) {
         std::string prompt = "Hello onion-gguf";
         int n_predict = 64;
         bool serve_mode = false;
+        bool log_tokens_explicit = false;
+        bool log_tokens_val = false;
         if (argc > 0 && argv[0] != nullptr) {
             const std::string prog = std::filesystem::path(argv[0]).filename().string();
             if (prog == "onion-gguf-server") {
@@ -429,6 +433,12 @@ int main(int argc, char** argv) {
             } else if (arg == "-v" || arg == "--verbose") {
                 cfg.verbose = true;
                 srv_cfg.verbose = true;
+            } else if (arg == "--log-tokens") {
+                log_tokens_explicit = true;
+                log_tokens_val = true;
+            } else if (arg == "--no-log-tokens") {
+                log_tokens_explicit = true;
+                log_tokens_val = false;
             } else if (arg == "-n" || arg == "--n-predict") {
                 n_predict = std::stoi(next_arg("-n"));
             } else if (arg == "--temp") {
@@ -620,6 +630,7 @@ int main(int argc, char** argv) {
                   << "\n";
 
         if (serve_mode) {
+            srv_cfg.log_tokens = log_tokens_explicit ? log_tokens_val : srv_cfg.verbose;
             srv_cfg.model_id = std::filesystem::path(cfg.model_path).filename().string();
             g_shutdown_requested.store(false, std::memory_order_release);
             std::signal(SIGINT, handle_signal);
@@ -638,6 +649,7 @@ int main(int argc, char** argv) {
                       << ", spec_ngram=" << (srv_cfg.speculative_ngram ? ("ON(max=" + std::to_string(srv_cfg.draft_max) + ")") : "OFF")
                       << ", dyn_experts=" << (cfg.dynamic_expert_cache ? "ON" : "OFF")
                       << ", reasoning=" << (srv_cfg.reasoning_format == onion_gguf::ReasoningFormat::DeepSeek ? "deepseek" : "none")
+                      << ", log_tokens=" << (srv_cfg.log_tokens ? "ON" : "OFF")
                       << ")\n"
                       << "Endpoints  : GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
                       << "Press Ctrl+C (SIGINT/SIGTERM) to stop.\n"

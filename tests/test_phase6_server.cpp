@@ -166,6 +166,7 @@ void test_endpoints_and_streaming(const std::string& model_path) {
     onion_gguf::ServerConfig scfg;
     scfg.host = "127.0.0.1";
     scfg.port = 0;
+    scfg.kv_cache_dir = "none";
     scfg.model_id = "test-qwen2.gguf";
     scfg.api_key = "secret123";
 
@@ -268,6 +269,7 @@ void test_server_leak_audit(const std::string& model_path) {
     onion_gguf::GgufTokenizer tokenizer;
     onion_gguf::ServerConfig scfg;
     scfg.port = 0;
+    scfg.kv_cache_dir = "none";
     auto run_cycle = [&](int n_iters) {
         onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
         server.start();
@@ -335,6 +337,7 @@ void test_cors_preflight_and_headers(const std::string& model_path) {
 
     onion_gguf::ServerConfig scfg;
     scfg.port = 0;
+    scfg.kv_cache_dir = "none";
     scfg.api_key = "secret-key";
     scfg.cors_origin = "http://localhost:5173";
 
@@ -519,6 +522,7 @@ void test_reasoning_and_tool_calling(const std::string& model_path) {
         onion_gguf::GgufTokenizer tokenizer;
         onion_gguf::ServerConfig scfg;
         scfg.port = 0;
+    scfg.kv_cache_dir = "none";
 
         onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
         server.start();
@@ -732,6 +736,7 @@ void test_multiturn_prefix_cache_and_zero_delay_stream(const std::string& model_
         onion_gguf::GgufTokenizer tokenizer;
         onion_gguf::ServerConfig scfg;
         scfg.port = 0;
+    scfg.kv_cache_dir = "none";
         scfg.prefix_cache = true;
         onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
         server.start();
@@ -759,6 +764,7 @@ void test_multiturn_prefix_cache_and_zero_delay_stream(const std::string& model_
         onion_gguf::GgufTokenizer tokenizer;
         onion_gguf::ServerConfig scfg;
         scfg.port = 0;
+    scfg.kv_cache_dir = "none";
         scfg.prefix_cache = false;
         onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
         server.start();
@@ -810,6 +816,7 @@ void test_request_scheduler_and_concurrency(const std::string& path) {
     {
         onion_gguf::ServerConfig scfg;
         scfg.port = 0;
+    scfg.kv_cache_dir = "none";
         scfg.max_concurrent = 2;
         scfg.max_queue_size = 4;
         scfg.unified_kv = true;
@@ -851,6 +858,7 @@ void test_request_scheduler_and_concurrency(const std::string& path) {
     {
         onion_gguf::ServerConfig scfg;
         scfg.port = 0;
+    scfg.kv_cache_dir = "none";
         scfg.max_concurrent = 1;
         scfg.max_queue_size = 0;
         onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
@@ -868,6 +876,7 @@ void test_request_scheduler_and_concurrency(const std::string& path) {
     {
         onion_gguf::ServerConfig scfg;
         scfg.port = 0;
+    scfg.kv_cache_dir = "none";
         scfg.max_concurrent = 2;
         scfg.max_queue_size = 4;
         onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
@@ -970,6 +979,131 @@ void test_reasoning_format_and_harmony_streaming() {
     std::cout << "[PASS] Test 7: ReasoningFormat::DeepSeek vs None, split <think> tags, and Harmony channels verified.\n";
 }
 
+void test_qwen_xml_tool_calls_and_pinned_tools_priority(const std::string& path) {
+    // 1. Qwen XML <tool_call><function=...><parameter=...>...</parameter></function></tool_call> (split chunks)
+    {
+        onion_gguf::AssistantStreamParser parser(
+            std::vector<std::string>{"list_directory", "read_file"},
+            /*verbose=*/false,
+            onion_gguf::ReasoningFormat::DeepSeek);
+        const std::vector<std::string> chunks = {
+            "<think>I should list ", "testai</think>\n",
+            "<tool_", "call>\n<func", "tion=list_directory>\n",
+            "<parameter=path>\n", "testai\n</param", "eter>\n",
+            "<parameter=max_depth>\n3\n</parameter>\n",
+            "<parameter=recursive>\ntrue\n</parameter>\n",
+            "<parameter=filter>\n{\"ext\":\"cpp\"}\n</parameter>\n",
+            "</func", "tion>\n</tool_call>"
+        };
+
+        std::string reasoning;
+        std::string content;
+        std::vector<onion_gguf::ToolCall> tools;
+        for (const auto& c : chunks) {
+            for (const auto& ev : parser.feed(c)) {
+                if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) reasoning += ev.text;
+                else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) content += ev.text;
+                else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) tools.push_back(ev.tool_call);
+            }
+        }
+        for (const auto& ev : parser.finish()) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ReasoningContent) reasoning += ev.text;
+            else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) content += ev.text;
+            else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) tools.push_back(ev.tool_call);
+        }
+
+        CHECK(reasoning == "I should list testai");
+        CHECK(content.empty());
+        CHECK(parser.has_tool_calls());
+        CHECK(tools.size() == 1);
+        CHECK(tools[0].name == "list_directory");
+        CHECK(tools[0].arguments.find("\"path\":\"testai\"") != std::string::npos);
+        CHECK(tools[0].arguments.find("\"max_depth\":3") != std::string::npos);
+        CHECK(tools[0].arguments.find("\"recursive\":true") != std::string::npos);
+        CHECK(tools[0].arguments.find("\"filter\":{\"ext\":\"cpp\"}") != std::string::npos);
+    }
+
+    // 2. Non-streaming parse_assistant_output with Qwen XML and JSON <tool_call>
+    {
+        const std::string xml_raw =
+            "<think>plan</think>\n<tool_call>\n<function=list_directory>\n"
+            "<parameter=path>\ntestai\n</parameter>\n</function>\n</tool_call>";
+        const auto parsed = onion_gguf::parse_assistant_output(
+            xml_raw, std::vector<std::string>{"list_directory"});
+        CHECK(parsed.has_reasoning);
+        CHECK(parsed.reasoning_content == "plan");
+        CHECK(parsed.content.empty());
+        CHECK(parsed.tool_calls.size() == 1);
+        CHECK(parsed.tool_calls[0].name == "list_directory");
+        CHECK(parsed.tool_calls[0].arguments == "{\"path\":\"testai\"}");
+    }
+
+    // 3. Pinned Slot #0 tool-priority promotion & protection against tools=[] overwrite
+    {
+        onion_gguf::PipelineConfig pcfg;
+        pcfg.model_path = path;
+        pcfg.ctx_size = 2048;
+        pcfg.use_gpu = true;
+        onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+        onion_gguf::GgufTokenizer tokenizer;
+
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+    scfg.kv_cache_dir = "none";
+        scfg.prefix_cache = true;
+        scfg.kv_cache_dir = "none";
+        scfg.log_tokens = false;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        auto post_req = [&](const std::string& body) {
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            return http_exchange(port, req);
+        };
+
+        // Request A: auxiliary request without tools (system >= 16 bytes -> anchors without tools)
+        const std::string req_no_tools =
+            "{\"max_tokens\":2,\"temperature\":0,\"messages\":["
+            "{\"role\":\"system\",\"content\":\"Generate a short conversation title.\"},"
+            "{\"role\":\"user\",\"content\":\"Hello\"}]}";
+        CHECK(post_req(req_no_tools).find("200 OK") != std::string::npos);
+        const size_t len_no_tools = server.pinned_slot_token_count();
+        CHECK(len_no_tools >= 16);
+        CHECK(!server.pinned_slot_has_tools());
+
+        // Request B: IDE agent request WITH tools -> must promote Pinned Slot #0
+        const std::string req_with_tools =
+            "{\"max_tokens\":2,\"temperature\":0,\"tools\":[{"
+            "\"type\":\"function\",\"function\":{\"name\":\"list_directory\","
+            "\"description\":\"List directory entries\",\"parameters\":{\"type\":\"object\"}}}],"
+            "\"messages\":["
+            "{\"role\":\"system\",\"content\":\"You are a coding agent inside Zed.\"},"
+            "{\"role\":\"user\",\"content\":\"List files\"}]}";
+        CHECK(post_req(req_with_tools).find("200 OK") != std::string::npos);
+        const size_t len_with_tools = server.pinned_slot_token_count();
+        CHECK(server.pinned_slot_has_tools());
+        CHECK(len_with_tools > len_no_tools);
+
+        // Request C: another auxiliary request without tools -> must NOT overwrite Pinned Slot #0
+        const std::string req_aux_again =
+            "{\"max_tokens\":2,\"temperature\":0,\"messages\":["
+            "{\"role\":\"system\",\"content\":\"Summarize this git diff concisely.\"},"
+            "{\"role\":\"user\",\"content\":\"Diff\"}]}";
+        CHECK(post_req(req_aux_again).find("200 OK") != std::string::npos);
+        CHECK(server.pinned_slot_has_tools());
+        CHECK(server.pinned_slot_token_count() == len_with_tools);
+
+        server.stop();
+    }
+
+    std::cout << "[PASS] Test 8: Qwen XML <tool_call> parser + Pinned Slot #0 tool priority verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -983,6 +1117,7 @@ int main() {
     test_multiturn_prefix_cache_and_zero_delay_stream(tmp_path);
     test_request_scheduler_and_concurrency(tmp_path);
     test_reasoning_format_and_harmony_streaming();
+    test_qwen_xml_tool_calls_and_pinned_tools_priority(tmp_path);
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

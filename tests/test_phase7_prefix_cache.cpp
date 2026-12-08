@@ -489,6 +489,14 @@ void test_kv_snapshot_persistence_and_probe(const std::string& path) {
         }
     }
 
+    // 5. Verify ":tools" keyed snapshot coexists cleanly without clobbering base key
+    onion_gguf::KvSnapshot tools_snap = snap_out;
+    tools_snap.tokens.push_back(99);
+    CHECK(onion_gguf::save_kv_snapshot_file(kv_dir, tools_snap, model_key + ":tools"));
+    onion_gguf::KvSnapshot tools_loaded;
+    CHECK(onion_gguf::load_kv_snapshot_file(kv_dir, model_key + ":tools", tools_loaded));
+    CHECK(tools_loaded.tokens.size() == prefix.size() + 1);
+
     const size_t fds_after = count_open_fds();
     CHECK(fds_after == fds_before);
     std::cout << "[PASS] Test 7: Persistent KV snapshot save/load (probe=" << std::fixed << std::setprecision(1)
