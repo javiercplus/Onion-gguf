@@ -85,4 +85,42 @@ struct ChatMessage {
     std::string_view tool_choice = "auto",
     bool add_generation_prompt = true);
 
+struct JinjaRenderOptions {
+    std::string bos_token;
+    std::string eos_token;
+    bool add_generation_prompt = true;
+};
+
+/**
+ * Lightweight C++20 Jinja2 renderer for GGUF `tokenizer.chat_template` and external
+ * `.jinja` files. Returns `true` on success and writes the rendered prompt to `out_prompt`.
+ * Returns `false` (with reason in `out_error` if non-null) on unsupported Jinja constructs
+ * so callers can cleanly fall back to the native family formatter.
+ */
+[[nodiscard]] bool render_jinja_chat_template(
+    std::string_view tmpl,
+    const std::vector<ChatMessage>& messages,
+    const std::vector<ToolFunctionDef>& tools,
+    std::string_view tool_choice,
+    const JinjaRenderOptions& opts,
+    std::string& out_prompt,
+    std::string* out_error = nullptr);
+
+/**
+ * 3-tier chat template resolution:
+ *   Tier 1: `custom_template` (--chat-template-file) or `explicit_family` (!= Auto)
+ *   Tier 2: `gguf_template` (embedded `tokenizer.chat_template` in GGUF) via Jinja2
+ *   Tier 3: Native family fallback (`detect_chat_template(gguf_template, arch)`)
+ */
+[[nodiscard]] std::string resolve_and_format_chat_messages(
+    ChatTemplateFamily explicit_family,
+    std::string_view custom_template,
+    std::string_view gguf_template,
+    std::string_view arch,
+    const std::vector<ChatMessage>& messages,
+    const std::vector<ToolFunctionDef>& tools,
+    std::string_view tool_choice,
+    const JinjaRenderOptions& opts,
+    std::string* out_fallback_warning = nullptr);
+
 }  // namespace onion_gguf

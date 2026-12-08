@@ -1407,6 +1407,69 @@ void test_custom_chat_template_file() {
     std::cout << "[PASS] Test 13: External --chat-template-file loading & rendering verified.\n";
 }
 
+void test_three_tier_chat_template_and_all_families() {
+    std::vector<onion_gguf::ToolFunctionDef> tools = {
+        {"web_search", "Search DuckDuckGo", R"({"type":"object","properties":{"q":{"type":"string"}}})"}
+    };
+    std::vector<onion_gguf::ChatMessage> msgs;
+    msgs.emplace_back("user", "Find C++20 news");
+    onion_gguf::ChatMessage asst("assistant", "");
+    asst.tool_calls.push_back({"call_1", "web_search", R"({"q":"C++20"})"});
+    msgs.push_back(std::move(asst));
+    onion_gguf::ChatMessage tool_msg("tool", R"({"ok":true})");
+    tool_msg.name = "web_search";
+    msgs.push_back(std::move(tool_msg));
+
+    const std::string gguf_jinja =
+        "{% if tools %}<GGUF_TOOLS>{% for t in tools %}{{ t.function.name }}{% endfor %}</GGUF_TOOLS>\n{% endif %}"
+        "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}"
+        "{% if add_generation_prompt %}<GEN>{% endif %}";
+
+    onion_gguf::JinjaRenderOptions opts;
+    opts.add_generation_prompt = true;
+
+    // Tier 2: Auto uses embedded GGUF tokenizer.chat_template first
+    std::string warn;
+    const std::string t2 = onion_gguf::resolve_and_format_chat_messages(
+        onion_gguf::ChatTemplateFamily::Auto, "", gguf_jinja, "qwen2",
+        msgs, tools, "auto", opts, &warn);
+    CHECK(warn.empty());
+    CHECK(t2.find("<GGUF_TOOLS>web_search</GGUF_TOOLS>") != std::string::npos);
+    CHECK(t2.find("<tool>{\"ok\":true}</tool><GEN>") != std::string::npos);
+
+    // Tier 1: custom_template overrides embedded GGUF tokenizer.chat_template
+    const std::string custom = "CUSTOM:{% for m in messages %}[{{ m.role }}={{ m.content }}]{% endfor %}";
+    const std::string t1 = onion_gguf::resolve_and_format_chat_messages(
+        onion_gguf::ChatTemplateFamily::Auto, custom, gguf_jinja, "qwen2",
+        msgs, tools, "auto", opts, &warn);
+    CHECK(t1.find("CUSTOM:[user=Find C++20 news]") != std::string::npos);
+    CHECK(t1.find("<GGUF_TOOLS>") == std::string::npos);
+
+    // Tier 3: All 7 family fallbacks inject tools & format role: "tool"
+    const std::string p_chatml = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::ChatML, msgs, tools, "auto", true);
+    CHECK(p_chatml.find("# Tools") != std::string::npos && p_chatml.find("<tool_response>") != std::string::npos);
+
+    const std::string p_llama3 = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Llama3, msgs, tools, "auto", true);
+    CHECK(p_llama3.find("<function=web_search>") != std::string::npos && p_llama3.find("<|start_header_id|>ipython<|end_header_id|>") != std::string::npos);
+
+    const std::string p_mistral = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Mistral, msgs, tools, "auto", true);
+    CHECK(p_mistral.find("[AVAILABLE_TOOLS]") != std::string::npos && p_mistral.find("[TOOL_CALLS]") != std::string::npos && p_mistral.find("[TOOL_RESULTS]") != std::string::npos);
+
+    const std::string p_deepseek = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::DeepSeek, msgs, tools, "auto", true);
+    CHECK(p_deepseek.find("<tools>") != std::string::npos && p_deepseek.find("<tool_response>") != std::string::npos);
+
+    const std::string p_harmony = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Harmony, msgs, tools, "auto", true);
+    CHECK(p_harmony.find("<|start|>developer<|message|>") != std::string::npos && p_harmony.find("commentary to=functions.web_search") != std::string::npos && p_harmony.find("functions.web_search to=assistant") != std::string::npos);
+
+    const std::string p_granite = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Granite, msgs, tools, "auto", true);
+    CHECK(p_granite.find("<|start_of_role|>available_tools<|end_of_role|>") != std::string::npos && p_granite.find("<|tool_call|>") != std::string::npos && p_granite.find("<|start_of_role|>tool_response<|end_of_role|>") != std::string::npos);
+
+    const std::string p_ling = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Ling, msgs, tools, "auto", true);
+    CHECK(p_ling.find("<tools>") != std::string::npos && p_ling.find("<tool_response>") != std::string::npos);
+
+    std::cout << "[PASS] Test 14: 3-tier resolution (custom -> GGUF Jinja2 -> 7-family fallbacks) verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1426,6 +1489,7 @@ int main() {
     test_per_model_kv_cache_isolation();
     test_chatml_tools_schema_and_tool_response();
     test_custom_chat_template_file();
+    test_three_tier_chat_template_and_all_families();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";
