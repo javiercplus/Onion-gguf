@@ -83,11 +83,133 @@ std::string build_tools_system_block(const std::vector<ToolFunctionDef>& tools,
     return out;
 }
 
-std::string format_assistant_content(const ChatMessage& m) {
+// Extracts top-level JSON object key/value pairs for Qwen XML <parameter=k>v</parameter> serialization.
+// Returns false if `json` is not a valid flat/nested JSON object.
+bool try_split_json_object_params(std::string_view json,
+                                  std::vector<std::pair<std::string, std::string>>& out_params) {
+    out_params.clear();
+    size_t p = 0;
+    auto skip_ws = [&]() {
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+    };
+    auto parse_str = [&](std::string& out) -> bool {
+        if (p >= json.size() || json[p] != '"') return false;
+        ++p;
+        out.clear();
+        while (p < json.size()) {
+            const char c = json[p++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= json.size()) return false;
+                const char e = json[p++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    };
+
+    skip_ws();
+    if (p >= json.size() || json[p] != '{') return false;
+    ++p;
+    skip_ws();
+    if (p < json.size() && json[p] == '}') {
+        ++p;
+        skip_ws();
+        return p == json.size();
+    }
+    while (p < json.size()) {
+        skip_ws();
+        std::string key;
+        if (!parse_str(key)) return false;
+        skip_ws();
+        if (p >= json.size() || json[p] != ':') return false;
+        ++p;
+        skip_ws();
+        if (p >= json.size()) return false;
+        std::string val;
+        if (json[p] == '"') {
+            if (!parse_str(val)) return false;
+        } else {
+            const size_t val_start = p;
+            int depth = 0;
+            bool in_str = false;
+            bool esc = false;
+            while (p < json.size()) {
+                const char c = json[p];
+                if (esc) {
+                    esc = false;
+                } else if (in_str) {
+                    if (c == '\\') esc = true;
+                    else if (c == '"') in_str = false;
+                } else {
+                    if (c == '"') in_str = true;
+                    else if (c == '{' || c == '[') ++depth;
+                    else if (c == '}' || c == ']') {
+                        if (depth == 0) break;
+                        --depth;
+                    } else if (c == ',' && depth == 0) {
+                        break;
+                    }
+                }
+                ++p;
+            }
+            val = std::string(json.substr(val_start, p - val_start));
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+                val.pop_back();
+            }
+            if (val.empty()) return false;
+        }
+        out_params.emplace_back(std::move(key), std::move(val));
+        skip_ws();
+        if (p < json.size() && json[p] == ',') {
+            ++p;
+            continue;
+        }
+        if (p < json.size() && json[p] == '}') {
+            ++p;
+            skip_ws();
+            return p == json.size();
+        }
+        return false;
+    }
+    return false;
+}
+
+std::string format_assistant_content(const ChatMessage& m, bool qwen_xml = false) {
     std::string out = m.content;
     for (const auto& tc : m.tool_calls) {
         if (!out.empty()) {
             out += "\n";
+        }
+        if (qwen_xml) {
+            std::vector<std::pair<std::string, std::string>> params;
+            const std::string_view args_sv = tc.arguments.empty() ? std::string_view("{}") : std::string_view(tc.arguments);
+            if (try_split_json_object_params(args_sv, params)) {
+                out += "<tool_call>\n<function=";
+                out += tc.name;
+                out += ">\n";
+                for (const auto& [k, v] : params) {
+                    out += "<parameter=";
+                    out += k;
+                    out += ">\n";
+                    out += v;
+                    out += "\n</parameter>\n";
+                }
+                out += "</function>\n</tool_call>";
+                continue;
+            }
         }
         out += "<tool_call>\n{\"name\":\"";
         out += json_escape_str(tc.name);
@@ -241,7 +363,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += "<|im_end|>\n";
                 } else if (m.role == "assistant") {
                     out += "<|im_start|>assistant\n";
-                    out += format_assistant_content(m);
+                    out += format_assistant_content(m, /*qwen_xml=*/true);
                     out += "<|im_end|>\n";
                 } else {
                     out += "<|im_start|>";

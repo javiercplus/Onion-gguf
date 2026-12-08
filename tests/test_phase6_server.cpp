@@ -1104,6 +1104,122 @@ void test_qwen_xml_tool_calls_and_pinned_tools_priority(const std::string& path)
     std::cout << "[PASS] Test 8: Qwen XML <tool_call> parser + Pinned Slot #0 tool priority verified.\n";
 }
 
+void test_multiturn_tools_max_completion_and_sse_usage(const std::string& path) {
+    // 1. Multiple consecutive XML <tool_call> blocks in a single turn -> index 0, 1 with unique call IDs
+    {
+        onion_gguf::AssistantStreamParser parser(
+            std::vector<std::string>{"list_directory", "read_file"},
+            /*verbose=*/false,
+            onion_gguf::ReasoningFormat::DeepSeek);
+        const std::string raw =
+            "<think>check dir and file</think>\n"
+            "<tool_call>\n<function=list_directory>\n<parameter=path>\nsrc\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n</function>\n</tool_call>";
+        std::vector<onion_gguf::StreamDeltaEvent> all_evs;
+        for (size_t i = 0; i < raw.size(); i += 7) {
+            auto evs = parser.feed(std::string_view(raw).substr(i, 7));
+            all_evs.insert(all_evs.end(), evs.begin(), evs.end());
+        }
+        auto tail = parser.finish();
+        all_evs.insert(all_evs.end(), tail.begin(), tail.end());
+
+        std::vector<onion_gguf::StreamDeltaEvent> tool_evs;
+        std::string content;
+        for (const auto& ev : all_evs) {
+            if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::ToolCall) tool_evs.push_back(ev);
+            else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) content += ev.text;
+        }
+        CHECK(content.empty());
+        CHECK(tool_evs.size() == 2);
+        CHECK(tool_evs[0].tool_index == 0);
+        CHECK(tool_evs[1].tool_index == 1);
+        CHECK(tool_evs[0].tool_call.id != tool_evs[1].tool_call.id);
+        CHECK(tool_evs[0].tool_call.name == "list_directory");
+        CHECK(tool_evs[0].tool_call.arguments == "{\"path\":\"src\"}");
+        CHECK(tool_evs[1].tool_call.name == "read_file");
+        CHECK(tool_evs[1].tool_call.arguments == "{\"path\":\"src/main.cpp\"}");
+    }
+
+    // 2. ChatML multi-turn history serialization (assistant tool_calls -> Qwen XML, role: tool -> <tool_response>)
+    {
+        std::vector<onion_gguf::ChatMessage> msgs;
+        msgs.push_back({"user", "List testai"});
+        onion_gguf::ChatMessage asst;
+        asst.role = "assistant";
+        asst.content.clear();
+        asst.tool_calls.push_back({"call_00000001", "list_directory", "{\"path\":\"testai\"}"});
+        msgs.push_back(std::move(asst));
+        onion_gguf::ChatMessage tool_msg;
+        tool_msg.role = "tool";
+        tool_msg.tool_call_id = "call_00000001";
+        tool_msg.content = "main.cpp\nCMakeLists.txt";
+        msgs.push_back(std::move(tool_msg));
+
+        const std::string prompt = onion_gguf::format_chat_messages(
+            onion_gguf::ChatTemplateFamily::ChatML, msgs, true);
+        CHECK(prompt.find("<tool_call>\n<function=list_directory>\n<parameter=path>\ntestai\n</parameter>\n</function>\n</tool_call>") != std::string::npos);
+        CHECK(prompt.find("<|im_start|>user\n<tool_response>\nmain.cpp\nCMakeLists.txt\n</tool_response><|im_end|>") != std::string::npos);
+    }
+
+    // 3. Full HTTP multi-turn flow: max_completion_tokens, SSE usage chunk, and assistant(content:null)+tool role
+    {
+        onion_gguf::PipelineConfig pcfg;
+        pcfg.model_path = path;
+        pcfg.ctx_size = 2048;
+        pcfg.use_gpu = true;
+        onion_gguf::DoubleBufferedPipeline pipeline(pcfg);
+        onion_gguf::GgufTokenizer tokenizer;
+
+        onion_gguf::ServerConfig scfg;
+        scfg.port = 0;
+        scfg.kv_cache_dir = "none";
+        scfg.prefix_cache = true;
+        scfg.log_tokens = false;
+        onion_gguf::HttpServer server(scfg, pipeline, tokenizer);
+        server.start();
+        const uint16_t port = server.bound_port();
+
+        auto post_req = [&](const std::string& body) {
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            return http_exchange(port, req);
+        };
+
+        const std::string turn1 =
+            "{\"stream\":true,\"max_completion_tokens\":3,\"temperature\":0,"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"list_directory\","
+            "\"parameters\":{\"type\":\"object\"}}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"List testai\"}]}]}";
+        const std::string r1 = post_req(turn1);
+        CHECK(r1.find("200 OK") != std::string::npos);
+        CHECK(r1.find("\"usage\":{\"prompt_tokens\":") != std::string::npos);
+        CHECK(r1.find("\"completion_tokens\":3") != std::string::npos);
+        CHECK(r1.find("data: [DONE]") != std::string::npos);
+
+        const std::string turn2 =
+            "{\"stream\":true,\"temperature\":0,"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"list_directory\","
+            "\"parameters\":{\"type\":\"object\"}}}],"
+            "\"messages\":["
+            "{\"role\":\"user\",\"content\":\"List testai\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_00000001\","
+            "\"type\":\"function\",\"function\":{\"name\":\"list_directory\",\"arguments\":\"{\\\"path\\\":\\\"testai\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_00000001\",\"content\":\"main.cpp\"}"
+            "]}";
+        const std::string r2 = post_req(turn2);
+        CHECK(r2.find("200 OK") != std::string::npos);
+        CHECK(r2.find("\"usage\":{\"prompt_tokens\":") != std::string::npos);
+        CHECK(r2.find("data: [DONE]") != std::string::npos);
+
+        server.stop();
+    }
+
+    std::cout << "[PASS] Test 9: Multi-tool indexing, multi-turn assistant(content:null)+tool history, max_completion_tokens, and SSE usage verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1118,6 +1234,7 @@ int main() {
     test_request_scheduler_and_concurrency(tmp_path);
     test_reasoning_format_and_harmony_streaming();
     test_qwen_xml_tool_calls_and_pinned_tools_priority(tmp_path);
+    test_multiturn_tools_max_completion_and_sse_usage(tmp_path);
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

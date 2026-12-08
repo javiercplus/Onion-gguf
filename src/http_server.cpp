@@ -1918,8 +1918,19 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
         if (c_it != mobj.end()) {
             if (c_it->second.is_string()) {
                 cm.content = c_it->second.as_string();
+            } else if (c_it->second.is_array()) {
+                for (const auto& part : c_it->second.as_array()) {
+                    if (part.is_string()) {
+                        cm.content += part.as_string();
+                    } else if (part.is_object()) {
+                        const auto& pobj = part.as_object();
+                        if (auto txt_it = pobj.find("text"); txt_it != pobj.end() && txt_it->second.is_string()) {
+                            cm.content += txt_it->second.as_string();
+                        }
+                    }
+                }
             } else if (!c_it->second.is_null()) {
-                send_error(fd, 400, "Bad Request", "Message 'content' must be a string or null");
+                send_error(fd, 400, "Bad Request", "Message 'content' must be a string, array, or null");
                 return;
             }
         }
@@ -2024,12 +2035,15 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
         format_chat_messages(active_tmpl, messages, tools, tool_choice, true);
 
     SamplingConfig samp_cfg;
-    int max_tokens = 256;
+    int max_tokens = 4096;
     bool stream = false;
     std::vector<std::string> stop_seqs;
 
     if (auto it = obj.find("max_tokens"); it != obj.end() && it->second.is_number()) {
-        max_tokens = std::max(1, it->second.as_int(256));
+        max_tokens = std::max(1, it->second.as_int(4096));
+    }
+    if (auto it = obj.find("max_completion_tokens"); it != obj.end() && it->second.is_number()) {
+        max_tokens = std::max(1, it->second.as_int(4096));
     }
     if (auto it = obj.find("temperature"); it != obj.end() && it->second.is_number()) {
         samp_cfg.temp = static_cast<float>(it->second.as_number(0.7));
@@ -2180,7 +2194,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
                   << " | user_preview=\"" << user_preview << "\"\n" << std::flush;
     }
 
-    auto emit_sse_chunk = [&](std::string_view delta_json, const char* finish_reason) -> bool {
+    auto emit_sse_chunk = [&](std::string_view delta_json,
+                              const char* finish_reason,
+                              const std::string* usage_json = nullptr) -> bool {
         std::string payload = "data: {\"id\":\"" + cmpl_id +
                               "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                               std::to_string(created_ts) + ",\"model\":\"" +
@@ -2193,7 +2209,12 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
         } else {
             payload += "null";
         }
-        payload += "}]}\n\n";
+        payload += "}]";
+        if (usage_json != nullptr) {
+            payload += ",\"usage\":";
+            payload += *usage_json;
+        }
+        payload += "}\n\n";
         return send_all(fd, payload);
     };
 
@@ -2544,7 +2565,14 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
             if (stream_parser.has_tool_calls()) {
                 finish_reason = "tool_calls";
             }
-            if (client_alive && emit_sse_chunk("{}", finish_reason.c_str())) {
+            const int prompt_tokens = static_cast<int>(prompt_ids.size());
+            const int total_tokens = prompt_tokens + completion_tokens;
+            const std::string usage_json =
+                "{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
+                ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+                ",\"total_tokens\":" + std::to_string(total_tokens) + "}";
+            if (client_alive && emit_sse_chunk("{}", finish_reason.c_str(), &usage_json)) {
                 send_all(fd, "data: [DONE]\n\n");
             }
         }
@@ -2612,12 +2640,15 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, uint64_t req
     const std::string& raw_prompt = p_it->second.as_string();
 
     SamplingConfig samp_cfg;
-    int max_tokens = 256;
+    int max_tokens = 4096;
     bool stream = false;
     std::vector<std::string> stop_seqs;
 
     if (auto it = obj.find("max_tokens"); it != obj.end() && it->second.is_number()) {
-        max_tokens = std::max(1, it->second.as_int(256));
+        max_tokens = std::max(1, it->second.as_int(4096));
+    }
+    if (auto it = obj.find("max_completion_tokens"); it != obj.end() && it->second.is_number()) {
+        max_tokens = std::max(1, it->second.as_int(4096));
     }
     if (auto it = obj.find("temperature"); it != obj.end() && it->second.is_number()) {
         samp_cfg.temp = static_cast<float>(it->second.as_number(0.7));
@@ -2927,12 +2958,17 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, uint64_t req
 
     if (stream) {
         if (client_alive) {
+            const int prompt_tokens = static_cast<int>(prompt_ids.size());
+            const int total_tokens = prompt_tokens + completion_tokens;
             const std::string fin =
                 "data: {\"id\":\"" + cmpl_id +
                 "\",\"object\":\"text_completion\",\"created\":" + std::to_string(created_ts) +
                 ",\"model\":\"" + json_escape(cfg_.model_id) +
                 "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" +
-                finish_reason + "\"}]}\n\ndata: [DONE]\n\n";
+                finish_reason + "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
+                ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+                ",\"total_tokens\":" + std::to_string(total_tokens) + "}}\n\ndata: [DONE]\n\n";
             send_all(fd, fin);
         }
         log_turn_done();
