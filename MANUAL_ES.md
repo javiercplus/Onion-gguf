@@ -100,7 +100,7 @@ cmake --build build-cpu -j
 | `--cors-origin <origin>` | `*` | Valor del encabezado `Access-Control-Allow-Origin` |
 | `--no-prefix-cache` | `off` | Desactiva la reutilización de prefijo común (LCP) en modo servidor |
 | `--unified-kv` / `--no-unified-kv` | `on` | Comparte un pool unificado de caché KV en RAM entre slots concurrentes |
-| `--max-concurrent`, `--parallel <N>` | `2` | Slots de inferencia concurrentes (`1..16`) |
+| `--max-concurrent`, `--parallel <N>` | `1` | Slots de inferencia concurrentes (`1..16`) |
 | `--max-queue-size <N>` | `32` | Máximo de peticiones FIFO en espera antes de responder HTTP `429` |
 | `--queue-timeout-ms <ms>` | `60000` | Tiempo máximo de espera en cola FIFO antes de responder HTTP `503` |
 | `--kv-slots <N>` | `2` | Slots multi-turno en RAM para caché de prefijos (`0`/`1` = slot único) |
