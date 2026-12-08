@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace onion_gguf {
@@ -159,27 +160,92 @@ struct ModelHyperparams {
                    ? (n_layers - nextn_predict_layers)
                    : n_layers;
     }
+
+    enum class ArchKind {
+        Llama = 0,
+        Mistral,
+        Qwen2,
+        Qwen2Moe,
+        Qwen3,
+        Qwen3Moe,
+        Qwen4Exp,
+        GptOss,
+        BailingMoe,
+        BailingMoe2,
+        BailingMoe3,
+        Granite,
+        GraniteHybrid,
+        GraniteMoe,
+        GraniteMoeHybrid,
+    };
+
+    struct ArchDescriptor {
+        std::string_view name;
+        ArchKind kind;
+        bool is_qwen2 = false;
+        bool is_qwen4exp = false;
+        bool is_gpt_oss = false;
+        bool is_bailingmoe = false;
+        bool is_bailingmoe3 = false;
+        bool is_granite = false;
+        bool is_mamba2_hybrid = false;
+    };
+
+    static constexpr std::array<ArchDescriptor, 15> kArchDescriptors = {{
+        {"llama",            ArchKind::Llama,            false, false, false, false, false, false, false},
+        {"mistral",          ArchKind::Mistral,          false, false, false, false, false, false, false},
+        {"qwen2",            ArchKind::Qwen2,            true,  false, false, false, false, false, false},
+        {"qwen2moe",         ArchKind::Qwen2Moe,         true,  false, false, false, false, false, false},
+        {"qwen3",            ArchKind::Qwen3,            false, false, false, false, false, false, false},
+        {"qwen3moe",         ArchKind::Qwen3Moe,         false, false, false, false, false, false, false},
+        {"qwen4exp",         ArchKind::Qwen4Exp,         false, true,  false, false, false, false, false},
+        {"gpt-oss",          ArchKind::GptOss,           false, false, true,  false, false, false, false},
+        {"bailingmoe",       ArchKind::BailingMoe,       false, false, false, true,  false, false, false},
+        {"bailingmoe2",      ArchKind::BailingMoe2,      false, false, false, true,  false, false, false},
+        {"bailingmoe3",      ArchKind::BailingMoe3,      false, false, false, true,  true,  false, false},
+        {"granite",          ArchKind::Granite,          false, false, false, false, false, true,  false},
+        {"granitehybrid",    ArchKind::GraniteHybrid,    false, false, false, false, false, true,  true},
+        {"granitemoe",       ArchKind::GraniteMoe,       false, false, false, false, false, true,  false},
+        {"granitemoehybrid", ArchKind::GraniteMoeHybrid, false, false, false, false, false, true,  true},
+    }};
+
+    [[nodiscard]] static constexpr const ArchDescriptor* find_arch_descriptor(std::string_view name) noexcept {
+        for (const auto& d : kArchDescriptors) {
+            if (d.name == name) {
+                return &d;
+            }
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] bool is_qwen4exp() const noexcept {
-        return arch == "qwen4exp" || hc_count > 1;
+        if (hc_count > 1) return true;
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_qwen4exp;
     }
     [[nodiscard]] bool is_gpt_oss() const noexcept {
-        return arch == "gpt-oss";
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_gpt_oss;
     }
     [[nodiscard]] bool is_bailingmoe3() const noexcept {
-        return arch == "bailingmoe3";
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_bailingmoe3;
     }
     [[nodiscard]] bool is_bailingmoe() const noexcept {
-        return arch == "bailingmoe" || arch == "bailingmoe2" || arch == "bailingmoe3";
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_bailingmoe;
     }
     [[nodiscard]] bool is_granite() const noexcept {
-        return arch == "granitemoe" || arch == "granitemoehybrid" ||
-               arch == "granite" || arch == "granitehybrid";
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_granite;
     }
     [[nodiscard]] bool is_mamba2_hybrid() const noexcept {
-        return arch == "granitemoehybrid" || arch == "granitehybrid";
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_mamba2_hybrid;
     }
     [[nodiscard]] bool is_qwen2() const noexcept {
-        return arch == "qwen2" || arch == "qwen2moe";
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_qwen2;
     }
 };
 

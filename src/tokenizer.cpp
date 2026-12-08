@@ -60,17 +60,19 @@ const ByteUnicodeTables& byte_tables() {
     return tables;
 }
 
+constexpr size_t utf8_char_len(unsigned char c) noexcept {
+    if ((c & 0x80) == 0) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
 std::vector<std::string> split_utf8_chars(const std::string& s) {
     std::vector<std::string> chars;
     size_t i = 0;
     while (i < s.size()) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = 1;
-        if ((c & 0x80) == 0) len = 1;
-        else if ((c & 0xE0) == 0xC0) len = 2;
-        else if ((c & 0xF0) == 0xE0) len = 3;
-        else if ((c & 0xF8) == 0xF0) len = 4;
-        len = std::min(len, s.size() - i);
+        const size_t len = std::min(utf8_char_len(static_cast<unsigned char>(s[i])), s.size() - i);
         chars.push_back(s.substr(i, len));
         i += len;
     }

@@ -369,12 +369,20 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
             if (index.hparams_.n_experts_used == 0) {
                 index.hparams_.n_experts_used = layer.moe.n_experts_used;
             }
-            if (loc.name.ends_with("ffn_gate_exps.weight")) {
-                layer.moe.gate_exps = std::move(loc);
-            } else if (loc.name.ends_with("ffn_up_exps.weight")) {
-                layer.moe.up_exps = std::move(loc);
-            } else if (loc.name.ends_with("ffn_down_exps.weight")) {
-                layer.moe.down_exps = std::move(loc);
+            struct PackedExpertSuffix {
+                std::string_view suffix;
+                TensorLocation MoeExpertTable::* member;
+            };
+            static constexpr std::array<PackedExpertSuffix, 3> kPackedSuffixes = {{
+                {"ffn_gate_exps.weight", &MoeExpertTable::gate_exps},
+                {"ffn_up_exps.weight",   &MoeExpertTable::up_exps},
+                {"ffn_down_exps.weight", &MoeExpertTable::down_exps},
+            }};
+            for (const auto& entry : kPackedSuffixes) {
+                if (loc.name.ends_with(entry.suffix)) {
+                    layer.moe.*(entry.member) = std::move(loc);
+                    break;
+                }
             }
         } else {
             auto& layer = index.layers_[static_cast<size_t>(blk)];
