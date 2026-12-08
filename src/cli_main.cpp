@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
                     srv_cfg.draft_max = 5;
                     cfg.dynamic_expert_cache = true;
                     srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
-                    srv_cfg.max_concurrent = 2;
+                    srv_cfg.max_concurrent = 1;
                     serve_mode = true;
                 } else {
                     throw std::invalid_argument("Unsupported --profile: " + prof + " (expected ide|agentic)");
