@@ -93,7 +93,7 @@ cmake --build build-cpu -j
 | `--synthetic-moe` | `off` | Genera y mide un modelo GGUF sintético Qwen MoE |
 | `--synthetic-dense` | `off` | Genera y mide un modelo GGUF sintético denso |
 | `--serve` | `off` | Inicia el servidor HTTP/1.1 + SSE compatible con OpenAI |
-| `--profile <nombre>` | *(ninguno)* | Perfil preconfigurado: `ide` \| `agentic` (aplica valores óptimos para Zed/IDEs; flags posteriores los sobrescriben) |
+| `--profile <nombre>` | *(ninguno)* | Perfil preconfigurado: `ide` \| `agentic` (KV `Q4_0` RAM, `batch=512`, `spec-ngram`, `dyn-experts`, `max_concurrent=1`; flags posteriores sobrescriben) |
 | `--host <addr>` | `127.0.0.1` | Dirección IP de escucha |
 | `--port <port>` | `8080` | Puerto de escucha |
 | `--api-key <key>` | *(ninguna)* | Exige `Authorization: Bearer <key>` en `/v1/*` |
@@ -200,7 +200,7 @@ Reserva ~800 MiB para el compositor gráfico y buffers scratch de CUDA (`--vram-
 Inicia el servidor una vez para fijar capas en VRAM y mantener `io_uring` listo entre peticiones (o usa `--profile ide` para Zed y agentes de código):
 
 ```bash
-# Perfil rápido para Zed / IDE agéntico
+# Perfil rápido para Zed / IDE agéntico (max_concurrent=1 evita contención DDR4 en peticiones auxiliares)
 ./build-cuda/onion-gguf-cli --profile ide \
   -m /ruta/al/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
   --vram-budget 3500 --port 8080 -v

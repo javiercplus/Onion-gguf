@@ -153,7 +153,7 @@ void print_usage(const char* argv0) {
               << "  -m, --model <path>       Path to .gguf model file\n"
               << "  -p, --prompt <text>      Input prompt (default: \"Hello onion-gguf\")\n"
               << "  --serve                  Start OpenAI-compatible HTTP/1.1 + SSE server\n"
-              << "  --profile <name>         Preset profile: ide|agentic (sets optimal IDE/Zed defaults; subsequent flags override)\n"
+              << "  --profile <name>         Preset profile: ide|agentic (Q4_0 RAM KV, batch=512, spec-ngram, dyn-experts, max_concurrent=1; later flags override)\n"
               << "  --host <addr>            Server bind address (default: 127.0.0.1)\n"
               << "  --port <port>            Server listen port (default: 8080)\n"
               << "  --api-key <key>          Optional Bearer token required on /v1/*\n"
@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
                     srv_cfg.draft_max = 5;
                     cfg.dynamic_expert_cache = true;
                     srv_cfg.reasoning_format = onion_gguf::ReasoningFormat::DeepSeek;
-                    srv_cfg.max_concurrent = 2;
+                    srv_cfg.max_concurrent = 1;
                     serve_mode = true;
                 } else {
                     throw std::invalid_argument("Unsupported --profile: " + prof + " (expected ide|agentic)");

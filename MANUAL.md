@@ -93,7 +93,7 @@ cmake --build build-cpu -j
 | `--synthetic-moe` | `off` | Generate and benchmark a synthetic Qwen MoE GGUF |
 | `--synthetic-dense` | `off` | Generate and benchmark a synthetic dense GGUF |
 | `--serve` | `off` | Start OpenAI-compatible HTTP/1.1 + SSE server |
-| `--profile <name>` | *(none)* | Preset profile: `ide` \| `agentic` (applies optimal IDE/Zed defaults; later flags override) |
+| `--profile <name>` | *(none)* | Preset profile: `ide` \| `agentic` (`Q4_0` RAM KV, `batch=512`, `spec-ngram`, `dyn-experts`, `max_concurrent=1`; later flags override) |
 | `--host <addr>` | `127.0.0.1` | Server bind address |
 | `--port <port>` | `8080` | Server listen port |
 | `--api-key <key>` | *(none)* | Require `Authorization: Bearer <key>` on `/v1/*` |
@@ -200,7 +200,7 @@ Leave ~800 MiB headroom for the display compositor and CUDA scratch buffers (`--
 Start the server once to pin static layers and keep `io_uring` warm across requests (or use `--profile ide` for Zed/agentic coding):
 
 ```bash
-# Quick IDE / Zed preset
+# Quick IDE / Zed preset (max_concurrent=1 serializes auxiliary title requests to avoid DDR4 contention)
 ./build-cuda/onion-gguf-cli --profile ide \
   -m /path/to/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
   --vram-budget 3500 --port 8080 -v
