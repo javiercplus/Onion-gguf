@@ -114,6 +114,14 @@ GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
         tok.id_to_token_.push_back(std::move(s));
     }
 
+    std::unordered_set<int32_t> seen_special;
+    auto add_special = [&](size_t idx) {
+        const int32_t id = static_cast<int32_t>(idx);
+        if (!tok.id_to_token_[idx].empty() && seen_special.insert(id).second) {
+            tok.special_tokens_.emplace_back(tok.id_to_token_[idx], id);
+        }
+    };
+
     const int64_t types_key = gguf_find_key(ctx.get(), "tokenizer.ggml.token_type");
     if (types_key >= 0 && gguf_get_kv_type(ctx.get(), types_key) == GGUF_TYPE_ARRAY &&
         gguf_get_arr_n(ctx.get(), types_key) == n_vocab) {
@@ -121,14 +129,24 @@ GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
         tok.token_types_.assign(raw, raw + n_vocab);
         for (size_t i = 0; i < n_vocab; ++i) {
             if (tok.token_types_[i] == 3 || tok.token_types_[i] == 4) {
-                if (!tok.id_to_token_[i].empty()) {
-                    tok.special_tokens_.emplace_back(tok.id_to_token_[i], static_cast<int32_t>(i));
-                }
+                add_special(i);
             }
         }
-        std::sort(tok.special_tokens_.begin(), tok.special_tokens_.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
+
+    // Also register well-known control/delimiter tokens even if token_type is absent or normal (1).
+    for (size_t i = 0; i < n_vocab; ++i) {
+        const std::string& s = tok.id_to_token_[i];
+        const bool is_delim = (s.size() >= 5 && s.starts_with("<|") && s.ends_with("|>")) ||
+                              s == "<s>" || s == "</s>" ||
+                              s == "[INST]" || s == "[/INST]" ||
+                              s == "<start_of_turn>" || s == "<end_of_turn>";
+        if (is_delim) {
+            add_special(i);
+        }
+    }
+    std::sort(tok.special_tokens_.begin(), tok.special_tokens_.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
     const int64_t merges_key = gguf_find_key(ctx.get(), "tokenizer.ggml.merges");
     if (merges_key >= 0 && gguf_get_kv_type(ctx.get(), merges_key) == GGUF_TYPE_ARRAY) {

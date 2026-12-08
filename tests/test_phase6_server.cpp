@@ -1470,6 +1470,36 @@ void test_three_tier_chat_template_and_all_families() {
     std::cout << "[PASS] Test 14: 3-tier resolution (custom -> GGUF Jinja2 -> 7-family fallbacks) verified.\n";
 }
 
+void test_tokenizer_atomic_special_tokens() {
+    const std::string tok_gguf = "/tmp/onion_gguf_test_special_tok.gguf";
+    TempFileGuard guard{tok_gguf};
+
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(gguf_init_empty(), &gguf_free);
+    CHECK(gctx != nullptr);
+    gguf_set_val_str(gctx.get(), "general.architecture", "granitemoe");
+    const char* vocab[] = {
+        "<unk>", "<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>", "user", "hi",
+        "u", "s", "e", "r", "h", "i", "us", "use"
+    };
+    const char* merges[] = {
+        "u s", "us e", "use r", "h i"
+    };
+    // Intentionally omit tokenizer.ggml.token_type to verify delimiter auto-detection
+    gguf_set_arr_str(gctx.get(), "tokenizer.ggml.tokens", vocab, 14);
+    gguf_set_arr_str(gctx.get(), "tokenizer.ggml.merges", merges, 4);
+    CHECK(gguf_write_to_file(gctx.get(), tok_gguf.c_str(), false));
+
+    const auto tok = onion_gguf::GgufTokenizer::load_from_gguf(tok_gguf);
+    const std::vector<int32_t> ids = tok.encode("<|start_of_role|>user<|end_of_role|>hi<|end_of_text|>", true);
+    CHECK(ids.size() == 5);
+    CHECK(ids[0] == 1);
+    CHECK(ids[1] == 4);
+    CHECK(ids[2] == 2);
+    CHECK(ids[3] == 5);
+    CHECK(ids[4] == 3);
+    std::cout << "[PASS] Test 15: GgufTokenizer atomic special/control token matching (5 tokens) verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1490,6 +1520,7 @@ int main() {
     test_chatml_tools_schema_and_tool_response();
     test_custom_chat_template_file();
     test_three_tier_chat_template_and_all_families();
+    test_tokenizer_atomic_special_tokens();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

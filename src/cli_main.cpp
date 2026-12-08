@@ -536,10 +536,14 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     });
     bind_flag(table, {"--seed"}, [&](std::string_view f) { opts.samp_cfg.seed = std::stoull(next_arg(f)); });
     bind_flag(table, {"--greedy"}, [&](std::string_view) { opts.samp_cfg.greedy = true; });
-    bind_flag(table, {"--chat"}, [&](std::string_view) { opts.chat_flag = true; });
+    bind_flag(table, {"--chat"}, [&](std::string_view) {
+        opts.chat_flag = true;
+        opts.serve_mode = false;
+    });
     bind_flag(table, {"-i", "--interactive"}, [&](std::string_view) {
         opts.interactive_flag = true;
         opts.chat_flag = true;
+        opts.serve_mode = false;
     });
     bind_flag(table, {"--system"}, [&](std::string_view f) { opts.system_prompt = next_arg(f); });
     bind_flag(table, {"--no-chat"}, [&](std::string_view) { opts.no_chat_flag = true; });
@@ -841,7 +845,17 @@ int main(int argc, char** argv) {
                 }
 
                 history.push_back(onion_gguf::ChatMessage{"user", user_line});
-                const std::string formatted = onion_gguf::format_chat_messages(active_chat_tmpl, history, true);
+                onion_gguf::JinjaRenderOptions jinja_opts;
+                jinja_opts.add_generation_prompt = true;
+                const std::string formatted = onion_gguf::resolve_and_format_chat_messages(
+                    srv_cfg.chat_template,
+                    srv_cfg.custom_chat_template,
+                    tokenizer.chat_template(),
+                    hp.arch,
+                    history,
+                    {},
+                    "auto",
+                    jinja_opts);
                 std::vector<int32_t> prompt_ids;
                 if (!tokenizer.empty()) {
                     prompt_ids = tokenizer.encode(formatted, /*allow_special=*/true);
