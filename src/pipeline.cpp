@@ -4614,32 +4614,36 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
 
         if (!pinned && in_ram) {
             vram_ring_.wait_compute_done(cur_slot);
-            vram_ring_.bind_layer(cur_slot, plan);
+            if (ggml_backend_is_cpu(compute_backend_.get())) {
+                vram_ring_.bind_layer_zero_copy(cur_slot, plan, vram_cache_.ram_tensor_ptrs(L));
+            } else {
+                vram_ring_.bind_layer(cur_slot, plan);
 
-            const auto& ram_ptrs = vram_cache_.ram_tensor_ptrs(L);
-            std::vector<const void*> staged_ptrs;
-            const std::vector<const void*>* src_ptrs = &ram_ptrs;
-            if (mmap_file_.valid() && host_pool_.all_pinned()) {
-                uint8_t* dst_base = host_pool_.slot_data(cur_slot);
-                size_t cursor = 0;
-                staged_ptrs.reserve(plan.tensors.size());
-                for (size_t ti = 0; ti < plan.tensors.size(); ++ti) {
-                    const size_t sz = plan.tensors[ti].raw_size;
-                    std::memcpy(dst_base + cursor, ram_ptrs[ti], sz);
-                    staged_ptrs.push_back(dst_base + cursor);
-                    cursor = align_up_size(cursor + sz, 64);
+                const auto& ram_ptrs = vram_cache_.ram_tensor_ptrs(L);
+                std::vector<const void*> staged_ptrs;
+                const std::vector<const void*>* src_ptrs = &ram_ptrs;
+                if (mmap_file_.valid() && host_pool_.all_pinned()) {
+                    uint8_t* dst_base = host_pool_.slot_data(cur_slot);
+                    size_t cursor = 0;
+                    staged_ptrs.reserve(plan.tensors.size());
+                    for (size_t ti = 0; ti < plan.tensors.size(); ++ti) {
+                        const size_t sz = plan.tensors[ti].raw_size;
+                        std::memcpy(dst_base + cursor, ram_ptrs[ti], sz);
+                        staged_ptrs.push_back(dst_base + cursor);
+                        cursor = align_up_size(cursor + sz, 64);
+                    }
+                    src_ptrs = &staged_ptrs;
                 }
-                src_ptrs = &staged_ptrs;
+
+                const auto dma_t0 = Clock::now();
+                ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+                vram_ring_.upload_slot_async_ptrs(cur_slot, xfer, plan, *src_ptrs);
+                const auto dma_t1 = Clock::now();
+
+                telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+                telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+                vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
             }
-
-            const auto dma_t0 = Clock::now();
-            ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
-            vram_ring_.upload_slot_async_ptrs(cur_slot, xfer, plan, *src_ptrs);
-            const auto dma_t1 = Clock::now();
-
-            telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
-            telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
-            vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
         } else if (!pinned) {
             if (L + 1 < n_layers) {
                 enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));
@@ -4758,32 +4762,36 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
 
         if (!pinned && in_ram) {
             vram_ring_.wait_compute_done(cur_slot);
-            vram_ring_.bind_layer(cur_slot, plan);
+            if (ggml_backend_is_cpu(compute_backend_.get())) {
+                vram_ring_.bind_layer_zero_copy(cur_slot, plan, vram_cache_.ram_tensor_ptrs(L));
+            } else {
+                vram_ring_.bind_layer(cur_slot, plan);
 
-            const auto& ram_ptrs = vram_cache_.ram_tensor_ptrs(L);
-            std::vector<const void*> staged_ptrs;
-            const std::vector<const void*>* src_ptrs = &ram_ptrs;
-            if (mmap_file_.valid() && host_pool_.all_pinned()) {
-                uint8_t* dst_base = host_pool_.slot_data(cur_slot);
-                size_t cursor = 0;
-                staged_ptrs.reserve(plan.tensors.size());
-                for (size_t ti = 0; ti < plan.tensors.size(); ++ti) {
-                    const size_t sz = plan.tensors[ti].raw_size;
-                    std::memcpy(dst_base + cursor, ram_ptrs[ti], sz);
-                    staged_ptrs.push_back(dst_base + cursor);
-                    cursor = align_up_size(cursor + sz, 64);
+                const auto& ram_ptrs = vram_cache_.ram_tensor_ptrs(L);
+                std::vector<const void*> staged_ptrs;
+                const std::vector<const void*>* src_ptrs = &ram_ptrs;
+                if (mmap_file_.valid() && host_pool_.all_pinned()) {
+                    uint8_t* dst_base = host_pool_.slot_data(cur_slot);
+                    size_t cursor = 0;
+                    staged_ptrs.reserve(plan.tensors.size());
+                    for (size_t ti = 0; ti < plan.tensors.size(); ++ti) {
+                        const size_t sz = plan.tensors[ti].raw_size;
+                        std::memcpy(dst_base + cursor, ram_ptrs[ti], sz);
+                        staged_ptrs.push_back(dst_base + cursor);
+                        cursor = align_up_size(cursor + sz, 64);
+                    }
+                    src_ptrs = &staged_ptrs;
                 }
-                src_ptrs = &staged_ptrs;
+
+                const auto dma_t0 = Clock::now();
+                ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
+                vram_ring_.upload_slot_async_ptrs(cur_slot, xfer, plan, *src_ptrs);
+                const auto dma_t1 = Clock::now();
+
+                telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
+                telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
+                vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
             }
-
-            const auto dma_t0 = Clock::now();
-            ggml_backend_t xfer = transfer_backend_ ? transfer_backend_.get() : compute_backend_.get();
-            vram_ring_.upload_slot_async_ptrs(cur_slot, xfer, plan, *src_ptrs);
-            const auto dma_t1 = Clock::now();
-
-            telemetry.pcie_transfer_ms += elapsed_ms(dma_t0, dma_t1);
-            telemetry.bytes_transferred_pcie += plan.total_vram_bytes;
-            vram_ring_.wait_dma_done(cur_slot, compute_backend_.get());
         } else if (!pinned) {
             if (L + 1 < n_layers) {
                 enqueue_prefetch(L + 1, static_cast<size_t>((L + 1) % 2));

@@ -29,6 +29,7 @@ public:
     VramRingBuffer& operator=(VramRingBuffer&&) noexcept = default;
 
     void bind_layer(size_t slot_idx, const LayerPlan& plan);
+    void bind_layer_zero_copy(size_t slot_idx, const LayerPlan& plan, const std::vector<const void*>& src_ptrs);
 
     void upload_slot_async(size_t slot_idx,
                            ggml_backend_t transfer_backend,

@@ -73,6 +73,35 @@ void VramRingBuffer::bind_layer(size_t slot_idx, const LayerPlan& plan) {
     }
 }
 
+void VramRingBuffer::bind_layer_zero_copy(size_t slot_idx,
+                                          const LayerPlan& plan,
+                                          const std::vector<const void*>& src_ptrs) {
+    Slot& slot = slots_.at(slot_idx);
+    if (src_ptrs.size() != plan.tensors.size()) {
+        throw std::invalid_argument("VramRingBuffer::bind_layer_zero_copy: src_ptrs size mismatch");
+    }
+    slot.tensors.clear();
+    slot.meta_ctx.reset();
+    if (plan.tensors.empty()) {
+        return;
+    }
+
+    const size_t meta_size = ggml_tensor_overhead() * (plan.tensors.size() + 4);
+    slot.meta_ctx.reset(ggml_init({meta_size, nullptr, true}));
+    if (!slot.meta_ctx) {
+        throw std::runtime_error("VramRingBuffer::bind_layer_zero_copy: ggml_init failed");
+    }
+
+    for (size_t i = 0; i < plan.tensors.size(); ++i) {
+        const auto& tloc = plan.tensors[i];
+        ggml_tensor* tensor = ggml_new_tensor(slot.meta_ctx.get(), tloc.type, tloc.n_dims, tloc.ne.data());
+        ggml_set_name(tensor, tloc.name.c_str());
+        tensor->buffer = nullptr;
+        tensor->data   = const_cast<void*>(src_ptrs[i]);
+        slot.tensors.emplace(tloc.name, tensor);
+    }
+}
+
 void VramRingBuffer::upload_slot_async(size_t slot_idx,
                                      ggml_backend_t transfer_backend,
                                      const LayerPlan& plan,
