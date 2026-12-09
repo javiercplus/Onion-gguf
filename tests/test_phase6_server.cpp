@@ -1500,6 +1500,33 @@ void test_tokenizer_atomic_special_tokens() {
     std::cout << "[PASS] Test 15: GgufTokenizer atomic special/control token matching (5 tokens) verified.\n";
 }
 
+void test_tokenizer_sentencepiece_decode() {
+    const std::string spm_gguf = "/tmp/onion_gguf_test_spm_decode.gguf";
+    TempFileGuard guard{spm_gguf};
+
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(gguf_init_empty(), &gguf_free);
+    CHECK(gctx != nullptr);
+    gguf_set_val_str(gctx.get(), "general.architecture", "llama");
+    gguf_set_val_str(gctx.get(), "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(gctx.get(), "tokenizer.ggml.bos_token_id", 0);
+    const char* vocab[] = {
+        "<s>", "\xE2\x96\x81Hola", ",", "<0x0A>", "\xE2\x96\x81mundo", "mundo", "<0xC3>", "<0xA1>"
+    };
+    const int32_t ttypes[] = {3, 1, 1, 1, 1, 1, 1, 1};
+    gguf_set_arr_str(gctx.get(), "tokenizer.ggml.tokens", vocab, 8);
+    gguf_set_arr_data(gctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes, 8);
+    CHECK(gguf_write_to_file(gctx.get(), spm_gguf.c_str(), false));
+
+    const auto tok = onion_gguf::GgufTokenizer::load_from_gguf(spm_gguf);
+    // {"<s>", "▁Hola", ",", "<0x0A>", "mundo", "<0xC3>", "<0xA1>"} -> "Hola,\nmundoá"
+    const std::string s1 = tok.decode({0, 1, 2, 3, 5, 6, 7}, true);
+    CHECK(s1 == "Hola,\nmundo\xC3\xA1");
+    // Mid-sequence ▁mundo -> " mundo"
+    const std::string s2 = tok.decode({1, 2, 4, 6, 7}, true);
+    CHECK(s2 == "Hola, mundo\xC3\xA1");
+    std::cout << "[PASS] Test 16: SentencePiece U+2581 & <0xHH> byte token decoding verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1521,6 +1548,7 @@ int main() {
     test_custom_chat_template_file();
     test_three_tier_chat_template_and_all_families();
     test_tokenizer_atomic_special_tokens();
+    test_tokenizer_sentencepiece_decode();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

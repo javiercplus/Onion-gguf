@@ -48,6 +48,7 @@ private:
     int32_t eos_id_ = -1;
     int32_t pad_id_ = -1;
     bool add_bos_ = false;
+    bool is_spm_ = false;
     bool has_chat_template_ = false;
     std::string chat_template_raw_;
 };

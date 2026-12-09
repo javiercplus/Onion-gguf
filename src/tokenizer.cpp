@@ -157,6 +157,15 @@ GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
         }
     }
 
+    if (const int64_t model_key = gguf_find_key(ctx.get(), "tokenizer.ggml.model");
+        model_key >= 0 && gguf_get_kv_type(ctx.get(), model_key) == GGUF_TYPE_STRING) {
+        const char* m = gguf_get_val_str(ctx.get(), model_key);
+        if (m != nullptr) {
+            const std::string_view mv(m);
+            tok.is_spm_ = (mv == "llama" || mv == "t5");
+        }
+    }
+
     tok.bos_id_ = get_i32_kv(ctx.get(), "tokenizer.ggml.bos_token_id", -1);
     tok.eos_id_ = get_i32_kv(ctx.get(), "tokenizer.ggml.eos_token_id", -1);
     tok.pad_id_ = get_i32_kv(ctx.get(), "tokenizer.ggml.pad_token_id", -1);
@@ -304,6 +313,34 @@ std::string GgufTokenizer::decode_token(int32_t id, bool skip_special) const {
     if (is_special(id)) {
         return piece;
     }
+    if (is_spm_) {
+        if (piece.size() == 6 && piece[0] == '<' && piece[1] == '0' && piece[2] == 'x' && piece[5] == '>') {
+            auto hex_val = [](unsigned char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            const int hi = hex_val(static_cast<unsigned char>(piece[3]));
+            const int lo = hex_val(static_cast<unsigned char>(piece[4]));
+            if (hi >= 0 && lo >= 0) {
+                return std::string(1, static_cast<char>((hi << 4) | lo));
+            }
+        }
+        std::string out;
+        out.reserve(piece.size());
+        constexpr std::string_view kSpmSpace = "\xE2\x96\x81";
+        size_t pos = 0;
+        while (pos < piece.size()) {
+            if (piece.compare(pos, kSpmSpace.size(), kSpmSpace) == 0) {
+                out.push_back(' ');
+                pos += kSpmSpace.size();
+            } else {
+                out.push_back(piece[pos++]);
+            }
+        }
+        return out;
+    }
     const auto& tables = byte_tables();
     std::string out;
     for (const auto& ch : split_utf8_chars(piece)) {
@@ -318,8 +355,19 @@ std::string GgufTokenizer::decode_token(int32_t id, bool skip_special) const {
 
 std::string GgufTokenizer::decode(const std::vector<int32_t>& ids, bool skip_special) const {
     std::string out;
+    bool first_non_special = true;
     for (int32_t id : ids) {
-        out += decode_token(id, skip_special);
+        if (skip_special && is_special(id)) {
+            continue;
+        }
+        std::string tok_str = decode_token(id, skip_special);
+        if (is_spm_ && first_non_special && !tok_str.empty() && tok_str.front() == ' ' &&
+            static_cast<size_t>(id) < id_to_token_.size() &&
+            id_to_token_[static_cast<size_t>(id)].starts_with("\xE2\x96\x81")) {
+            tok_str.erase(0, 1);
+        }
+        first_non_special = false;
+        out += tok_str;
     }
     return out;
 }
