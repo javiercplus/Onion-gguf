@@ -2013,10 +2013,13 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     ggml_tensor* gate_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_exps.bias");
     ggml_tensor* up_exps_b   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_exps.bias");
     ggml_tensor* down_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_down_exps.bias");
+    ggml_tensor* gf_out_async = nullptr;
+    ggml_context_ptr ffn_ctx;
     const auto gpu_moe_t0 = Clock::now();
     {
         const size_t ctx_size = ggml_tensor_overhead() * (32 + sel.expert_ids.size() * 12) + ggml_graph_overhead();
-        ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+        ffn_ctx.reset(ggml_init({ctx_size, nullptr, true}));
+        auto& ctx = ffn_ctx;
         if (!ctx) {
             throw std::runtime_error("execute_moe_layer(ffn): ggml_init failed");
         }
@@ -2178,10 +2181,17 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                 ggml_backend_tensor_set(fused_ids_t, sel.expert_ids.data(), 0, sel.expert_ids.size() * sizeof(int32_t));
                 ggml_backend_tensor_set(fused_w_t, sel.weights.data(), 0, sel.weights.size() * sizeof(float));
             }
-            if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute failed");
+            if (hybrid_cpu_ram_n1) {
+                if (ggml_backend_graph_compute_async(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute_async failed");
+                }
+                gf_out_async = out;
+            } else {
+                if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute failed");
+                }
+                ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
             }
-            ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
         }
     }
     const auto gpu_moe_t1 = Clock::now();
@@ -2196,6 +2206,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                 cpu_ws.push_back(sel.weights[k]);
             }
         }
+        std::vector<float> cpu_out;
         if (!cpu_ids.empty()) {
             const auto cpu_t0 = Clock::now();
             const int64_t n_cpu_exps = static_cast<int64_t>(cpu_ids.size());
@@ -2284,12 +2295,19 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             if (ggml_backend_graph_compute(cpu_fallback_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("execute_moe_layer(hybrid-cpu-n1): ggml_backend_graph_compute failed");
             }
-            std::vector<float> cpu_out(static_cast<size_t>(n_embd));
+            cpu_out.resize(static_cast<size_t>(n_embd));
             ggml_backend_tensor_get(cpu_sum, cpu_out.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            telemetry.gpu_compute_ms += elapsed_ms(cpu_t0, Clock::now());
+        }
+        // Synchronize async GPU FFN graph (if it ran) and combine GPU + CPU partials
+        if (gf_out_async != nullptr) {
+            ggml_backend_synchronize(compute_backend_.get());
+            ggml_backend_tensor_get(gf_out_async, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        }
+        if (!cpu_out.empty()) {
             for (int64_t j = 0; j < n_embd; ++j) {
                 hidden[static_cast<size_t>(j)] += cpu_out[static_cast<size_t>(j)];
             }
-            telemetry.gpu_compute_ms += elapsed_ms(cpu_t0, Clock::now());
         }
     }
 
