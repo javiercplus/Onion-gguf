@@ -196,6 +196,17 @@ bool try_split_json_object_params(std::string_view json,
     return false;
 }
 
+std::string strip_think_blocks(std::string s) {
+    const size_t end_think = s.rfind("</think>");
+    if (end_think != std::string::npos) {
+        s = s.substr(end_think + 8);
+        while (!s.empty() && s.front() == '\n') {
+            s.erase(s.begin());
+        }
+    }
+    return s;
+}
+
 std::string format_assistant_content(const ChatMessage& m, bool qwen_xml = false) {
     std::string out = m.content;
     for (const auto& tc : m.tool_calls) {
@@ -384,7 +395,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += "<|im_end|>\n";
                 } else if (m.role == "assistant") {
                     out += "<|im_start|>assistant\n";
-                    out += format_assistant_content(m, /*qwen_xml=*/true);
+                    out += strip_think_blocks(format_assistant_content(m, /*qwen_xml=*/true));
                     out += "<|im_end|>\n";
                 } else {
                     out += "<|im_start|>";
@@ -450,7 +461,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     pending_sys.clear();
                 }
                 if (m.role == "assistant") {
-                    out += format_assistant_content(m);
+                    out += strip_think_blocks(format_assistant_content(m));
                 } else if (m.role == "tool") {
                     out += format_tool_response_content(m);
                 } else {
@@ -526,7 +537,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += (m.role == "tool") ? format_tool_response_content(m) : m.content;
                 } else {
                     out += "<|Assistant|>";
-                    out += format_assistant_content(m);
+                    out += strip_think_blocks(format_assistant_content(m));
                     out += "<|end_of_sentence|>";
                 }
             }
@@ -636,15 +647,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += m.content;
                 } else if (m.role == "assistant") {
                     out += "<role>ASSISTANT</role>\n<think></think>";
-                    std::string ac = format_assistant_content(m);
-                    const size_t end_think = ac.rfind("</think>");
-                    if (end_think != std::string::npos) {
-                        ac = ac.substr(end_think + 8);
-                        while (!ac.empty() && ac.front() == '\n') {
-                            ac.erase(ac.begin());
-                        }
-                    }
-                    out += ac;
+                    out += strip_think_blocks(format_assistant_content(m));
                 } else if (m.role == "tool") {
                     out += "<role>OBSERVATION</role>\n<tool_response>\n";
                     out += m.content;

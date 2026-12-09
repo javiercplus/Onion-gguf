@@ -248,6 +248,7 @@ struct CliOptions {
     std::string system_prompt;
     int n_predict = 64;
     bool serve_mode = false;
+    bool top_p_explicit = false;
     bool no_think = false;
     bool clear_cache_flag = false;
     bool clear_cache_only = false;
@@ -530,7 +531,10 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     bind_flag(table, {"-n", "--n-predict"}, [&](std::string_view f) { opts.n_predict = std::stoi(next_arg(f)); });
     bind_flag(table, {"--temp"}, [&](std::string_view f) { opts.samp_cfg.temp = std::stof(next_arg(f)); });
     bind_flag(table, {"--top-k"}, [&](std::string_view f) { opts.samp_cfg.top_k = std::stoi(next_arg(f)); });
-    bind_flag(table, {"--top-p"}, [&](std::string_view f) { opts.samp_cfg.top_p = std::stof(next_arg(f)); });
+    bind_flag(table, {"--top-p"}, [&](std::string_view f) {
+        opts.samp_cfg.top_p = std::stof(next_arg(f));
+        opts.top_p_explicit = true;
+    });
     bind_flag(table, {"--min-p"}, [&](std::string_view f) { opts.samp_cfg.min_p = std::stof(next_arg(f)); });
     bind_flag(table, {"--repeat-penalty"}, [&](std::string_view f) {
         opts.samp_cfg.repeat_penalty = std::stof(next_arg(f));
@@ -818,6 +822,9 @@ int main(int argc, char** argv) {
         }
 
         if (run_interactive_chat) {
+            if (!samp_cfg.greedy && !opts.top_p_explicit) {
+                samp_cfg.top_p = 0.9f;
+            }
             std::cout << "Interactive Chat Mode (ChatTmpl=" << onion_gguf::chat_template_name(active_chat_tmpl)
                       << ", commands: /clear, /stats, /exit)\n" << std::flush;
             std::vector<onion_gguf::ChatMessage> history;
@@ -949,6 +956,12 @@ int main(int argc, char** argv) {
                     std::chrono::steady_clock::now() - pre_t0).count();
 
                 onion_gguf::Sampler turn_sampler(samp_cfg);
+                const size_t rp_window = samp_cfg.repeat_last_n > 0
+                                             ? std::min(prompt_ids.size(), static_cast<size_t>(samp_cfg.repeat_last_n))
+                                             : 0;
+                for (size_t i = prompt_ids.size() - rp_window; i < prompt_ids.size(); ++i) {
+                    turn_sampler.accept(prompt_ids[i]);
+                }
                 const bool use_gpu_greedy = turn_sampler.is_greedy() && pipeline.is_static_argmax_active();
                 int32_t next_tok = turn_sampler.sample(logits);
                 onion_gguf::AssistantStreamParser stream_parser(/*tools_active=*/false, cfg.verbose, srv_cfg.reasoning_format);
