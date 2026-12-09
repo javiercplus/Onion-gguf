@@ -1188,8 +1188,9 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
 
     resolved_ram_budget_bytes_ = resolve_ram_budget_bytes_cfg(config);
 
-    // Reserve ~256 MiB (or remaining headroom) for ggml_gallocr scratch
-    const size_t scratch_headroom = std::min<size_t>(256ULL * 1024ULL * 1024ULL, budget_bytes / 8);
+    // Reserve ~64 MiB for MoE compute scratch (or ~256 MiB for dense)
+    const size_t max_headroom = (index_.hparams().n_experts > 0) ? (64ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+    const size_t scratch_headroom = std::min<size_t>(max_headroom, budget_bytes / 8);
     const size_t leftover_vram = (budget_bytes > base_vram + scratch_headroom)
                                      ? (budget_bytes - base_vram - scratch_headroom)
                                      : 0;
@@ -4640,6 +4641,12 @@ void DoubleBufferedPipeline::run_static_decode_step(int32_t token_id,
 
     kv_cache_.record_token(token_id, pos);
     ++profiled_tokens_;
+    if (expert_vram_count_ > 0 && expert_ram_count_ > 0 && (profiled_tokens_ % 32 == 0)) {
+        const size_t total_hits = telemetry.expert_vram_hits + telemetry.expert_ram_hits;
+        if (total_hits > 0 && (telemetry.expert_vram_hits * 4 < total_hits)) {
+            rebalance_hot_experts(8, 2);
+        }
+    }
     const auto wall_end = Clock::now();
 
     telemetry.gpu_compute_ms = elapsed_ms(gpu_t0, gpu_t1);
@@ -4813,6 +4820,12 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
     compute_logits(hidden, out_logits);
     kv_cache_.record_token(token_id, pos);
     ++profiled_tokens_;
+    if (expert_vram_count_ > 0 && expert_ram_count_ > 0 && (profiled_tokens_ % 32 == 0)) {
+        const size_t total_hits = telemetry.expert_vram_hits + telemetry.expert_ram_hits;
+        if (total_hits > 0 && (telemetry.expert_vram_hits * 4 < total_hits)) {
+            rebalance_hot_experts(8, 2);
+        }
+    }
     const auto wall_end = Clock::now();
 
     telemetry.wall_token_ms = elapsed_ms(wall_start, wall_end);
