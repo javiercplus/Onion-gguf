@@ -609,16 +609,39 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::Ling: {
-            for (const auto& m : effective) {
+            size_t start_idx = 0;
+            out += "<role>SYSTEM</role>";
+            if (!effective.empty() && effective[0].role == "system") {
+                const std::string& sys = effective[0].content;
+                if (sys.find("detailed thinking on") != std::string::npos ||
+                    sys.find("detailed thinking off") != std::string::npos) {
+                    out += sys;
+                } else {
+                    out += sys;
+                    out += "\ndetailed thinking on";
+                }
+                start_idx = 1;
+            } else {
+                out += "detailed thinking on";
+            }
+            out += "<|role_end|>";
+
+            for (size_t i = start_idx; i < effective.size(); ++i) {
+                const auto& m = effective[i];
                 if (m.role == "system") {
                     out += "<role>SYSTEM</role>";
                     out += m.content;
                 } else if (m.role == "assistant") {
-                    out += "<role>ASSISTANT</role>";
-                    out += format_assistant_content(m);
+                    out += "<role>ASSISTANT</role>\n";
+                    const std::string ac = format_assistant_content(m);
+                    if (ac.find("</think>") == std::string::npos) {
+                        out += "<think></think>";
+                    }
+                    out += ac;
                 } else if (m.role == "tool") {
-                    out += "<role>HUMAN</role>";
-                    out += format_tool_response_content(m);
+                    out += "<role>OBSERVATION</role>\n<tool_response>\n";
+                    out += m.content;
+                    out += "\n</tool_response>";
                 } else {
                     out += "<role>HUMAN</role>";
                     out += m.content;
@@ -626,7 +649,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
                 out += "<|role_end|>";
             }
             if (add_generation_prompt) {
-                out += "<role>ASSISTANT</role>";
+                out += "<role>ASSISTANT</role>\n<think>";
             }
             break;
         }

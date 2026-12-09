@@ -140,7 +140,11 @@ GgufTokenizer GgufTokenizer::load_from_gguf(const std::string& path) {
         const bool is_delim = (s.size() >= 5 && s.starts_with("<|") && s.ends_with("|>")) ||
                               s == "<s>" || s == "</s>" ||
                               s == "[INST]" || s == "[/INST]" ||
-                              s == "<start_of_turn>" || s == "<end_of_turn>";
+                              s == "<start_of_turn>" || s == "<end_of_turn>" ||
+                              s == "<role>" || s == "</role>" ||
+                              s == "<role>SYSTEM</role>" || s == "<role>HUMAN</role>" ||
+                              s == "<role>ASSISTANT</role>" || s == "<role>OBSERVATION</role>" ||
+                              s == "<think>" || s == "</think>";
         if (is_delim) {
             add_special(i);
         }

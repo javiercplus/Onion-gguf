@@ -58,9 +58,9 @@ void test_granite_and_ling_templates() {
 
     const std::string l_fmt = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Ling, msgs, true);
     const std::string l_exp =
-        "<role>SYSTEM</role>Be brief.<|role_end|>"
+        "<role>SYSTEM</role>Be brief.\ndetailed thinking on<|role_end|>"
         "<role>HUMAN</role>Hi<|role_end|>"
-        "<role>ASSISTANT</role>";
+        "<role>ASSISTANT</role>\n<think>";
     assert(l_fmt == l_exp);
     (void)l_exp;
 
