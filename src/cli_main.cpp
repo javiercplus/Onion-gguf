@@ -224,6 +224,7 @@ void print_usage(const char* argv0) {
               << "  --chat, -i               Interactive multi-turn chat in terminal (or wrap -p with chat template)\n"
               << "  --system <text>          Optional system prompt for --chat / -i mode\n"
               << "  --no-chat                Disable auto chat template even if chat_template exists\n"
+              << "  --no-think               Disable thinking/reasoning mode (e.g. Ling detailed thinking off)\n"
               << "  --chat-template <name>   Chat template: auto|chatml|llama3|mistral|deepseek|harmony|granite|ling (or file path)\n"
               << "  --chat-template-file <p> Load external chat template file (.jinja / .txt)\n"
               << "  --gpu-device <idx>       GPU device index (default: 0)\n"
@@ -247,6 +248,7 @@ struct CliOptions {
     std::string system_prompt;
     int n_predict = 64;
     bool serve_mode = false;
+    bool no_think = false;
     bool clear_cache_flag = false;
     bool clear_cache_only = false;
     bool log_tokens_explicit = false;
@@ -549,6 +551,7 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     });
     bind_flag(table, {"--system"}, [&](std::string_view f) { opts.system_prompt = next_arg(f); });
     bind_flag(table, {"--no-chat"}, [&](std::string_view) { opts.no_chat_flag = true; });
+    bind_flag(table, {"--no-think"}, [&](std::string_view) { opts.no_think = true; });
     bind_flag(table, {"--chat-template"}, [&](std::string_view f) {
         const std::string val = next_arg(f);
         std::error_code ec;
@@ -858,6 +861,7 @@ int main(int argc, char** argv) {
                 history.push_back(onion_gguf::ChatMessage{"user", user_line});
                 onion_gguf::JinjaRenderOptions jinja_opts;
                 jinja_opts.add_generation_prompt = true;
+                jinja_opts.enable_thinking = !opts.no_think;
                 const std::string formatted = onion_gguf::resolve_and_format_chat_messages(
                     srv_cfg.chat_template,
                     srv_cfg.custom_chat_template,
@@ -1030,7 +1034,10 @@ int main(int argc, char** argv) {
                 use_chat ? onion_gguf::format_chat_messages(
                                active_chat_tmpl,
                                {onion_gguf::ChatMessage{"user", prompt}},
-                               true)
+                               {},
+                               "auto",
+                               true,
+                               !opts.no_think)
                          : prompt;
             std::vector<int32_t> prompt_ids = tokenizer.encode(effective_prompt, true);
             if (prompt_ids.empty()) {

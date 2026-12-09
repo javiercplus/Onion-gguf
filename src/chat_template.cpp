@@ -343,7 +343,8 @@ std::string format_chat_messages(ChatTemplateFamily family,
                                  const std::vector<ChatMessage>& messages,
                                  const std::vector<ToolFunctionDef>& tools,
                                  std::string_view tool_choice,
-                                 bool add_generation_prompt) {
+                                 bool add_generation_prompt,
+                                 bool enable_thinking) {
     if (family == ChatTemplateFamily::Auto) {
         family = ChatTemplateFamily::ChatML;
     }
@@ -609,6 +610,7 @@ std::string format_chat_messages(ChatTemplateFamily family,
         }
 
         case ChatTemplateFamily::Ling: {
+            const char* think_opt = enable_thinking ? "detailed thinking on" : "detailed thinking off";
             size_t start_idx = 0;
             out += "<role>SYSTEM</role>";
             if (!effective.empty() && effective[0].role == "system") {
@@ -618,11 +620,12 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += sys;
                 } else {
                     out += sys;
-                    out += "\ndetailed thinking on";
+                    out += "\n";
+                    out += think_opt;
                 }
                 start_idx = 1;
             } else {
-                out += "detailed thinking on";
+                out += think_opt;
             }
             out += "<|role_end|>";
 
@@ -632,10 +635,14 @@ std::string format_chat_messages(ChatTemplateFamily family,
                     out += "<role>SYSTEM</role>";
                     out += m.content;
                 } else if (m.role == "assistant") {
-                    out += "<role>ASSISTANT</role>\n";
-                    const std::string ac = format_assistant_content(m);
-                    if (ac.find("</think>") == std::string::npos) {
-                        out += "<think></think>";
+                    out += "<role>ASSISTANT</role>\n<think></think>";
+                    std::string ac = format_assistant_content(m);
+                    const size_t end_think = ac.rfind("</think>");
+                    if (end_think != std::string::npos) {
+                        ac = ac.substr(end_think + 8);
+                        while (!ac.empty() && ac.front() == '\n') {
+                            ac.erase(ac.begin());
+                        }
                     }
                     out += ac;
                 } else if (m.role == "tool") {
@@ -649,7 +656,8 @@ std::string format_chat_messages(ChatTemplateFamily family,
                 out += "<|role_end|>";
             }
             if (add_generation_prompt) {
-                out += "<role>ASSISTANT</role>\n<think>";
+                out += enable_thinking ? "<role>ASSISTANT</role>\n<think>"
+                                       : "<role>ASSISTANT</role>\n<think></think>";
             }
             break;
         }
@@ -1465,7 +1473,7 @@ std::string resolve_and_format_chat_messages(
         (explicit_family == ChatTemplateFamily::Auto)
             ? detect_chat_template(gguf_template, arch)
             : explicit_family;
-    return format_chat_messages(family, messages, tools, tool_choice, opts.add_generation_prompt);
+    return format_chat_messages(family, messages, tools, tool_choice, opts.add_generation_prompt, opts.enable_thinking);
 }
 
 }  // namespace onion_gguf

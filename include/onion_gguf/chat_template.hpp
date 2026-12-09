@@ -65,7 +65,8 @@ struct ChatMessage {
                                                const std::vector<ChatMessage>& messages,
                                                const std::vector<ToolFunctionDef>& tools,
                                                std::string_view tool_choice = "auto",
-                                               bool add_generation_prompt = true);
+                                               bool add_generation_prompt = true,
+                                               bool enable_thinking = true);
 
 /**
  * Loads an external chat template file from disk. Throws std::runtime_error
@@ -89,6 +90,7 @@ struct JinjaRenderOptions {
     std::string bos_token;
     std::string eos_token;
     bool add_generation_prompt = true;
+    bool enable_thinking = true;
 };
 
 /**
