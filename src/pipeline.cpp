@@ -1,4 +1,6 @@
 #include "onion_gguf/pipeline.hpp"
+
+#include <numeric>
 #include "onion_gguf/moe_router.hpp"
 #include "onion_gguf/raii.hpp"
 
@@ -1751,7 +1753,10 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         kv_cache_.prepare_layer_kv(kv_layer, pos);
     }
 
-    // Step 1: Attention / Mamba-2 SSM / KDA / MLA sub-block + FFN norm
+    const bool fuse_router_in_attn = ggml_backend_is_cpu(compute_backend_.get()) && router_w != nullptr;
+    std::vector<float> router_scores_buf;
+
+    // Step 1: Attention / Mamba-2 SSM / KDA / MLA sub-block + FFN norm (+ optional fused router)
     const auto gpu_attn_t0 = Clock::now();
     {
         const size_t ctx_size = ggml_tensor_overhead() * 192 + ggml_graph_overhead();
@@ -1806,6 +1811,14 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         }
         ggml_tensor* h        = ggml_add(ctx.get(), x, sub_out);
         ggml_tensor* ffn_in   = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), h, eps), ffn_norm);
+        ggml_tensor* router_logits = nullptr;
+        if (fuse_router_in_attn) {
+            router_logits = ggml_mul_mat(ctx.get(), router_w, ffn_in);
+            if (router_b != nullptr) {
+                router_logits = ggml_add(ctx.get(), router_logits, router_b);
+            }
+            ggml_set_output(router_logits);
+        }
         ggml_set_output(h);
         ggml_set_output(ffn_in);
 
@@ -1815,6 +1828,9 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         }
         ggml_build_forward_expand(gf, h);
         ggml_build_forward_expand(gf, ffn_in);
+        if (router_logits != nullptr) {
+            ggml_build_forward_expand(gf, router_logits);
+        }
 
         if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
             !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
@@ -1832,6 +1848,11 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         }
         ggml_backend_tensor_get(h, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
         ggml_backend_tensor_get(ffn_in, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        if (router_logits != nullptr) {
+            router_scores_buf.resize(static_cast<size_t>(router_w->ne[1]));
+            ggml_backend_tensor_get(router_logits, router_scores_buf.data(), 0,
+                                    router_scores_buf.size() * sizeof(float));
+        }
     }
     if (!use_mamba2 && !use_kda) {
         kv_cache_.commit_layer_kv(kv_layer, pos);
@@ -1839,9 +1860,51 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
 
     // Step 2: Evaluate resident router before issuing any disk read
     const bool use_sigmoid_router = index_.hparams().is_bailingmoe();
-    ExpertSelection sel = evaluate_moe_router(
-        compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf,
-        plan.moe.n_experts_used, router_b, use_sigmoid_router, exp_probs_b);
+    ExpertSelection sel;
+    if (fuse_router_in_attn && !router_scores_buf.empty()) {
+        const int top_k = plan.moe.n_experts_used;
+        const size_t n_exps = router_scores_buf.size();
+        std::vector<float> select_scores(n_exps);
+        if (use_sigmoid_router) {
+            for (size_t i = 0; i < n_exps; ++i) {
+                router_scores_buf[i] = 1.0f / (1.0f + std::exp(-router_scores_buf[i]));
+            }
+            select_scores = router_scores_buf;
+            if (exp_probs_b != nullptr && exp_probs_b->ne[0] == static_cast<int64_t>(n_exps)) {
+                std::vector<float> bias_vals(n_exps, 0.0f);
+                ggml_backend_tensor_get(exp_probs_b, bias_vals.data(), 0, n_exps * sizeof(float));
+                for (size_t i = 0; i < n_exps; ++i) select_scores[i] += bias_vals[i];
+            }
+        } else {
+            const float max_l = *std::max_element(router_scores_buf.begin(), router_scores_buf.end());
+            float sum_e = 0.0f;
+            for (float& s : router_scores_buf) { s = std::exp(s - max_l); sum_e += s; }
+            const float inv_s = sum_e > 0.0f ? (1.0f / sum_e) : (1.0f / static_cast<float>(n_exps));
+            for (float& s : router_scores_buf) s *= inv_s;
+            select_scores = router_scores_buf;
+        }
+        std::vector<int> idx(n_exps);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
+                          [&](int a, int b) { return select_scores[static_cast<size_t>(a)] > select_scores[static_cast<size_t>(b)]; });
+        sel.expert_ids.reserve(static_cast<size_t>(top_k));
+        sel.weights.reserve(static_cast<size_t>(top_k));
+        float top_sum = 0.0f;
+        for (int i = 0; i < top_k; ++i) {
+            const int eid = idx[static_cast<size_t>(i)];
+            const float w = router_scores_buf[static_cast<size_t>(eid)];
+            sel.expert_ids.push_back(eid);
+            sel.weights.push_back(w);
+            top_sum += w;
+        }
+        if (top_sum > 0.0f) {
+            for (float& w : sel.weights) w /= top_sum;
+        }
+    } else {
+        sel = evaluate_moe_router(
+            compute_backend_.get(), graph_allocr_.get(), router_w, ffn_in_buf,
+            plan.moe.n_experts_used, router_b, use_sigmoid_router, exp_probs_b);
+    }
     if (index_.hparams().expert_weights_scale != 1.0f) {
         for (float& w : sel.weights) {
             w *= index_.hparams().expert_weights_scale;
@@ -1947,6 +2010,9 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     }
 
     // Step 5: Weighted SwiGLU sum over active top-k experts
+    ggml_tensor* gate_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_exps.bias");
+    ggml_tensor* up_exps_b   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_exps.bias");
+    ggml_tensor* down_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_down_exps.bias");
     const auto gpu_moe_t0 = Clock::now();
     {
         const size_t ctx_size = ggml_tensor_overhead() * (32 + sel.expert_ids.size() * 12) + ggml_graph_overhead();
@@ -1960,9 +2026,6 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         ggml_set_input(h_t);
         ggml_set_input(ffn_in_t);
 
-        ggml_tensor* gate_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_exps.bias");
-        ggml_tensor* up_exps_b   = find_resident_or_null(resident_tensors_, prefix + "ffn_up_exps.bias");
-        ggml_tensor* down_exps_b = find_resident_or_null(resident_tensors_, prefix + "ffn_down_exps.bias");
         const bool use_oai_swiglu = index_.hparams().is_gpt_oss();
         const float swiglu_limit  = index_.hparams().swiglu_limit;
 
