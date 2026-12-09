@@ -1858,7 +1858,9 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
     std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
     const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
-    const bool hybrid_cpu_ram_n1 = false;
+    const bool hybrid_cpu_ram_n1 = !cpu_backend && is_cuda_ && cpu_fallback_backend_ != nullptr &&
+                                   mmap_file_.valid() && plan.moe.gate_exps.n_dims == 3 &&
+                                   plan.moe.up_exps.n_dims == 3 && plan.moe.down_exps.n_dims == 3;
 
     size_t host_cursor = 0;
     size_t nvme_bytes_read = 0;
@@ -2028,6 +2030,8 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                 w_gate = vram_hits[k]->gate;
                 w_up   = vram_hits[k]->up;
                 w_down = vram_hits[k]->down;
+            } else if (hybrid_cpu_ram_n1 && ram_hits[k] != nullptr) {
+                continue;
             } else if (ram_hits[k] != nullptr) {
                 auto make_ram_t = [&](const TensorLocation& packed, const char* sname, const uint8_t* ptr) {
                     const TensorLocation loc = plan.moe.slice_for_expert(packed, sel.expert_ids[k], sname);
@@ -2154,11 +2158,29 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             ggml_set_input(w_t);
 
             ggml_tensor* g_out = ggml_mul_mat_id(ctx.get(), w_gate_3d, ffn_in_3d, ids_t);
+            ggml_tensor* bg_t  = nullptr;
+            if (gate_exps_b != nullptr) {
+                bg_t = ggml_new_tensor_2d(ctx.get(), gate_exps_b->type, gate_exps_b->ne[0], n_cpu_exps);
+                ggml_set_input(bg_t);
+                g_out = ggml_add(ctx.get(), g_out, ggml_reshape_3d(ctx.get(), bg_t, gate_exps_b->ne[0], n_cpu_exps, 1));
+            }
             ggml_tensor* u_out = ggml_mul_mat_id(ctx.get(), w_up_3d, ffn_in_3d, ids_t);
+            ggml_tensor* bu_t  = nullptr;
+            if (up_exps_b != nullptr) {
+                bu_t = ggml_new_tensor_2d(ctx.get(), up_exps_b->type, up_exps_b->ne[0], n_cpu_exps);
+                ggml_set_input(bu_t);
+                u_out = ggml_add(ctx.get(), u_out, ggml_reshape_3d(ctx.get(), bu_t, up_exps_b->ne[0], n_cpu_exps, 1));
+            }
             ggml_tensor* act   = index_.hparams().is_gpt_oss()
                                      ? ggml_swiglu_oai(ctx.get(), g_out, u_out, 1.702f, index_.hparams().swiglu_limit)
                                      : ggml_mul(ctx.get(), ggml_silu(ctx.get(), g_out), u_out);
             ggml_tensor* exp_out  = ggml_mul_mat_id(ctx.get(), w_down_3d, act, ids_t);
+            ggml_tensor* bd_t     = nullptr;
+            if (down_exps_b != nullptr) {
+                bd_t = ggml_new_tensor_2d(ctx.get(), down_exps_b->type, down_exps_b->ne[0], n_cpu_exps);
+                ggml_set_input(bd_t);
+                exp_out = ggml_add(ctx.get(), exp_out, ggml_reshape_3d(ctx.get(), bd_t, down_exps_b->ne[0], n_cpu_exps, 1));
+            }
             ggml_tensor* weighted = ggml_mul(ctx.get(), exp_out, w_t);
             ggml_tensor* cpu_sum  = nullptr;
             for (int64_t k = 0; k < n_cpu_exps; ++k) {
@@ -2182,6 +2204,20 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             ggml_backend_tensor_set(ffn_in_3d, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
             ggml_backend_tensor_set(ids_t, cpu_ids.data(), 0, cpu_ids.size() * sizeof(int32_t));
             ggml_backend_tensor_set(w_t, cpu_ws.data(), 0, cpu_ws.size() * sizeof(float));
+            auto copy_bias_rows = [&](ggml_tensor* src_b, ggml_tensor* dst_b) {
+                if (!src_b || !dst_b) return;
+                const size_t row_bytes = ggml_row_size(src_b->type, src_b->ne[0]);
+                std::vector<uint8_t> tmp(static_cast<size_t>(n_cpu_exps) * row_bytes);
+                for (int64_t k = 0; k < n_cpu_exps; ++k) {
+                    ggml_backend_tensor_get(src_b, tmp.data() + static_cast<size_t>(k) * row_bytes,
+                                            static_cast<size_t>(cpu_ids[static_cast<size_t>(k)]) * src_b->nb[1],
+                                            row_bytes);
+                }
+                ggml_backend_tensor_set(dst_b, tmp.data(), 0, tmp.size());
+            };
+            copy_bias_rows(gate_exps_b, bg_t);
+            copy_bias_rows(up_exps_b,   bu_t);
+            copy_bias_rows(down_exps_b, bd_t);
             if (ggml_backend_graph_compute(cpu_fallback_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("execute_moe_layer(hybrid-cpu-n1): ggml_backend_graph_compute failed");
             }
@@ -3313,7 +3349,9 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
     std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
     const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
-    const bool hybrid_cpu_ram_n1 = false;
+    const bool hybrid_cpu_ram_n1 = !cpu_backend && is_cuda_ && cpu_fallback_backend_ != nullptr &&
+                                   mmap_file_.valid() && plan.moe.gate_exps.n_dims == 3 &&
+                                   plan.moe.up_exps.n_dims == 3 && plan.moe.down_exps.n_dims == 3;
 
     size_t host_cursor = 0;
     size_t nvme_bytes_read = 0;
@@ -3436,6 +3474,8 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
                 w_gate = vram_hits[k]->gate;
                 w_up   = vram_hits[k]->up;
                 w_down = vram_hits[k]->down;
+            } else if (hybrid_cpu_ram_n1 && ram_hits[k] != nullptr) {
+                continue;
             } else if (ram_hits[k] != nullptr) {
                 auto make_ram_t = [&](const TensorLocation& packed, const char* sname, const uint8_t* ptr) {
                     const TensorLocation loc = plan.moe.slice_for_expert(packed, sel.expert_ids[k], sname);
