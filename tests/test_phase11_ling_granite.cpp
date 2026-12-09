@@ -492,6 +492,11 @@ int main() {
         assert(std::fabs(gidx.hparams().logit_scale - 8.0f) < 1e-5f);
         assert(gidx.layers()[0].is_recurrent);
         assert(!gidx.layers()[1].is_recurrent);
+        assert(onion_gguf::ModelHyperparams::find_arch_descriptor("cohere")->is_cohere);
+        assert(onion_gguf::ModelHyperparams::find_arch_descriptor("command-r")->is_cohere);
+        assert(onion_gguf::ModelHyperparams::find_arch_descriptor("phi3") != nullptr);
+        assert(onion_gguf::ModelHyperparams::find_arch_descriptor("deepseek2") != nullptr);
+        assert(onion_gguf::ModelHyperparams::find_arch_descriptor("granitemoe")->is_granite);
         (void)lidx;
         (void)gidx;
         std::cout << "[PASS] Ling (bailingmoe2) & Granite 4.0 Hybrid (granitemoehybrid) metadata verified\n";

@@ -3997,7 +3997,8 @@ void DoubleBufferedPipeline::compute_logits(const std::vector<float>& hidden,
     ggml_tensor* logits = ggml_mul_mat(ctx.get(), w_out, cur);
     const float logit_scale = index_.hparams().logit_scale;
     if (logit_scale > 0.0f && logit_scale != 1.0f) {
-        logits = ggml_scale(ctx.get(), logits, 1.0f / logit_scale);
+        const float factor = index_.hparams().is_cohere() ? logit_scale : (1.0f / logit_scale);
+        logits = ggml_scale(ctx.get(), logits, factor);
     }
     ggml_set_output(logits);
 
@@ -4142,7 +4143,8 @@ void DoubleBufferedPipeline::build_static_decode_graph() {
     ggml_tensor* final_norm = ggml_mul(sg.ctx.get(), ggml_rms_norm(sg.ctx.get(), hidden, eps), out_norm);
     sg.logits_t = ggml_mul_mat(sg.ctx.get(), w_out, final_norm);
     if (hp.logit_scale > 0.0f && hp.logit_scale != 1.0f) {
-        sg.logits_t = ggml_scale(sg.ctx.get(), sg.logits_t, 1.0f / hp.logit_scale);
+        const float factor = hp.is_cohere() ? hp.logit_scale : (1.0f / hp.logit_scale);
+        sg.logits_t = ggml_scale(sg.ctx.get(), sg.logits_t, factor);
     }
     ggml_set_output(sg.logits_t);
     ggml_build_forward_expand(sg.graph, sg.logits_t);

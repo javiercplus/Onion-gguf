@@ -177,6 +177,11 @@ struct ModelHyperparams {
         GraniteHybrid,
         GraniteMoe,
         GraniteMoeHybrid,
+        Cohere,
+        CommandR,
+        Phi3,
+        Phi4,
+        DeepSeek2,
     };
 
     struct ArchDescriptor {
@@ -189,24 +194,30 @@ struct ModelHyperparams {
         bool is_bailingmoe3 = false;
         bool is_granite = false;
         bool is_mamba2_hybrid = false;
+        bool is_cohere = false;
     };
 
-    static constexpr std::array<ArchDescriptor, 15> kArchDescriptors = {{
-        {"llama",            ArchKind::Llama,            false, false, false, false, false, false, false},
-        {"mistral",          ArchKind::Mistral,          false, false, false, false, false, false, false},
-        {"qwen2",            ArchKind::Qwen2,            true,  false, false, false, false, false, false},
-        {"qwen2moe",         ArchKind::Qwen2Moe,         true,  false, false, false, false, false, false},
-        {"qwen3",            ArchKind::Qwen3,            false, false, false, false, false, false, false},
-        {"qwen3moe",         ArchKind::Qwen3Moe,         false, false, false, false, false, false, false},
-        {"qwen4exp",         ArchKind::Qwen4Exp,         false, true,  false, false, false, false, false},
-        {"gpt-oss",          ArchKind::GptOss,           false, false, true,  false, false, false, false},
-        {"bailingmoe",       ArchKind::BailingMoe,       false, false, false, true,  false, false, false},
-        {"bailingmoe2",      ArchKind::BailingMoe2,      false, false, false, true,  false, false, false},
-        {"bailingmoe3",      ArchKind::BailingMoe3,      false, false, false, true,  true,  false, false},
-        {"granite",          ArchKind::Granite,          false, false, false, false, false, true,  false},
-        {"granitehybrid",    ArchKind::GraniteHybrid,    false, false, false, false, false, true,  true},
-        {"granitemoe",       ArchKind::GraniteMoe,       false, false, false, false, false, true,  false},
-        {"granitemoehybrid", ArchKind::GraniteMoeHybrid, false, false, false, false, false, true,  true},
+    static constexpr std::array<ArchDescriptor, 20> kArchDescriptors = {{
+        {"llama",            ArchKind::Llama,            false, false, false, false, false, false, false, false},
+        {"mistral",          ArchKind::Mistral,          false, false, false, false, false, false, false, false},
+        {"qwen2",            ArchKind::Qwen2,            true,  false, false, false, false, false, false, false},
+        {"qwen2moe",         ArchKind::Qwen2Moe,         true,  false, false, false, false, false, false, false},
+        {"qwen3",            ArchKind::Qwen3,            false, false, false, false, false, false, false, false},
+        {"qwen3moe",         ArchKind::Qwen3Moe,         false, false, false, false, false, false, false, false},
+        {"qwen4exp",         ArchKind::Qwen4Exp,         false, true,  false, false, false, false, false, false},
+        {"gpt-oss",          ArchKind::GptOss,           false, false, true,  false, false, false, false, false},
+        {"bailingmoe",       ArchKind::BailingMoe,       false, false, false, true,  false, false, false, false},
+        {"bailingmoe2",      ArchKind::BailingMoe2,      false, false, false, true,  false, false, false, false},
+        {"bailingmoe3",      ArchKind::BailingMoe3,      false, false, false, true,  true,  false, false, false},
+        {"granite",          ArchKind::Granite,          false, false, false, false, false, true,  false, false},
+        {"granitehybrid",    ArchKind::GraniteHybrid,    false, false, false, false, false, true,  true,  false},
+        {"granitemoe",       ArchKind::GraniteMoe,       false, false, false, false, false, true,  false, false},
+        {"granitemoehybrid", ArchKind::GraniteMoeHybrid, false, false, false, false, false, true,  true,  false},
+        {"cohere",           ArchKind::Cohere,           false, false, false, false, false, false, false, true},
+        {"command-r",        ArchKind::CommandR,         false, false, false, false, false, false, false, true},
+        {"phi3",             ArchKind::Phi3,             false, false, false, false, false, false, false, false},
+        {"phi4",             ArchKind::Phi4,             false, false, false, false, false, false, false, false},
+        {"deepseek2",        ArchKind::DeepSeek2,        false, false, false, false, false, false, false, false},
     }};
 
     [[nodiscard]] static constexpr const ArchDescriptor* find_arch_descriptor(std::string_view name) noexcept {
@@ -242,6 +253,10 @@ struct ModelHyperparams {
     [[nodiscard]] bool is_mamba2_hybrid() const noexcept {
         const auto* d = find_arch_descriptor(arch);
         return d != nullptr && d->is_mamba2_hybrid;
+    }
+    [[nodiscard]] bool is_cohere() const noexcept {
+        const auto* d = find_arch_descriptor(arch);
+        return d != nullptr && d->is_cohere;
     }
     [[nodiscard]] bool is_qwen2() const noexcept {
         const auto* d = find_arch_descriptor(arch);
