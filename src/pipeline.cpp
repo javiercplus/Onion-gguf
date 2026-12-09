@@ -1950,6 +1950,60 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
         const float swiglu_limit  = index_.hparams().swiglu_limit;
 
         ggml_tensor* moe_sum = nullptr;
+        bool all_ram_hits = cpu_backend && mmap_file_.valid() && !sel.expert_ids.empty() &&
+                            plan.moe.gate_exps.n_dims == 3 && plan.moe.up_exps.n_dims == 3 &&
+                            plan.moe.down_exps.n_dims == 3;
+        if (all_ram_hits) {
+            for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+                if (ram_hits[k] == nullptr) {
+                    all_ram_hits = false;
+                    break;
+                }
+            }
+        }
+
+        ggml_tensor* fused_ids_t = nullptr;
+        ggml_tensor* fused_w_t   = nullptr;
+        if (all_ram_hits && !index_.hparams().is_qwen4exp()) {
+            const int64_t top_k = static_cast<int64_t>(sel.expert_ids.size());
+            auto make_3d_mmap = [&](const TensorLocation& loc) {
+                ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
+                t->data = const_cast<uint8_t*>(mmap_file_.data() + loc.raw_file_offset);
+                return t;
+            };
+            ggml_tensor* w_gate_3d = make_3d_mmap(plan.moe.gate_exps);
+            ggml_tensor* w_up_3d   = make_3d_mmap(plan.moe.up_exps);
+            ggml_tensor* w_down_3d = make_3d_mmap(plan.moe.down_exps);
+
+            ggml_tensor* ffn_in_3d = ggml_reshape_3d(ctx.get(), ffn_in_t, n_embd, 1, 1);
+            fused_ids_t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, top_k, 1);
+            fused_w_t   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 1, top_k, 1);
+            ggml_set_input(fused_ids_t);
+            ggml_set_input(fused_w_t);
+
+            ggml_tensor* g_out = ggml_mul_mat_id(ctx.get(), w_gate_3d, ffn_in_3d, fused_ids_t);
+            if (gate_exps_b != nullptr) {
+                g_out = ggml_add_id(ctx.get(), g_out, gate_exps_b, fused_ids_t);
+            }
+            ggml_tensor* u_out = ggml_mul_mat_id(ctx.get(), w_up_3d, ffn_in_3d, fused_ids_t);
+            if (up_exps_b != nullptr) {
+                u_out = ggml_add_id(ctx.get(), u_out, up_exps_b, fused_ids_t);
+            }
+            ggml_tensor* act = use_oai_swiglu
+                                   ? ggml_swiglu_oai(ctx.get(), g_out, u_out, 1.702f, swiglu_limit)
+                                   : ggml_mul(ctx.get(), ggml_silu(ctx.get(), g_out), u_out);
+            ggml_tensor* exp_out = ggml_mul_mat_id(ctx.get(), w_down_3d, act, fused_ids_t);
+            if (down_exps_b != nullptr) {
+                exp_out = ggml_add_id(ctx.get(), exp_out, down_exps_b, fused_ids_t);
+            }
+            ggml_tensor* weighted = ggml_mul(ctx.get(), exp_out, fused_w_t);  // [n_embd, top_k, 1]
+            // Sum over top_k slices
+            for (int64_t k = 0; k < top_k; ++k) {
+                ggml_tensor* slice = ggml_view_1d(ctx.get(), weighted, n_embd,
+                                                  static_cast<size_t>(k) * weighted->nb[1]);
+                moe_sum = (moe_sum == nullptr) ? slice : ggml_add(ctx.get(), moe_sum, slice);
+            }
+        } else {
         for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
             const int eid = sel.expert_ids[k];
             ggml_tensor* w_gate = nullptr;
@@ -2000,6 +2054,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             ggml_tensor* scaled  = ggml_scale(ctx.get(), exp_out, sel.weights[k]);
             moe_sum = (moe_sum == nullptr) ? scaled : ggml_add(ctx.get(), moe_sum, scaled);
         }
+        }
 
         // Optional resident shared expert(s) (Ling bailingmoe / Granite MoE)
         ggml_tensor* sh_gate = find_resident_or_null(resident_tensors_, prefix + "ffn_gate_shexp.weight");
@@ -2034,6 +2089,10 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
 
         ggml_backend_tensor_set(h_t, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
         ggml_backend_tensor_set(ffn_in_t, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+        if (fused_ids_t != nullptr && fused_w_t != nullptr) {
+            ggml_backend_tensor_set(fused_ids_t, sel.expert_ids.data(), 0, sel.expert_ids.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(fused_w_t, sel.weights.data(), 0, sel.weights.size() * sizeof(float));
+        }
         if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute failed");
         }
@@ -2373,6 +2432,90 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
 
         auto& cpu_dst = can_overlap_gpu_cpu ? accum_cpu : accum;
         const auto cpu_t0 = Clock::now();
+
+        if (ggml_backend_is_cpu(hybrid_be) && mmap_file_.valid() &&
+            vram_union.empty() && stream_union.empty() &&
+            plan.moe.gate_exps.n_dims == 3 && plan.moe.up_exps.n_dims == 3 &&
+            plan.moe.down_exps.n_dims == 3) {
+            const int64_t top_k = static_cast<int64_t>(sels[0].expert_ids.size());
+            const size_t ctx_size = ggml_tensor_overhead() * 48 + ggml_graph_overhead();
+            ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+            if (!ctx) {
+                throw std::runtime_error("execute_moe_layer_batch(fused-cpu): ggml_init failed");
+            }
+            auto make_3d_mmap = [&](const TensorLocation& loc) {
+                ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
+                t->data = const_cast<uint8_t*>(mmap_file_.data() + loc.raw_file_offset);
+                return t;
+            };
+            ggml_tensor* w_gate_3d = make_3d_mmap(plan.moe.gate_exps);
+            ggml_tensor* w_up_3d   = make_3d_mmap(plan.moe.up_exps);
+            ggml_tensor* w_down_3d = make_3d_mmap(plan.moe.down_exps);
+
+            ggml_tensor* ffn_in_3d = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, 1, static_cast<int64_t>(B));
+            ggml_tensor* ids_2d    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, top_k, static_cast<int64_t>(B));
+            ggml_set_input(ffn_in_3d);
+            ggml_set_input(ids_2d);
+
+            ggml_tensor* g_out = ggml_mul_mat_id(ctx.get(), w_gate_3d, ffn_in_3d, ids_2d);
+            if (gate_exps_b != nullptr) {
+                g_out = ggml_add_id(ctx.get(), g_out, gate_exps_b, ids_2d);
+            }
+            ggml_tensor* u_out = ggml_mul_mat_id(ctx.get(), w_up_3d, ffn_in_3d, ids_2d);
+            if (up_exps_b != nullptr) {
+                u_out = ggml_add_id(ctx.get(), u_out, up_exps_b, ids_2d);
+            }
+            ggml_tensor* act = use_oai_swiglu
+                                   ? ggml_swiglu_oai(ctx.get(), g_out, u_out, 1.702f, swiglu_limit)
+                                   : ggml_mul(ctx.get(), ggml_silu(ctx.get(), g_out), u_out);
+            ggml_tensor* exp_out = ggml_mul_mat_id(ctx.get(), w_down_3d, act, ids_2d);
+            if (down_exps_b != nullptr) {
+                exp_out = ggml_add_id(ctx.get(), exp_out, down_exps_b, ids_2d);
+            }
+            ggml_set_output(exp_out);
+
+            ggml_cgraph* gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, exp_out);
+            if (!ggml_gallocr_reserve(hybrid_allocr, gf) ||
+                !ggml_gallocr_alloc_graph(hybrid_allocr, gf)) {
+                throw std::runtime_error("execute_moe_layer_batch(fused-cpu): ggml_gallocr_alloc_graph failed");
+            }
+
+            std::vector<float> batch_in(B * static_cast<size_t>(n_embd));
+            std::vector<int32_t> batch_ids(B * static_cast<size_t>(top_k));
+            for (size_t b = 0; b < B; ++b) {
+                std::memcpy(batch_in.data() + b * static_cast<size_t>(n_embd),
+                            ffn_in_bufs[b].data(),
+                            static_cast<size_t>(n_embd) * sizeof(float));
+                for (int64_t k = 0; k < top_k; ++k) {
+                    batch_ids[b * static_cast<size_t>(top_k) + static_cast<size_t>(k)] =
+                        sels[b].expert_ids[static_cast<size_t>(k)];
+                }
+            }
+            ggml_backend_tensor_set(ffn_in_3d, batch_in.data(), 0, batch_in.size() * sizeof(float));
+            ggml_backend_tensor_set(ids_2d, batch_ids.data(), 0, batch_ids.size() * sizeof(int32_t));
+
+            if (ggml_backend_graph_compute(hybrid_be, gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("execute_moe_layer_batch(fused-cpu): ggml_backend_graph_compute failed");
+            }
+
+            std::vector<float> batch_out(B * static_cast<size_t>(top_k) * static_cast<size_t>(n_embd));
+            ggml_backend_tensor_get(exp_out, batch_out.data(), 0, batch_out.size() * sizeof(float));
+            for (size_t b = 0; b < B; ++b) {
+                float* dst = cpu_dst[b].data();
+                for (int64_t k = 0; k < top_k; ++k) {
+                    const float scale = sels[b].weights[static_cast<size_t>(k)] * res_scale;
+                    const float* src = batch_out.data() +
+                                       (b * static_cast<size_t>(top_k) + static_cast<size_t>(k)) * static_cast<size_t>(n_embd);
+                    for (int64_t j = 0; j < n_embd; ++j) {
+                        dst[j] += src[j] * scale;
+                    }
+                }
+            }
+            telemetry.gpu_compute_ms += elapsed_ms(cpu_t0, Clock::now());
+            return;
+        }
+
         std::vector<float> batch_in;
         std::vector<float> batch_out;
         std::vector<uint8_t> bg_bytes, bu_bytes, bd_bytes;
@@ -3179,6 +3322,18 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         ggml_set_input(inj_t);
 
         ggml_tensor* moe_sum = nullptr;
+        bool all_ram_hits = cpu_backend && mmap_file_.valid() && !sel.expert_ids.empty() &&
+                            plan.moe.gate_exps.n_dims == 3 && plan.moe.up_exps.n_dims == 3 &&
+                            plan.moe.down_exps.n_dims == 3;
+        if (all_ram_hits) {
+            for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+                if (ram_hits[k] == nullptr) {
+                    all_ram_hits = false;
+                    break;
+                }
+            }
+        }
+
         for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
             ggml_tensor* w_gate = nullptr;
             ggml_tensor* w_up   = nullptr;

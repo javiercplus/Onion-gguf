@@ -762,10 +762,16 @@ int main(int argc, char** argv) {
                           : std::string(""))
                   << ")\n"
                   << "Budgets    : VRAM "
-                  << (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0))
+                  << ((cfg.backend == onion_gguf::BackendPreference::Cpu || std::string_view(pipeline.backend_name()) == "CPU")
+                          ? 0.0
+                          : (static_cast<double>(pipeline.vram_usage_bytes()) / (1024.0 * 1024.0)))
                   << " / " << cfg.vram_budget_mb << " MiB"
                   << " | RAM "
-                  << (static_cast<double>(pipeline.expert_ram_bytes() + pipeline.kv_cache_ram_bytes()) / (1024.0 * 1024.0))
+                  << (static_cast<double>(pipeline.expert_ram_bytes() + pipeline.kv_cache_ram_bytes() +
+                                          ((cfg.backend == onion_gguf::BackendPreference::Cpu || std::string_view(pipeline.backend_name()) == "CPU")
+                                               ? pipeline.vram_usage_bytes()
+                                               : 0)) /
+                      (1024.0 * 1024.0))
                   << " / " << (pipeline.resolved_ram_budget_bytes() / (1024ULL * 1024ULL)) << " MiB"
                   << ((pipeline.is_embed_on_cpu() || pipeline.is_output_on_cpu())
                           ? std::string(" [CPU fallback: ") +
