@@ -135,6 +135,9 @@ public:
         if (addr == MAP_FAILED) {
             throw std::runtime_error("MappedFile: mmap failed for " + path);
         }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void)::madvise(addr, sz, MADV_HUGEPAGE);
+#endif
         MappedFile out;
         out.fd_ = std::move(fd);
         out.region_ = MmapRegion(addr, sz);
