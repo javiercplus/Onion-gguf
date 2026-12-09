@@ -8,7 +8,11 @@ C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA 
 
 ## Key Capabilities
 
-- **3-Tier Memory Hierarchy:** **VRAM** (`512B`-aligned resident skeleton + hot MoE experts) → **Pinned Host RAM** (`cudaHostRegister` 256 MiB slabs + `--kv-offload ram`) → **NVMe/SSD** (`io_uring` `O_DIRECT` `readv` sparse `top-k` expert streaming + zero-VRAM 11 GiB PLE table lookup).
+- **3-Tier Memory Hierarchy:** **VRAM** (`512B`-aligned resident skeleton + hot MoE experts, `64 MiB` MoE scratch headroom) ↔ **`mmap` (`MADV_HUGEPAGE`) / Pinned Host RAM** (`cudaHostRegister` 256 MiB slabs + `--kv-offload ram`) ↔ **NVMe/SSD** (`io_uring` `O_DIRECT` `readv` sparse `top-k` expert streaming + zero-VRAM 11 GiB PLE lookup).
+- **Zero-Copy Hybrid MoE & `StaticDecodeGraph`:**
+  - **Hybrid CUDA + RAM (`N=1`):** Hot VRAM experts run asynchronously on CUDA (`ggml_backend_graph_compute_async`) **in parallel** with cold RAM experts executed zero-copy on CPU (`ggml_mul_mat_id` + `ggml_threadpool` `poll=100`), transferring only `float[n_embd]` (~11 KB) over PCIe + automatic hot-expert promotion every 32 tokens.
+  - **Dense VRAM (`StaticDecodeGraph`):** Single persistent CUDA graph (~470 tok/s steady-state).
+  - **Pure CPU Zero-Copy (`--backend cpu`):** Auto `vram_budget=0` + `bind_layer_zero_copy` + fused attention/router + `ggml_mul_mat_id` (`0.000 ms` DMA).
 - **Fused FlashAttention & Quantized KV:** Native `F16` / `Q8_0` / `Q4_0` KV caches with GQA, QK-Norm, NEOX/YaRN RoPE, Attention Sinks, and Longest-Common-Prefix (LCP) reuse.
 - **Supported Architectures:** `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, `qwen4exp` (Gated-DeltaNet + Hyper-Connections + zero-VRAM PLE), `gpt-oss` (`MXFP4` + Harmony), `bailingmoe`/`bailingmoe2`, `granitemoe`/`granitemoehybrid` (Mamba-2), and `llama`/`mistral` *(Gemma excluded)*.
 - **OpenAI Server & IDE Preset (`--profile ide`):** Drop-in `/v1/chat/completions` & `/v1/completions` for **Zed**, Open WebUI, Cline, and Roo Code — `max_concurrent=1` (FIFO queue), `reasoning_content` (`deepseek`/`none`), JSON + Qwen XML + Harmony `tool_calls`, N-gram speculative decoding, dynamic hot-expert VRAM promotion, and `/v1/cache/{stats,clear}`.
@@ -17,10 +21,12 @@ C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA 
 
 ```mermaid
 flowchart LR
-    DISK["Tier 3: NVMe/SSD (io_uring O_DIRECT, 4096B + Zero-VRAM PLE)"] -->|readv_batch| RAM["Tier 2: Pinned Host RAM (Experts + Q4_0/Q8_0 KV)"]
-    RAM -->|Async PCIe DMA| VRAM["Tier 1: GPU VRAM (Skeleton, RecurrentState, Hot Experts, FlashAttention)"]
-    DISK -->|Cold miss / PLE| VRAM
-    VRAM --> SRV["OpenAI Server (--profile ide: LCP KV, N-gram Spec, Tool Calls)"]
+    DISK["Tier 3: NVMe/SSD (io_uring O_DIRECT, 4096B)"] -->|readv_batch| RAM["Tier 2: mmap (MADV_HUGEPAGE) / Pinned RAM"]
+    RAM -->|N=1 Zero-Copy CPU ggml_mul_mat_id| CPU["CPU Threadpool (poll=100)"]
+    RAM -->|Async PCIe DMA / Hot-Expert Promotion| VRAM["Tier 1: GPU VRAM (Skeleton, KV, Hot Experts)"]
+    VRAM -->|ggml_backend_graph_compute_async| MERGE["Combine Partials (~11 KB float[n_embd])"]
+    CPU --> MERGE
+    MERGE --> SRV["CLI / OpenAI Server (--profile ide, Jinja2, Tool Calls)"]
 ```
 
 ## Benchmarks
@@ -36,6 +42,9 @@ flowchart LR
 | **`onion-gguf` CUDA0 + 32k RAM KV** (`Qwen3-30B-A3B`, `--ctx-size 32768`) | `34 MiB` KV VRAM + `1632 MiB` RAM | `918.43 ms` | `3.55 ms` | `137.23 ms` | **0.936 tok/s** |
 | **`onion-gguf` CUDA0 + Pinned RAM Turbo** (`Qwen3-30B-A3B-Q4_K_M`) | `502` VRAM / `5642` RAM / `0` Disk | **`0.000 ms`** | **`2.50 ms`** | **`125.90 ms`** | **7.444 tok/s** *(1.94×)* |
 | **`onion-gguf` CUDA0 + Zero-VRAM PLE** (`Qwen4-35B-A3B-AD-IQ2_XS`) | `592` VRAM / `9648` RAM / **0 MiB PLE** | **`0.389 ms`** | **`1.68 ms`** | **`73.49 ms`** | **12.384 tok/s** *(**3.23×**)* |
+| **LM Studio / `llama.cpp`** (`gpt-oss-20b-MXFP4`, CPU 4 threads) | `100%` RAM | — | — | — | `7.63 tok/s` |
+| **`onion-gguf` CPU Zero-Copy** (`gpt-oss-20b-MXFP4`, `--backend cpu -t 4`) | `0` VRAM / `768` `mmap` RAM | `0.000 ms` | **`0.000 ms`** | `~100 ms` | **7.30–7.98 tok/s** |
+| **`onion-gguf` Hybrid CUDA0 + RAM** (`gpt-oss-20b-MXFP4`, `--vram-budget 3500 --kv-type q4_0 -t 4`) | `112` VRAM (`24.3%` hits) / `656` `mmap` RAM | `0.000 ms` | **`0.000 ms`** | `~85.4 ms` | **11.709 tok/s** *(**1.53×**)* |
 
 ### `AMD Radeon RX 580 (8 GB VRAM, Vulkan0)` — `Qwen2.5-Coder-3B-Instruct-Q4_K_M`
 
@@ -67,21 +76,29 @@ cmake --build build-cpu -j && ctest --test-dir build-cpu --output-on-failure
 ## Quick Start
 
 ```bash
-# 1. IDE / Zed Server Preset (Q4_0 RAM KV, batch=512, N-gram spec, dyn-experts, max_concurrent=1)
+# 1. Interactive Hybrid GPU + RAM Chat (recommended for 20B–35B MoE on 4 GB VRAM)
+./build-cuda/onion-gguf-cli \
+  -m ../gpt-oss-20b-MXFP4.gguf \
+  --vram-budget 3500 --kv-type q4_0 --threads 4 --ctx-size 8192 --chat -n 512
+
+# 2. Pure CPU Zero-Copy Chat (no dedicated GPU)
+./build-cuda/onion-gguf-cli \
+  -m ../gpt-oss-20b-MXFP4.gguf \
+  --backend cpu --threads 4 --ctx-size 8192 --chat -n 512
+
+# 3. NVMe Streaming (io_uring + O_DIRECT) when model exceeds available RAM
+./build-cuda/onion-gguf-cli \
+  -m ../modelo-moe-grande.gguf \
+  --vram-budget 3500 --ram-budget 8192 --threads 4 --chat
+
+# 4. Tier Profiling & Benchmark (--benchmark)
+./build-cuda/onion-gguf-cli \
+  -m ../gpt-oss-20b-MXFP4.gguf \
+  --vram-budget 3500 --kv-type q4_0 --threads 4 --greedy --benchmark -n 96 \
+  -p "<|start|>user<|message|>Write a Python binary search function with explanation.<|end|><|start|>assistant<|channel|>final<|message|>"
+
+# 5. IDE / Zed OpenAI Server Preset (--profile ide)
 ./build-cuda/onion-gguf-cli --profile ide -m Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf --vram-budget 3500 --port 8080 -v
-
-# 2. Qwen4-35B-A3B Hybrid + Zero-VRAM PLE (12.384 tok/s on 4 GB Quadro T2000)
-./build-cuda/onion-gguf-cli -m Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf -p "Define io_uring:" \
-  --vram-budget 3200 --ram-budget 20000 --experts-preload auto --kv-offload vram --kv-type q8_0 --flash-attn --chat -n 64 --greedy --benchmark
-
-# 3. 32k Long-Context on 4 GB VRAM (pinned RAM KV DMA)
-./build-cuda/onion-gguf-cli -m Qwen3-30B-A3B-Q4_K_M.gguf -p "Summarize:" \
-  --vram-budget 3200 --ctx-size 32768 --kv-offload ram --kv-type q8_0 --flash-attn --chat -n 64 --benchmark
-
-# 4. Cache Management (CLI & HTTP)
-./build-cuda/onion-gguf-cli --clear-cache-only
-curl -s http://127.0.0.1:8080/v1/cache/stats
-curl -s -X POST http://127.0.0.1:8080/v1/cache/clear
 ```
 
 ## Documentation & Credits

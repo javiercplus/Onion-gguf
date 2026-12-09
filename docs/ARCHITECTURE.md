@@ -74,6 +74,18 @@ flowchart LR
 
 ## 3. MoE Sparse Expert Streaming Flow
 
+### Hybrid CUDA + CPU Zero-Copy MoE Decode (`N = 1`)
+
+```mermaid
+flowchart LR
+    ATTN["GPU Attention + Router"] --> SPLIT{"Expert Tier?"}
+    SPLIT -->|Hot in VRAM| GPU["CUDA Async: ggml_backend_graph_compute_async"]
+    SPLIT -->|Cold in mmap RAM| CPU["CPU Zero-Copy: ggml_mul_mat_id + threadpool(poll=100)"]
+    GPU --> MERGE["Sync + Add Partials (~11 KB float[n_embd])"]
+    CPU --> MERGE
+    MERGE -->|Every 32 tokens if VRAM hits < 25%| PROMO["rebalance_hot_experts(8, 2)"]
+```
+
 ```mermaid
 sequenceDiagram
     participant GPU as Compute Stream

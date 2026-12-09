@@ -123,6 +123,35 @@ cmake --build build-cpu -j
 
 ## 3. Ejemplos de Uso CLI
 
+### Chat Interactivo Híbrido GPU + RAM (`gpt-oss-20b-MXFP4`, `11.709 tok/s` en 4 GB VRAM)
+```bash
+./build-cuda/onion-gguf-cli \
+  -m ../gpt-oss-20b-MXFP4.gguf \
+  --vram-budget 3500 --kv-type q4_0 --threads 4 --ctx-size 8192 --chat -n 512
+```
+
+### Modo CPU Puro Zero-Copy (`0.000 ms` DMA, `7.30–7.98 tok/s`)
+```bash
+./build-cuda/onion-gguf-cli \
+  -m ../gpt-oss-20b-MXFP4.gguf \
+  --backend cpu --threads 4 --ctx-size 8192 --chat -n 512
+```
+
+### Streaming desde NVMe (`io_uring` + `O_DIRECT`)
+```bash
+./build-cuda/onion-gguf-cli \
+  -m ../modelo-moe-grande.gguf \
+  --vram-budget 3500 --ram-budget 8192 --threads 4 --chat
+```
+
+### Benchmark y Perfilado de Tiers (`--benchmark`)
+```bash
+./build-cuda/onion-gguf-cli \
+  -m ../gpt-oss-20b-MXFP4.gguf \
+  --vram-budget 3500 --kv-type q4_0 --threads 4 --greedy --benchmark -n 96 \
+  -p "<|start|>user<|message|>Write a Python binary search function with explanation.<|end|><|start|>assistant<|channel|>final<|message|>"
+```
+
 ### Fijado 100% en VRAM (Baja Latencia)
 ```bash
 ./build/onion-gguf-cli \
