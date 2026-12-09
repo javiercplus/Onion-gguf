@@ -146,9 +146,7 @@ int64_t infer_kv_dim(const GgufIndex& idx) {
 int infer_rope_mode(const std::string& arch) noexcept {
     if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen3" || arch == "qwen3moe" ||
         arch == "qwen4" || arch == "qwen4exp" || arch == "gpt-oss" ||
-        arch == "bailingmoe" || arch == "bailingmoe2" || arch == "bailingmoe3" ||
-        arch == "granitemoe" || arch == "granitemoehybrid" ||
-        arch == "granite" || arch == "granitehybrid") {
+        arch == "bailingmoe" || arch == "bailingmoe2" || arch == "bailingmoe3") {
         return GGML_ROPE_TYPE_NEOX;
     }
     return GGML_ROPE_TYPE_NORMAL;
