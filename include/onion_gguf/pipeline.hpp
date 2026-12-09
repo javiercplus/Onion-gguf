@@ -11,6 +11,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml-cpp.h"
 
 #include <atomic>
@@ -362,6 +363,7 @@ private:
     bool embed_on_cpu_ = false;
     bool output_on_cpu_ = false;
     ggml_backend_ptr cpu_fallback_backend_;
+    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> cpu_threadpool_{nullptr, &ggml_threadpool_free};
     ggml_gallocr_ptr cpu_graph_allocr_;
     ggml_context_ptr cpu_resident_meta_ctx_;
     ggml_backend_buffer_ptr cpu_resident_buf_;

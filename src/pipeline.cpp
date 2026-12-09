@@ -1170,6 +1170,20 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
         }
     }
 
+    if (ggml_backend_is_cpu(compute_backend_.get()) || cpu_fallback_backend_ != nullptr) {
+        ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads_);
+        tpp.poll = 100;
+        cpu_threadpool_.reset(ggml_threadpool_new(&tpp));
+        if (cpu_threadpool_) {
+            if (ggml_backend_is_cpu(compute_backend_.get())) {
+                ggml_backend_cpu_set_threadpool(compute_backend_.get(), cpu_threadpool_.get());
+            }
+            if (cpu_fallback_backend_ != nullptr) {
+                ggml_backend_cpu_set_threadpool(cpu_fallback_backend_.get(), cpu_threadpool_.get());
+            }
+        }
+    }
+
     resolved_ram_budget_bytes_ = resolve_ram_budget_bytes_cfg(config);
 
     // Reserve ~256 MiB (or remaining headroom) for ggml_gallocr scratch
@@ -1844,6 +1858,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
     std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
     const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
+    const bool hybrid_cpu_ram_n1 = false;
 
     size_t host_cursor = 0;
     size_t nvme_bytes_read = 0;
@@ -1888,7 +1903,7 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             vram_hits[k] = ve;
             ++telemetry.expert_vram_hits;
         } else if (const auto* re = expert_cache_.find_ram(layer_idx, eid)) {
-            if (cpu_backend) {
+            if (cpu_backend || hybrid_cpu_ram_n1) {
                 ram_hits[k] = re;
             } else {
                 const std::string ep = "exp." + std::to_string(eid) + ".";
@@ -2073,33 +2088,111 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             moe_sum = (moe_sum == nullptr) ? sh_out : ggml_add(ctx.get(), moe_sum, sh_out);
         }
 
-        if (res_scale != 1.0f && moe_sum != nullptr) {
-            moe_sum = ggml_scale(ctx.get(), moe_sum, res_scale);
-        }
-        ggml_tensor* out = ggml_add(ctx.get(), h_t, moe_sum);
-        ggml_set_output(out);
+        if (moe_sum == nullptr) {
+            hidden = std::move(h_buf);
+        } else {
+            if (res_scale != 1.0f) {
+                moe_sum = ggml_scale(ctx.get(), moe_sum, res_scale);
+            }
+            ggml_tensor* out = ggml_add(ctx.get(), h_t, moe_sum);
+            ggml_set_output(out);
 
-        ggml_cgraph* gf = ggml_new_graph(ctx.get());
-        ggml_build_forward_expand(gf, out);
+            ggml_cgraph* gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
 
-        if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
-            !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
-            throw std::runtime_error("execute_moe_layer(ffn): ggml_gallocr_alloc_graph failed");
-        }
+            if (!ggml_gallocr_reserve(graph_allocr_.get(), gf) ||
+                !ggml_gallocr_alloc_graph(graph_allocr_.get(), gf)) {
+                throw std::runtime_error("execute_moe_layer(ffn): ggml_gallocr_alloc_graph failed");
+            }
 
-        ggml_backend_tensor_set(h_t, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-        ggml_backend_tensor_set(ffn_in_t, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
-        if (fused_ids_t != nullptr && fused_w_t != nullptr) {
-            ggml_backend_tensor_set(fused_ids_t, sel.expert_ids.data(), 0, sel.expert_ids.size() * sizeof(int32_t));
-            ggml_backend_tensor_set(fused_w_t, sel.weights.data(), 0, sel.weights.size() * sizeof(float));
+            ggml_backend_tensor_set(h_t, h_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            ggml_backend_tensor_set(ffn_in_t, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            if (fused_ids_t != nullptr && fused_w_t != nullptr) {
+                ggml_backend_tensor_set(fused_ids_t, sel.expert_ids.data(), 0, sel.expert_ids.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(fused_w_t, sel.weights.data(), 0, sel.weights.size() * sizeof(float));
+            }
+            if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute failed");
+            }
+            ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
         }
-        if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("execute_moe_layer(ffn): ggml_backend_graph_compute failed");
-        }
-        ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
     }
     const auto gpu_moe_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_moe_t0, gpu_moe_t1);
+
+    if (hybrid_cpu_ram_n1) {
+        std::vector<int32_t> cpu_ids;
+        std::vector<float>   cpu_ws;
+        for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+            if (ram_hits[k] != nullptr) {
+                cpu_ids.push_back(sel.expert_ids[k]);
+                cpu_ws.push_back(sel.weights[k]);
+            }
+        }
+        if (!cpu_ids.empty()) {
+            const auto cpu_t0 = Clock::now();
+            const int64_t n_cpu_exps = static_cast<int64_t>(cpu_ids.size());
+            const size_t ctx_size = ggml_tensor_overhead() * 48 + ggml_graph_overhead();
+            ggml_context_ptr ctx(ggml_init({ctx_size, nullptr, true}));
+            if (!ctx) {
+                throw std::runtime_error("execute_moe_layer(hybrid-cpu-n1): ggml_init failed");
+            }
+            auto make_3d_mmap = [&](const TensorLocation& loc) {
+                ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
+                t->data = const_cast<uint8_t*>(mmap_file_.data() + loc.raw_file_offset);
+                return t;
+            };
+            ggml_tensor* w_gate_3d = make_3d_mmap(plan.moe.gate_exps);
+            ggml_tensor* w_up_3d   = make_3d_mmap(plan.moe.up_exps);
+            ggml_tensor* w_down_3d = make_3d_mmap(plan.moe.down_exps);
+
+            ggml_tensor* ffn_in_3d = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, 1, 1);
+            ggml_tensor* ids_t     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_cpu_exps, 1);
+            ggml_tensor* w_t       = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 1, n_cpu_exps, 1);
+            ggml_set_input(ffn_in_3d);
+            ggml_set_input(ids_t);
+            ggml_set_input(w_t);
+
+            ggml_tensor* g_out = ggml_mul_mat_id(ctx.get(), w_gate_3d, ffn_in_3d, ids_t);
+            ggml_tensor* u_out = ggml_mul_mat_id(ctx.get(), w_up_3d, ffn_in_3d, ids_t);
+            ggml_tensor* act   = index_.hparams().is_gpt_oss()
+                                     ? ggml_swiglu_oai(ctx.get(), g_out, u_out, 1.702f, index_.hparams().swiglu_limit)
+                                     : ggml_mul(ctx.get(), ggml_silu(ctx.get(), g_out), u_out);
+            ggml_tensor* exp_out  = ggml_mul_mat_id(ctx.get(), w_down_3d, act, ids_t);
+            ggml_tensor* weighted = ggml_mul(ctx.get(), exp_out, w_t);
+            ggml_tensor* cpu_sum  = nullptr;
+            for (int64_t k = 0; k < n_cpu_exps; ++k) {
+                ggml_tensor* slice = ggml_view_1d(ctx.get(), weighted, n_embd,
+                                                  static_cast<size_t>(k) * weighted->nb[1]);
+                cpu_sum = (cpu_sum == nullptr) ? slice : ggml_add(ctx.get(), cpu_sum, slice);
+            }
+            if (res_scale != 1.0f) {
+                cpu_sum = ggml_scale(ctx.get(), cpu_sum, res_scale);
+            } else if (cpu_sum->view_src != nullptr) {
+                cpu_sum = ggml_cont(ctx.get(), cpu_sum);
+            }
+            ggml_set_output(cpu_sum);
+
+            ggml_cgraph* gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, cpu_sum);
+            if (!ggml_gallocr_reserve(cpu_graph_allocr_.get(), gf) ||
+                !ggml_gallocr_alloc_graph(cpu_graph_allocr_.get(), gf)) {
+                throw std::runtime_error("execute_moe_layer(hybrid-cpu-n1): ggml_gallocr_alloc_graph failed");
+            }
+            ggml_backend_tensor_set(ffn_in_3d, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            ggml_backend_tensor_set(ids_t, cpu_ids.data(), 0, cpu_ids.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(w_t, cpu_ws.data(), 0, cpu_ws.size() * sizeof(float));
+            if (ggml_backend_graph_compute(cpu_fallback_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("execute_moe_layer(hybrid-cpu-n1): ggml_backend_graph_compute failed");
+            }
+            std::vector<float> cpu_out(static_cast<size_t>(n_embd));
+            ggml_backend_tensor_get(cpu_sum, cpu_out.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+            for (int64_t j = 0; j < n_embd; ++j) {
+                hidden[static_cast<size_t>(j)] += cpu_out[static_cast<size_t>(j)];
+            }
+            telemetry.gpu_compute_ms += elapsed_ms(cpu_t0, Clock::now());
+        }
+    }
 
     if (!dma_plan.tensors.empty()) {
         moe_vram_buf_.record_compute_done(0, compute_backend_.get());
@@ -3220,6 +3313,7 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
     std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
     const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
+    const bool hybrid_cpu_ram_n1 = false;
 
     size_t host_cursor = 0;
     size_t nvme_bytes_read = 0;
@@ -3264,7 +3358,7 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
             vram_hits[k] = ve;
             ++telemetry.expert_vram_hits;
         } else if (const auto* re = expert_cache_.find_ram(layer_idx, eid)) {
-            if (cpu_backend) {
+            if (cpu_backend || hybrid_cpu_ram_n1) {
                 ram_hits[k] = re;
             } else {
                 const std::string ep = "exp." + std::to_string(eid) + ".";
