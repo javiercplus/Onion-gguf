@@ -1842,6 +1842,8 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     std::vector<ReadvRequest> readv_reqs;
     std::vector<const void*> dma_src_ptrs;
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
+    std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
+    const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
 
     size_t host_cursor = 0;
     size_t nvme_bytes_read = 0;
@@ -1886,10 +1888,14 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
             vram_hits[k] = ve;
             ++telemetry.expert_vram_hits;
         } else if (const auto* re = expert_cache_.find_ram(layer_idx, eid)) {
-            const std::string ep = "exp." + std::to_string(eid) + ".";
-            append_ram_slice(plan.moe.gate_exps, eid, ep + "gate", re->gate);
-            append_ram_slice(plan.moe.up_exps,   eid, ep + "up",   re->up);
-            append_ram_slice(plan.moe.down_exps, eid, ep + "down", re->down);
+            if (cpu_backend) {
+                ram_hits[k] = re;
+            } else {
+                const std::string ep = "exp." + std::to_string(eid) + ".";
+                append_ram_slice(plan.moe.gate_exps, eid, ep + "gate", re->gate);
+                append_ram_slice(plan.moe.up_exps,   eid, ep + "up",   re->up);
+                append_ram_slice(plan.moe.down_exps, eid, ep + "down", re->down);
+            }
             ++telemetry.expert_ram_hits;
         } else {
             const std::string ep = "exp." + std::to_string(eid) + ".";
@@ -1953,6 +1959,16 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
                 w_gate = vram_hits[k]->gate;
                 w_up   = vram_hits[k]->up;
                 w_down = vram_hits[k]->down;
+            } else if (ram_hits[k] != nullptr) {
+                auto make_ram_t = [&](const TensorLocation& packed, const char* sname, const uint8_t* ptr) {
+                    const TensorLocation loc = plan.moe.slice_for_expert(packed, sel.expert_ids[k], sname);
+                    ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
+                    t->data = const_cast<uint8_t*>(ptr);
+                    return t;
+                };
+                w_gate = make_ram_t(plan.moe.gate_exps, "gate", ram_hits[k]->gate);
+                w_up   = make_ram_t(plan.moe.up_exps,   "up",   ram_hits[k]->up);
+                w_down = make_ram_t(plan.moe.down_exps, "down", ram_hits[k]->down);
             } else {
                 const std::string ep = "exp." + std::to_string(eid) + ".";
                 w_gate = moe_vram_buf_.get_tensor(0, ep + "gate");
@@ -2282,9 +2298,10 @@ void DoubleBufferedPipeline::execute_moe_layer_batch(int layer_idx,
 
     // Step 4a & 4b: Split RAM vs Disk experts, and overlap GPU (VRAM experts) || CPU (RAM experts + Decompress-Once L3)
     const bool use_hybrid_cpu_moe =
-        hybrid_prefill_threshold_ > 0 &&
-        B >= hybrid_prefill_threshold_ &&
-        (cpu_fallback_backend_ != nullptr || ggml_backend_is_cpu(compute_backend_.get()));
+        ggml_backend_is_cpu(compute_backend_.get()) ||
+        (hybrid_prefill_threshold_ > 0 &&
+         B >= hybrid_prefill_threshold_ &&
+         cpu_fallback_backend_ != nullptr);
 
     std::vector<int> ram_union;
     std::vector<int> stream_union;
@@ -3058,6 +3075,8 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
     std::vector<ReadvRequest> readv_reqs;
     std::vector<const void*> dma_src_ptrs;
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
+    std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
+    const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
 
     size_t host_cursor = 0;
     size_t nvme_bytes_read = 0;
@@ -3102,10 +3121,14 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
             vram_hits[k] = ve;
             ++telemetry.expert_vram_hits;
         } else if (const auto* re = expert_cache_.find_ram(layer_idx, eid)) {
-            const std::string ep = "exp." + std::to_string(eid) + ".";
-            append_ram_slice(plan.moe.gate_exps, eid, ep + "gate", re->gate);
-            append_ram_slice(plan.moe.up_exps,   eid, ep + "up",   re->up);
-            append_ram_slice(plan.moe.down_exps, eid, ep + "down", re->down);
+            if (cpu_backend) {
+                ram_hits[k] = re;
+            } else {
+                const std::string ep = "exp." + std::to_string(eid) + ".";
+                append_ram_slice(plan.moe.gate_exps, eid, ep + "gate", re->gate);
+                append_ram_slice(plan.moe.up_exps,   eid, ep + "up",   re->up);
+                append_ram_slice(plan.moe.down_exps, eid, ep + "down", re->down);
+            }
             ++telemetry.expert_ram_hits;
         } else {
             const std::string ep = "exp." + std::to_string(eid) + ".";
@@ -3164,6 +3187,16 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
                 w_gate = vram_hits[k]->gate;
                 w_up   = vram_hits[k]->up;
                 w_down = vram_hits[k]->down;
+            } else if (ram_hits[k] != nullptr) {
+                auto make_ram_t = [&](const TensorLocation& packed, const char* sname, const uint8_t* ptr) {
+                    const TensorLocation loc = plan.moe.slice_for_expert(packed, sel.expert_ids[k], sname);
+                    ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
+                    t->data = const_cast<uint8_t*>(ptr);
+                    return t;
+                };
+                w_gate = make_ram_t(plan.moe.gate_exps, "gate", ram_hits[k]->gate);
+                w_up   = make_ram_t(plan.moe.up_exps,   "up",   ram_hits[k]->up);
+                w_down = make_ram_t(plan.moe.down_exps, "down", ram_hits[k]->down);
             } else {
                 const int eid = sel.expert_ids[k];
                 const std::string ep = "exp." + std::to_string(eid) + ".";
@@ -3555,9 +3588,10 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer_batch(int layer_idx,
     std::unordered_map<int, std::vector<std::pair<size_t, float>>> expert_users;
 
     const bool use_hybrid_cpu_moe =
-        hybrid_prefill_threshold_ > 0 &&
-        B >= hybrid_prefill_threshold_ &&
-        (cpu_fallback_backend_ != nullptr || ggml_backend_is_cpu(compute_backend_.get()));
+        ggml_backend_is_cpu(compute_backend_.get()) ||
+        (hybrid_prefill_threshold_ > 0 &&
+         B >= hybrid_prefill_threshold_ &&
+         cpu_fallback_backend_ != nullptr);
 
     for (size_t b = 0; b < B; ++b) {
         for (size_t k = 0; k < sels[b].expert_ids.size(); ++k) {

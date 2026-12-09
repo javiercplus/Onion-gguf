@@ -237,6 +237,7 @@ void print_usage(const char* argv0) {
 }
 
 struct CliOptions {
+    bool vram_budget_explicit = false;
     std::string chat_template_file;
     onion_gguf::PipelineConfig cfg;
     onion_gguf::SpeculativeConfig spec_cfg;
@@ -429,6 +430,7 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
             next_arg(f), kReasoningTable, "--reasoning-format", "deepseek|none");
     });
     bind_flag(table, {"--vram-budget"}, [&](std::string_view f) {
+        opts.vram_budget_explicit = true;
         opts.cfg.vram_budget_mb = std::stoull(next_arg(f));
     });
     bind_flag(table, {"--ram-budget"}, [&](std::string_view f) {
@@ -599,6 +601,9 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
         if (help_requested) {
             return std::nullopt;
         }
+    }
+    if (opts.cfg.backend == onion_gguf::BackendPreference::Cpu && !opts.vram_budget_explicit) {
+        opts.cfg.vram_budget_mb = 0;
     }
     return opts;
 }
