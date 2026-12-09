@@ -187,7 +187,9 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                 if (ggml_backend_buffer_init_tensor(vram_buffer_.get(), t) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("ExpertTierCache: init_tensor failed");
                 }
-                const uint8_t* payload = read_slice(packed, eid);
+                const uint8_t* payload = (mmap_base != nullptr)
+                                             ? (mmap_base + packed.raw_file_offset + static_cast<uint64_t>(eid) * raw_sz)
+                                             : read_slice(packed, eid);
                 ggml_backend_tensor_set(t, payload, 0, raw_sz);
                 cursor = align_up_size(cursor + alloc_sz, align);
                 return t;
