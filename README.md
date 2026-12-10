@@ -1,4 +1,8 @@
+
+<img width="128" height="128" alt="ONION-gguf" src="https://github.com/user-attachments/assets/b6eff701-c58c-487e-a33a-e164cc0e924f" />
+
 # onion-gguf
+
 
 <a href="https://dl.javierc.online/wtfpl-babe/WTFPL-BABE.txt">
   <img src="https://dl.javierc.online/wtfpl-babe/wtfpl-babe-badge.png" alt="License: WTFPL-BABE" height="28">
