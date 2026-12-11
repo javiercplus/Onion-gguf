@@ -1,7 +1,7 @@
-#include "onion_gguf/http_server.hpp"
-#include "onion_gguf/pipeline.hpp"
-#include "onion_gguf/raii.hpp"
-#include "onion_gguf/tokenizer.hpp"
+#include "onion_gguf/server/http_server.hpp"
+#include "onion_gguf/runtime/pipeline.hpp"
+#include "onion_gguf/core/raii.hpp"
+#include "onion_gguf/gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"

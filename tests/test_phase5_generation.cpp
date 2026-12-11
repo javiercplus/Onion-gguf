@@ -1,5 +1,6 @@
-#include "onion_gguf/pipeline.hpp"
-#include "onion_gguf/tokenizer.hpp"
+#include "onion_gguf/runtime/sampler.hpp"
+#include "onion_gguf/runtime/pipeline.hpp"
+#include "onion_gguf/gguf/tokenizer.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"

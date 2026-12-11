@@ -53,21 +53,59 @@ find_path(LIBURING_INCLUDE_DIR liburing.h)
 find_library(LIBURING_LIBRARY uring)
 
 add_library(onion_gguf STATIC
-    src/gguf_parser.cpp
-    src/io_uring_reader.cpp
-    src/memory_pool.cpp
-    src/vram_ring_buffer.cpp
-    src/vram_layer_cache.cpp
-    src/expert_tier_cache.cpp
-    src/kv_cache.cpp
-    src/recurrent_state.cpp
-    src/moe_router.cpp
-    src/sampler.cpp
-    src/chat_template.cpp
-    src/tokenizer.cpp
-    src/pipeline.cpp
-    src/speculative.cpp
-    src/http_server.cpp
+    src/gguf/gguf_parser.cpp
+    src/memory/io_uring_reader_liburing.cpp
+    src/memory/io_uring_reader_raw.cpp
+    src/memory/memory_pool.cpp
+    src/memory/vram_ring_buffer.cpp
+    src/memory/vram_layer_cache.cpp
+    src/memory/expert_tier_cache.cpp
+    src/memory/expert_tier_cache_rebalance.cpp
+    src/memory/expert_tier_cache_freq_map.cpp
+    src/memory/kv_cache.cpp
+    src/memory/kv_snapshot.cpp
+    src/memory/kv_cache_dir.cpp
+    src/memory/recurrent_state.cpp
+    src/architectures/moe_router.cpp
+    src/runtime/sampler.cpp
+    src/chat/chat_template.cpp
+    src/chat/chat_template_format.cpp
+    src/chat/chat_template_custom.cpp
+    src/chat/chat_template_jinja_exec.cpp
+    src/gguf/tokenizer.cpp
+    src/architectures/attention_gqa.cpp
+    src/architectures/attention_ssm.cpp
+    src/architectures/moe_common.cpp
+    src/architectures/dense_layer.cpp
+    src/architectures/moe_layer_attention.cpp
+    src/architectures/moe_layer_ffn.cpp
+    src/architectures/moe_layer_batch.cpp
+    src/architectures/moe_layer_batch_experts.cpp
+    src/architectures/moe_shared_batch.cpp
+    src/architectures/qwen4exp_deltanet.cpp
+    src/architectures/qwen4exp_ffn.cpp
+    src/architectures/qwen4exp_batch.cpp
+    src/architectures/qwen4exp_batch_experts.cpp
+    src/architectures/qwen4exp_ple.cpp
+    src/runtime/pipeline_support.cpp
+    src/runtime/backend_select.cpp
+    src/runtime/pipeline_ctor.cpp
+    src/runtime/pipeline_io.cpp
+    src/runtime/pipeline_embed.cpp
+    src/runtime/pipeline_logits.cpp
+    src/runtime/pipeline_static_decode.cpp
+    src/runtime/pipeline_decode.cpp
+    src/runtime/pipeline_experts.cpp
+    src/runtime/speculative.cpp
+    src/server/http_stream_feed.cpp
+    src/server/http_stream_parser.cpp
+    src/server/http_lifecycle.cpp
+    src/server/http_scheduler.cpp
+    src/server/http_endpoints.cpp
+    src/server/http_completions.cpp
+    src/server/http_chat_parse.cpp
+    src/server/http_chat.cpp
+    src/server/http_chat_prefill.cpp
 )
 
 target_include_directories(onion_gguf
@@ -171,7 +209,14 @@ target_link_libraries(test_phase13_mmap_hybrid_bailing3 PRIVATE onion_gguf)
 target_compile_options(test_phase13_mmap_hybrid_bailing3 PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase13_mmap_hybrid_bailing3 COMMAND test_phase13_mmap_hybrid_bailing3)
 
-add_executable(onion-gguf-cli src/cli_main.cpp)
+add_executable(onion-gguf-cli
+    src/cli/cli_main.cpp
+    src/cli/cli_options.cpp
+    src/cli/cli_synthetic.cpp
+    src/cli/cli_server.cpp
+    src/cli/cli_chat.cpp
+    src/cli/cli_generate.cpp
+)
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
 target_compile_options(onion-gguf-cli PRIVATE -Wall -Wextra -Wpedantic)
 

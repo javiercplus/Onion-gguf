@@ -1,5 +1,5 @@
-#include "onion_gguf/pipeline.hpp"
-#include "onion_gguf/speculative.hpp"
+#include "onion_gguf/runtime/pipeline.hpp"
+#include "onion_gguf/runtime/speculative.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"

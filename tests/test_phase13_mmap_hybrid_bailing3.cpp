@@ -1,6 +1,6 @@
-#include "onion_gguf/gguf_parser.hpp"
-#include "onion_gguf/http_server.hpp"
-#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/gguf/gguf_parser.hpp"
+#include "onion_gguf/server/http_server.hpp"
+#include "onion_gguf/runtime/pipeline.hpp"
 
 #include "ggml-cpp.h"
 #include "ggml.h"

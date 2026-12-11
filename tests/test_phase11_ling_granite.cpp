@@ -1,6 +1,6 @@
-#include "onion_gguf/chat_template.hpp"
-#include "onion_gguf/gguf_parser.hpp"
-#include "onion_gguf/pipeline.hpp"
+#include "onion_gguf/chat/chat_template.hpp"
+#include "onion_gguf/gguf/gguf_parser.hpp"
+#include "onion_gguf/runtime/pipeline.hpp"
 
 #include "ggml.h"
 #include "gguf.h"
