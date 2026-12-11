@@ -82,6 +82,7 @@ add_library(onion_gguf STATIC
     src/architectures/moe_layer_batch.cpp
     src/architectures/moe_layer_batch_experts.cpp
     src/architectures/moe_shared_batch.cpp
+    src/architectures/moe_expert_batched.cpp
     src/architectures/qwen4exp_deltanet.cpp
     src/architectures/qwen4exp_ffn.cpp
     src/architectures/qwen4exp_batch.cpp

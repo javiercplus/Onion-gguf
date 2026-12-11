@@ -292,6 +292,22 @@ private:
                                       const std::vector<std::vector<float>>& ple_embs,
                                       std::vector<std::vector<float>>& hiddens,
                                       TelemetryReport& telemetry);
+    void moe_apply_expert_batched(int eid,
+                                  ggml_tensor* w_gate,
+                                  ggml_tensor* w_up,
+                                  ggml_tensor* w_down,
+                                  const std::vector<std::pair<size_t, float>>& users,
+                                  int64_t n_embd,
+                                  float res_scale,
+                                  ggml_tensor* gate_exps_b,
+                                  ggml_tensor* up_exps_b,
+                                  ggml_tensor* down_exps_b,
+                                  bool use_oai_swiglu,
+                                  float swiglu_limit,
+                                  const std::vector<std::vector<float>>& ffn_in_bufs,
+                                  std::vector<std::vector<float>>& accum,
+                                  TelemetryReport& telemetry);
+
     void moe_ffn_forward(const std::string& prefix,
                          const LayerPlan& plan,
                          int64_t n_embd,
