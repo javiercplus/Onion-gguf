@@ -1,5 +1,6 @@
+<img width="128" height="128" alt="Onion-GGUF" src="https://github.com/user-attachments/assets/e26456e4-b163-4f6d-9572-480951b14d53" />
 
-<img width="128" height="128" alt="ONION-gguf" src="https://github.com/user-attachments/assets/b6eff701-c58c-487e-a33a-e164cc0e924f" />
+
 
 # onion-gguf
 
