@@ -106,6 +106,23 @@ cmake --build build-cpu -j && ctest --test-dir build-cpu --output-on-failure
 ./build-cuda/onion-gguf-cli --profile ide -m Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf --vram-budget 3500 --port 8080 -v
 ```
 
+## Agent Mode (`--agent` + MCP)
+
+Autonomous coding agent with **native tool calling** (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_search`, `bash`) and an optional **MCP stdio client**, reusing the KV cache across tool steps.
+
+```bash
+# Built-in tools, auto-approved, confined to the current workspace
+./build-cuda/onion-gguf-cli -m model.gguf --agent --auto-approve --workspace . \
+  -p "Read docs/PERF_BENCHMARK.md and summarize the benchmark table."
+
+# Attach an external MCP server (example: get_current_time / get_system_info)
+./build-cuda/onion-gguf-cli -m model.gguf --agent \
+  --mcp-config examples/mcp-config.json --auto-approve --no-think \
+  -p "Call get_current_time and get_system_info, then summarize."
+```
+
+See **[docs/AGENT_MODE.md](docs/AGENT_MODE.md)** for flag reference, tool formats (ChatML/Qwen, Ling/Bailing, Harmony), MCP configuration, and KV-cache reuse details.
+
 ## Documentation & Credits
 
 - **[MANUAL.md](MANUAL.md)** / **[MANUAL_ES.md](MANUAL_ES.md)** — Full CLI reference, server endpoints, `curl` examples, and architecture comparison.

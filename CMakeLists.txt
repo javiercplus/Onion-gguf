@@ -220,6 +220,12 @@ target_link_libraries(test_agent_tools PRIVATE onion_gguf)
 target_compile_options(test_agent_tools PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME agent_tools COMMAND test_agent_tools)
 
+add_executable(test_agent_mcp tests/test_agent_mcp.cpp)
+target_link_libraries(test_agent_mcp PRIVATE onion_gguf)
+target_compile_options(test_agent_mcp PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(test_agent_mcp PRIVATE ONION_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME agent_mcp COMMAND test_agent_mcp)
+
 add_executable(onion-gguf-cli
     src/cli/cli_main.cpp
     src/cli/cli_config.cpp

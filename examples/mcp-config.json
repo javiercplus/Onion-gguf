@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "echo-time": {
+      "command": "python3",
+      "args": ["examples/mcp_echo_time_server.py"]
+    }
+  }
+}
