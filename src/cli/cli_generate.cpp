@@ -37,6 +37,10 @@ int run_generate(DoubleBufferedPipeline& pipeline,
         std::vector<float> logits;
         int32_t pos = 0;
         int32_t next_tok = 0;
+        double bench_pp_ms = 0.0;
+        size_t bench_pp_tokens = 0;
+        double bench_tg_ms = 0.0;
+        size_t bench_tg_tokens = 0;
 
         if (!tokenizer.empty()) {
             const bool use_chat = chat_flag || (!no_chat_flag && tokenizer.has_chat_template());
@@ -122,6 +126,7 @@ int run_generate(DoubleBufferedPipeline& pipeline,
                 }
                 std::cout << "\n";
             } else {
+            const auto bench_pf0 = std::chrono::steady_clock::now();
             const bool use_batch_prefill =
                 pipeline.hybrid_prefill_threshold() > 0 &&
                 prompt_ids.size() >= pipeline.hybrid_prefill_threshold() &&
@@ -181,6 +186,9 @@ int run_generate(DoubleBufferedPipeline& pipeline,
                 (pipeline.expert_vram_count() > 0 || pipeline.expert_ram_count() > 0)) {
                 pipeline.promote_hot_experts();
             }
+            const auto bench_pf1 = std::chrono::steady_clock::now();
+            bench_pp_ms = std::chrono::duration<double, std::milli>(bench_pf1 - bench_pf0).count();
+            bench_pp_tokens = prompt_ids.size();
             next_tok = sampler.sample(logits);
             const bool use_gpu_greedy = sampler.is_greedy() && pipeline.is_static_argmax_active();
             onion_gguf::PromptNgramIndex ngram_idx;
@@ -192,11 +200,14 @@ int run_generate(DoubleBufferedPipeline& pipeline,
             if (!use_chat) {
                 std::cout << prompt;
             }
+            const auto bench_dc0 = std::chrono::steady_clock::now();
+            size_t bench_gen = 0;
             for (int step = 0; step < n_predict; ++step) {
                 if (tokenizer.is_stop_token(next_tok)) {
                     break;
                 }
                 std::cout << tokenizer.decode_token(next_tok, true) << std::flush;
+                ++bench_gen;
                 if (step + 1 >= n_predict || static_cast<size_t>(pos) >= pipeline.ctx_size()) {
                     break;
                 }
@@ -268,6 +279,9 @@ int run_generate(DoubleBufferedPipeline& pipeline,
             if (!cfg.expert_map_save_path.empty() && pipeline.expert_total_count() > 0) {
                 pipeline.save_expert_map(cfg.expert_map_save_path);
             }
+            const auto bench_dc1 = std::chrono::steady_clock::now();
+            bench_tg_ms = std::chrono::duration<double, std::milli>(bench_dc1 - bench_dc0).count();
+            bench_tg_tokens = bench_gen;
             std::cout << "\n";
             }
         } else {
@@ -304,6 +318,16 @@ int run_generate(DoubleBufferedPipeline& pipeline,
             }
         }
 
+        if (benchmark && bench_pp_tokens > 0) {
+            const double pp = bench_pp_ms > 0.0 ? (1000.0 * static_cast<double>(bench_pp_tokens) / bench_pp_ms) : 0.0;
+            const double tg = bench_tg_ms > 0.0 ? (1000.0 * static_cast<double>(bench_tg_tokens) / bench_tg_ms) : 0.0;
+            std::cout << "[Bench] pp_tokens=" << bench_pp_tokens
+                      << " pp_ms=" << std::fixed << std::setprecision(2) << bench_pp_ms
+                      << " pp_tok_s=" << std::setprecision(2) << pp
+                      << " tg_tokens=" << bench_tg_tokens
+                      << " tg_ms=" << std::setprecision(2) << bench_tg_ms
+                      << " tg_tok_s=" << std::setprecision(2) << tg << "\n";
+        }
         if (benchmark && steps_run > 0) {
             const double avg_wall = sum_wall / steps_run;
             std::cout << "\n=== Benchmark Summary (" << steps_run << " token steps) ===\n"
