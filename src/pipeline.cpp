@@ -3600,7 +3600,7 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
             moe_sum = (moe_sum == nullptr) ? sh_out : ggml_add(ctx.get(), moe_sum, sh_out);
         }
 
-        ggml_tensor* out = build_hc_post(ctx.get(), h_mix_t, moe_sum, inj_t);
+        ggml_tensor* out = (moe_sum != nullptr) ? build_hc_post(ctx.get(), h_mix_t, moe_sum, inj_t) : h_mix_t;
         ggml_set_output(out);
 
         ggml_cgraph* gf = ggml_new_graph(ctx.get());
@@ -3614,10 +3614,95 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer(int layer_idx,
         ggml_backend_tensor_set(h_mix_t, h_ffn_mixed_buf.data(), 0, static_cast<size_t>(hc_width) * sizeof(float));
         ggml_backend_tensor_set(ffn_in_t, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
         ggml_backend_tensor_set(inj_t, ffn_inj_buf.data(), 0, static_cast<size_t>(hc_count) * sizeof(float));
-        if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("execute_qwen4exp_layer(ffn): ggml_backend_graph_compute failed");
+        if (hybrid_cpu_ram_n1) {
+            if (ggml_backend_graph_compute_async(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("execute_qwen4exp_layer(ffn): ggml_backend_graph_compute_async failed");
+            }
+        } else {
+            if (ggml_backend_graph_compute(compute_backend_.get(), gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("execute_qwen4exp_layer(ffn): ggml_backend_graph_compute failed");
+            }
+            ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(hc_width) * sizeof(float));
         }
-        ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(hc_width) * sizeof(float));
+
+        if (hybrid_cpu_ram_n1) {
+            std::vector<int32_t> cpu_ids;
+            std::vector<float>   cpu_ws;
+            for (size_t k = 0; k < sel.expert_ids.size(); ++k) {
+                if (ram_hits[k] != nullptr) {
+                    cpu_ids.push_back(sel.expert_ids[k]);
+                    cpu_ws.push_back(sel.weights[k]);
+                }
+            }
+            std::vector<float> cpu_out;
+            if (!cpu_ids.empty()) {
+                const auto cpu_t0 = Clock::now();
+                const int64_t n_cpu_exps = static_cast<int64_t>(cpu_ids.size());
+                const size_t cpu_ctx_size = ggml_tensor_overhead() * 48 + ggml_graph_overhead();
+                ggml_context_ptr cpu_ctx(ggml_init({cpu_ctx_size, nullptr, true}));
+                if (!cpu_ctx) {
+                    throw std::runtime_error("execute_qwen4exp_layer(hybrid-cpu-n1): ggml_init failed");
+                }
+                auto make_3d_mmap = [&](const TensorLocation& loc) {
+                    ggml_tensor* t = ggml_new_tensor(cpu_ctx.get(), loc.type, loc.n_dims, loc.ne.data());
+                    t->data = const_cast<uint8_t*>(mmap_file_.data() + loc.raw_file_offset);
+                    return t;
+                };
+                ggml_tensor* w_gate_3d = make_3d_mmap(plan.moe.gate_exps);
+                ggml_tensor* w_up_3d   = make_3d_mmap(plan.moe.up_exps);
+                ggml_tensor* w_down_3d = make_3d_mmap(plan.moe.down_exps);
+
+                ggml_tensor* ffn_in_3d = ggml_new_tensor_3d(cpu_ctx.get(), GGML_TYPE_F32, n_embd, 1, 1);
+                ggml_tensor* ids_t     = ggml_new_tensor_2d(cpu_ctx.get(), GGML_TYPE_I32, n_cpu_exps, 1);
+                ggml_tensor* w_t       = ggml_new_tensor_3d(cpu_ctx.get(), GGML_TYPE_F32, 1, n_cpu_exps, 1);
+                ggml_set_input(ffn_in_3d);
+                ggml_set_input(ids_t);
+                ggml_set_input(w_t);
+
+                ggml_tensor* g_out    = ggml_mul_mat_id(cpu_ctx.get(), w_gate_3d, ffn_in_3d, ids_t);
+                ggml_tensor* u_out    = ggml_mul_mat_id(cpu_ctx.get(), w_up_3d, ffn_in_3d, ids_t);
+                ggml_tensor* act      = ggml_mul(cpu_ctx.get(), ggml_silu(cpu_ctx.get(), g_out), u_out);
+                ggml_tensor* exp_out  = ggml_mul_mat_id(cpu_ctx.get(), w_down_3d, act, ids_t);
+                ggml_tensor* weighted = ggml_mul(cpu_ctx.get(), exp_out, w_t);
+                ggml_tensor* cpu_sum  = nullptr;
+                for (int64_t k = 0; k < n_cpu_exps; ++k) {
+                    ggml_tensor* slice = ggml_view_1d(cpu_ctx.get(), weighted, n_embd,
+                                                      static_cast<size_t>(k) * weighted->nb[1]);
+                    cpu_sum = (cpu_sum == nullptr) ? slice : ggml_add(cpu_ctx.get(), cpu_sum, slice);
+                }
+                if (cpu_sum->view_src != nullptr) {
+                    cpu_sum = ggml_cont(cpu_ctx.get(), cpu_sum);
+                }
+                ggml_set_output(cpu_sum);
+
+                ggml_cgraph* cpu_gf = ggml_new_graph(cpu_ctx.get());
+                ggml_build_forward_expand(cpu_gf, cpu_sum);
+                if (!ggml_gallocr_reserve(cpu_graph_allocr_.get(), cpu_gf) ||
+                    !ggml_gallocr_alloc_graph(cpu_graph_allocr_.get(), cpu_gf)) {
+                    throw std::runtime_error("execute_qwen4exp_layer(hybrid-cpu-n1): ggml_gallocr_alloc_graph failed");
+                }
+                ggml_backend_tensor_set(ffn_in_3d, ffn_in_buf.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+                ggml_backend_tensor_set(ids_t, cpu_ids.data(), 0, cpu_ids.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(w_t, cpu_ws.data(), 0, cpu_ws.size() * sizeof(float));
+                if (ggml_backend_graph_compute(cpu_fallback_backend_.get(), cpu_gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("execute_qwen4exp_layer(hybrid-cpu-n1): ggml_backend_graph_compute failed");
+                }
+                cpu_out.resize(static_cast<size_t>(n_embd));
+                ggml_backend_tensor_get(cpu_sum, cpu_out.data(), 0, static_cast<size_t>(n_embd) * sizeof(float));
+                telemetry.gpu_compute_ms += elapsed_ms(cpu_t0, Clock::now());
+            }
+            ggml_backend_synchronize(compute_backend_.get());
+            ggml_backend_tensor_get(out, hidden.data(), 0, static_cast<size_t>(hc_width) * sizeof(float));
+            if (!cpu_out.empty()) {
+                for (int64_t c = 0; c < hc_count; ++c) {
+                    const float w_inj = 2.0f / (1.0f + std::exp(-ffn_inj_buf[static_cast<size_t>(c)]));
+                    float* dst = hidden.data() + static_cast<size_t>(c * n_embd);
+                    for (int64_t j = 0; j < n_embd; ++j) {
+                        dst[j] += cpu_out[static_cast<size_t>(j)] * w_inj;
+                    }
+                }
+            }
+        }
     }
     const auto gpu_moe_t1 = Clock::now();
     telemetry.gpu_compute_ms += elapsed_ms(gpu_moe_t0, gpu_moe_t1);

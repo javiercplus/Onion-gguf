@@ -406,7 +406,8 @@ std::string format_chat_messages(ChatTemplateFamily family,
                 }
             }
             if (add_generation_prompt) {
-                out += "<|im_start|>assistant\n";
+                out += enable_thinking ? "<|im_start|>assistant\n"
+                                       : "<|im_start|>assistant\n<think>\n\n</think>\n";
             }
             break;
         }
