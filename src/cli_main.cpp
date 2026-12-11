@@ -965,6 +965,7 @@ int main(int argc, char** argv) {
                 const bool use_gpu_greedy = turn_sampler.is_greedy() && pipeline.is_static_argmax_active();
                 int32_t next_tok = turn_sampler.sample(logits);
                 onion_gguf::AssistantStreamParser stream_parser(/*tools_active=*/false, cfg.verbose, srv_cfg.reasoning_format);
+                stream_parser.set_initial_reasoning(std::string_view(formatted).ends_with("<think>"));
                 bool in_reasoning = false;
                 std::string assistant_reply;
                 int gen_count = 0;
@@ -981,8 +982,10 @@ int main(int argc, char** argv) {
                             std::cout << ev.text << std::flush;
                         } else if (ev.kind == onion_gguf::StreamDeltaEvent::Kind::Content) {
                             if (in_reasoning) {
-                                std::cout << " [/thinking]\033[0m\n";
+                                std::cout << " [/thinking]\033[0m\n\n---\n\n";
                                 in_reasoning = false;
+                            } else if (stream_parser.consume_reasoning_closed()) {
+                                std::cout << "\n\n---\n\n";
                             }
                             std::cout << ev.text << std::flush;
                             assistant_reply += ev.text;
@@ -994,9 +997,15 @@ int main(int argc, char** argv) {
                     if (!tokenizer.empty() && tokenizer.is_stop_token(next_tok)) {
                         break;
                     }
-                    const std::string piece = !tokenizer.empty()
-                                                  ? tokenizer.decode_token(next_tok, /*skip_special=*/true)
-                                                  : ("<tok" + std::to_string(next_tok) + ">");
+                    std::string piece;
+                    if (tokenizer.empty()) {
+                        piece = "<tok" + std::to_string(next_tok) + ">";
+                    } else {
+                        const std::string raw_piece = tokenizer.decode_token(next_tok, /*skip_special=*/false);
+                        piece = (raw_piece == "<think>" || raw_piece == "</think>")
+                                    ? raw_piece
+                                    : tokenizer.decode_token(next_tok, /*skip_special=*/true);
+                    }
                     emit_chat_events(stream_parser.feed(piece));
                     ++gen_count;
 

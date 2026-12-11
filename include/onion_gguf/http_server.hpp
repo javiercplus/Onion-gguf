@@ -76,7 +76,18 @@ public:
     std::vector<StreamDeltaEvent> feed(std::string_view chunk);
     std::vector<StreamDeltaEvent> finish();
 
+    void set_initial_reasoning(bool enabled = true) noexcept {
+        if (enabled && reasoning_format_ == ReasoningFormat::DeepSeek) {
+            mode_ = Mode::Reasoning;
+        }
+    }
+
     [[nodiscard]] bool has_tool_calls() const noexcept { return tool_call_count_ > 0; }
+    [[nodiscard]] bool consume_reasoning_closed() noexcept {
+        const bool v = reasoning_closed_;
+        reasoning_closed_ = false;
+        return v;
+    }
 
 private:
     [[nodiscard]] bool is_allowed_tool_name(std::string_view name) const;
@@ -90,6 +101,7 @@ private:
     std::string buf_;
     int tool_call_count_ = 0;
     bool trim_next_content_ws_ = false;
+    bool reasoning_closed_ = false;
 };
 
 struct ServerConfig {

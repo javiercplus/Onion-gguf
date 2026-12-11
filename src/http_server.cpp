@@ -783,6 +783,12 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                     }
                     continue;
                 }
+                if (parse_reasoning && buf_.starts_with(kThinkClose)) {
+                    buf_.erase(0, kThinkClose.size());
+                    trim_next_content_ws_ = true;
+                    reasoning_closed_ = true;
+                    continue;
+                }
                 if (parse_reasoning) {
                     bool matched_harmony_open = false;
                     bool wait_harmony_message = false;
@@ -851,7 +857,7 @@ std::vector<StreamDeltaEvent> AssistantStreamParser::feed(std::string_view chunk
                 }
                 bool wait_prefix = is_strict_prefix(buf_, kToolOpen);
                 if (parse_reasoning && !wait_prefix) {
-                    if (is_strict_prefix(buf_, kThinkOpen)) {
+                    if (is_strict_prefix(buf_, kThinkOpen) || is_strict_prefix(buf_, kThinkClose)) {
                         wait_prefix = true;
                     } else {
                         for (const auto marker : kHarmonyAllPrefixes) {
@@ -1221,6 +1227,19 @@ ParsedAssistantOutput parse_assistant_output_impl(std::string_view raw,
 
     if (out.has_reasoning || !out.tool_calls.empty()) {
         out.content = trim_ascii(out.content);
+    }
+    if (!out.has_reasoning && reasoning_format == ReasoningFormat::DeepSeek) {
+        constexpr std::string_view kClose = "</think>";
+        const size_t close_pos = raw.find(kClose);
+        if (close_pos != std::string_view::npos && raw.substr(0, close_pos).find("<think>") == std::string_view::npos) {
+            out.has_reasoning = true;
+            out.reasoning_content.assign(raw.substr(0, close_pos));
+            std::string_view after = raw.substr(close_pos + kClose.size());
+            while (!after.empty() && (after.front() == '\n' || after.front() == '\r')) {
+                after.remove_prefix(1);
+            }
+            out.content.assign(after);
+        }
     }
     return out;
 }
@@ -2622,7 +2641,9 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
     std::string generated_text;
     std::string finish_reason = "length";
     int completion_tokens = 0;
+    const bool prompt_starts_think = std::string_view(formatted_prompt).ends_with("<think>");
     AssistantStreamParser stream_parser(allowed_tool_names, cfg_.verbose, cfg_.reasoning_format);
+    stream_parser.set_initial_reasoning(prompt_starts_think);
     const auto decode_t0 = std::chrono::steady_clock::now();
 
     enum class LogState { None, Think, Out };
@@ -2838,6 +2859,7 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
         log_stream_events(stream_parser.finish());
     }
     AssistantStreamParser non_stream_parser(allowed_tool_names, cfg_.verbose, cfg_.reasoning_format);
+    non_stream_parser.set_initial_reasoning(prompt_starts_think);
     const ParsedAssistantOutput parsed = parse_assistant_output_impl(generated_text, non_stream_parser, cfg_.reasoning_format);
     if (!parsed.tool_calls.empty()) {
         finish_reason = "tool_calls";
