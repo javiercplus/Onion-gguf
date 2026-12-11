@@ -53,7 +53,7 @@ void DoubleBufferedPipeline::moe_ffn_forward(const std::string& prefix,
         const float swiglu_limit  = index_.hparams().swiglu_limit;
 
         ggml_tensor* moe_sum = nullptr;
-        bool all_ram_hits = cpu_backend && mmap_file_.valid() && !sel.expert_ids.empty() &&
+        bool all_ram_hits = fuse_moe_decode_ && cpu_backend && mmap_file_.valid() && !sel.expert_ids.empty() &&
                             plan.moe.gate_exps.n_dims == 3 && plan.moe.up_exps.n_dims == 3 &&
                             plan.moe.down_exps.n_dims == 3;
         if (all_ram_hits) {
