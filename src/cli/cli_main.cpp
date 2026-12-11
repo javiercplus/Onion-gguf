@@ -178,6 +178,9 @@ int main(int argc, char** argv) {
         if (serve_mode) {
             return run_server(pipeline, tokenizer, opts);
         }
+        if (opts.agent_flag) {
+            return onion_gguf::run_agent(pipeline, tokenizer, samp_cfg, active_chat_tmpl, opts);
+        }
         if (run_interactive_chat) {
             return onion_gguf::run_interactive_chat(pipeline, tokenizer, samp_cfg, active_chat_tmpl, opts);
         }

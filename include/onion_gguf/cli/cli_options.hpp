@@ -56,6 +56,13 @@ struct CliOptions {
     bool no_chat_flag = false;
     bool prompt_explicit = false;
     bool port_explicit = false;
+    // Agentic mode (--agent / tool calling / MCP)
+    bool agent_flag = false;
+    bool auto_approve = false;
+    std::string mcp_config;
+    std::string workspace = ".";
+    int max_agent_steps = 12;
+    int tool_timeout_ms = 30000;
 };
 
 std::optional<CliOptions> parse_cli_args(int argc, char** argv);
@@ -70,6 +77,11 @@ int run_interactive_chat(DoubleBufferedPipeline& pipeline,
                          SamplingConfig samp_cfg,
                          ChatTemplateFamily active_chat_tmpl,
                          const CliOptions& opts);
+int run_agent(DoubleBufferedPipeline& pipeline,
+              const GgufTokenizer& tokenizer,
+              SamplingConfig samp_cfg,
+              ChatTemplateFamily active_chat_tmpl,
+              const CliOptions& opts);
 int run_generate(DoubleBufferedPipeline& pipeline,
                  GgufTokenizer& tokenizer,
                  Sampler& sampler,

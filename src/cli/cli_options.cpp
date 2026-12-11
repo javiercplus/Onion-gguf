@@ -100,6 +100,11 @@ void print_usage(const char* argv0) {
               << "  --benchmark              Print detailed benchmark summary\n"
               << "  --synthetic-moe          Generate & benchmark a synthetic Qwen MoE GGUF\n"
               << "  --synthetic-dense        Generate & benchmark a synthetic dense GGUF\n"
+              << "  --agent                  Agentic chat: native tool calling loop (implies --chat)" << "\n"
+              << "  --mcp-config <file>      Attach MCP servers from JSON ({mcpServers:{name:{command,args}}})\n"
+              << "  --auto-approve           Skip [y/N/a] approval for bash/write_file/edit_file\n"
+              << "  --workspace <dir>        File-tool root (default '.'); --max-agent-steps <N> default 12;"
+              << " --tool-timeout-ms <ms> default 30000\n"
               << "  -h, --help               Show this help\n";
 }
 template <typename T>
@@ -462,6 +467,12 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     bind_flag(table, {"--benchmark"}, [&](std::string_view) { opts.benchmark = true; });
     bind_flag(table, {"--synthetic-moe"}, [&](std::string_view) { opts.synth_moe = true; });
     bind_flag(table, {"--synthetic-dense"}, [&](std::string_view) { opts.synth_dense = true; });
+    bind_flag(table, {"--agent"}, [&](std::string_view) { opts.agent_flag = true; opts.chat_flag = true; opts.serve_mode = false; });
+    bind_flag(table, {"--mcp-config"}, [&](std::string_view f) { opts.mcp_config = next_arg(f); });
+    bind_flag(table, {"--auto-approve"}, [&](std::string_view) { opts.auto_approve = true; });
+    bind_flag(table, {"--workspace"}, [&](std::string_view f) { opts.workspace = next_arg(f); });
+    bind_flag(table, {"--max-agent-steps"}, [&](std::string_view f) { opts.max_agent_steps = std::max(1, std::stoi(next_arg(f))); });
+    bind_flag(table, {"--tool-timeout-ms"}, [&](std::string_view f) { opts.tool_timeout_ms = std::max(1, std::stoi(next_arg(f))); });
     bind_flag(table, {"-h", "--help"}, [&](std::string_view) {
         print_usage(argv[0]);
         help_requested = true;

@@ -109,6 +109,9 @@ add_library(onion_gguf STATIC
     src/server/http_chat_parse.cpp
     src/server/http_chat.cpp
     src/server/http_chat_prefill.cpp
+    src/tools/tool_registry.cpp
+    src/tools/mcp_client.cpp
+    src/tools/tool_call_parser.cpp
 )
 
 target_include_directories(onion_gguf
@@ -212,6 +215,11 @@ target_link_libraries(test_phase13_mmap_hybrid_bailing3 PRIVATE onion_gguf)
 target_compile_options(test_phase13_mmap_hybrid_bailing3 PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase13_mmap_hybrid_bailing3 COMMAND test_phase13_mmap_hybrid_bailing3)
 
+add_executable(test_agent_tools tests/test_agent_tools.cpp)
+target_link_libraries(test_agent_tools PRIVATE onion_gguf)
+target_compile_options(test_agent_tools PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME agent_tools COMMAND test_agent_tools)
+
 add_executable(onion-gguf-cli
     src/cli/cli_main.cpp
     src/cli/cli_config.cpp
@@ -219,6 +227,7 @@ add_executable(onion-gguf-cli
     src/cli/cli_synthetic.cpp
     src/cli/cli_server.cpp
     src/cli/cli_chat.cpp
+    src/cli/cli_agent.cpp
     src/cli/cli_generate.cpp
 )
 target_link_libraries(onion-gguf-cli PRIVATE onion_gguf)
