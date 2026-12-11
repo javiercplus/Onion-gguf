@@ -104,6 +104,56 @@ AttentionResult build_gqa_attention(ggml_context* ctx,
                                     ggml_tensor* static_kq_mask = nullptr,
                                     size_t static_kv_len = 0);
 
+/**
+ * Result of a batched (n_tokens > 1) GQA attention build. When `supported` is
+ * false the caller must fall back to the per-token `build_gqa_attention` path
+ * (e.g. gated-Q or flash-attention-unsupported layers).
+ */
+struct GqaBatchResult {
+    ggml_tensor* attn_out = nullptr;  // [n_embd, N]
+    ggml_tensor* k_write  = nullptr;
+    ggml_tensor* v_write  = nullptr;
+    ggml_tensor* mask     = nullptr;  // [total_kv, N] F16 input; fill on host after allocr
+    int64_t kv_start = 0;
+    int64_t total_kv = 0;
+    bool supported = false;
+};
+
+/**
+ * Builds a single FlashAttention graph over `N` query tokens:
+ *   cur       : [n_embd, N] F32 input
+ *   positions : [N] I32 absolute positions (start_pos .. start_pos+N-1)
+ * KV cache rows [start_pos, start_pos+N-1] are written in one `ggml_cpy`. The
+ * returned `mask` [total_kv, N] F16 must be filled (0 = attend, -inf = masked)
+ * after graph allocation and before compute.
+ */
+GqaBatchResult build_gqa_attention_batch(ggml_context* ctx,
+                                         ggml_backend_t backend,
+                                         const ModelHyperparams& hparams,
+                                         const LayerTensorView& weights,
+                                         const std::string& prefix,
+                                         ggml_tensor* cur,
+                                         ggml_tensor* positions,
+                                         int32_t start_pos,
+                                         ggml_tensor* k_cache,
+                                         ggml_tensor* v_cache,
+                                         bool is_cuda,
+                                         bool flash_attn_enabled,
+                                         bool is_swa);
+
+/**
+ * Fills a `[total_kv, n_tokens]` F16 causal (+ optional sliding-window) mask:
+ * 0 for attended KV rows, -inf otherwise. `kv_start` is the absolute KV row that
+ * column 0 of the view corresponds to.
+ */
+void fill_causal_mask(std::vector<ggml_fp16_t>& out,
+                      int64_t total_kv,
+                      int64_t kv_start,
+                      size_t n_tokens,
+                      int32_t start_pos,
+                      int64_t sliding_window,
+                      bool swa);
+
 Mamba2Result build_mamba2_ssm(ggml_context* ctx,
                               const ModelHyperparams& hp,
                               const LayerTensorView& weights,

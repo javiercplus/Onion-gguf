@@ -274,12 +274,7 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
         } else if (plan.moe.is_moe) {
             execute_moe_layer_batch(L, start_pos, cur_slot, pinned, hiddens, telemetry);
         } else {
-            const auto gpu_t0 = Clock::now();
-            for (size_t b = 0; b < B; ++b) {
-                execute_dense_layer(L, start_pos + static_cast<int32_t>(b), cur_slot, pinned, hiddens[b]);
-            }
-            const auto gpu_t1 = Clock::now();
-            telemetry.gpu_compute_ms += elapsed_ms(gpu_t0, gpu_t1);
+            execute_dense_layer_batch(L, start_pos, cur_slot, pinned, hiddens, telemetry);
         }
         ++telemetry.layers_executed;
     }

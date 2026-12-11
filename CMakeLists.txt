@@ -75,6 +75,7 @@ add_library(onion_gguf STATIC
     src/chat/chat_template_jinja_exec.cpp
     src/gguf/tokenizer.cpp
     src/architectures/attention_gqa.cpp
+    src/architectures/attention_gqa_batch.cpp
     src/architectures/attention_ssm.cpp
     src/architectures/moe_common.cpp
     src/architectures/dense_layer.cpp

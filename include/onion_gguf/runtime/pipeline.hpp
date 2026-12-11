@@ -253,32 +253,18 @@ private:
 
     void embed_token(int32_t token_id, std::vector<float>& out_hidden);
     void execute_dense_layer(int layer_idx, int32_t pos, size_t vram_slot, bool pinned, std::vector<float>& hidden);
-    void execute_moe_layer(int layer_idx,
-                           int32_t pos,
-                           size_t vram_slot,
-                           bool pinned,
-                           std::vector<float>& hidden,
-                           TelemetryReport& telemetry);
-    void execute_moe_layer_batch(int layer_idx,
-                                 int32_t start_pos,
-                                 size_t vram_slot,
-                                 bool pinned,
-                                 std::vector<std::vector<float>>& hiddens,
-                                 TelemetryReport& telemetry);
-    void execute_qwen4exp_layer(int layer_idx,
-                                int32_t pos,
-                                size_t vram_slot,
-                                bool pinned,
-                                const std::vector<float>& ple_emb,
-                                std::vector<float>& hidden,
+    void execute_dense_layer_batch(int layer_idx, int32_t start_pos, size_t vram_slot, bool pinned,
+                                   std::vector<std::vector<float>>& hiddens, TelemetryReport& telemetry);
+    void execute_moe_layer(int layer_idx, int32_t pos, size_t vram_slot, bool pinned,
+                           std::vector<float>& hidden, TelemetryReport& telemetry);
+    void execute_moe_layer_batch(int layer_idx, int32_t start_pos, size_t vram_slot, bool pinned,
+                                 std::vector<std::vector<float>>& hiddens, TelemetryReport& telemetry);
+    void execute_qwen4exp_layer(int layer_idx, int32_t pos, size_t vram_slot, bool pinned,
+                                const std::vector<float>& ple_emb, std::vector<float>& hidden,
                                 TelemetryReport& telemetry);
-    void execute_qwen4exp_layer_batch(int layer_idx,
-                                      int32_t start_pos,
-                                      size_t vram_slot,
-                                      bool pinned,
+    void execute_qwen4exp_layer_batch(int layer_idx, int32_t start_pos, size_t vram_slot, bool pinned,
                                       const std::vector<std::vector<float>>& ple_embs,
-                                      std::vector<std::vector<float>>& hiddens,
-                                      TelemetryReport& telemetry);
+                                      std::vector<std::vector<float>>& hiddens, TelemetryReport& telemetry);
     void moe_apply_expert_batched(int eid,
                                   ggml_tensor* w_gate,
                                   ggml_tensor* w_up,
