@@ -54,6 +54,7 @@ find_library(LIBURING_LIBRARY uring)
 
 add_library(onion_gguf STATIC
     src/gguf/gguf_parser.cpp
+    src/core/hardware_probe.cpp
     src/memory/io_uring_reader_liburing.cpp
     src/memory/io_uring_reader_raw.cpp
     src/memory/memory_pool.cpp
@@ -212,6 +213,7 @@ add_test(NAME phase13_mmap_hybrid_bailing3 COMMAND test_phase13_mmap_hybrid_bail
 
 add_executable(onion-gguf-cli
     src/cli/cli_main.cpp
+    src/cli/cli_config.cpp
     src/cli/cli_options.cpp
     src/cli/cli_synthetic.cpp
     src/cli/cli_server.cpp

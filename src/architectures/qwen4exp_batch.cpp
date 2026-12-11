@@ -344,11 +344,14 @@ void DoubleBufferedPipeline::execute_qwen4exp_layer_batch(int layer_idx,
     std::vector<int> stream_union;
     std::unordered_map<int, std::vector<std::pair<size_t, float>>> expert_users;
 
+    const bool tier2_stream = (tier2_compute_ == Tier2ComputePolicy::GpuStream);
+    const bool tier2_cpu    = (tier2_compute_ == Tier2ComputePolicy::Cpu);
     const bool use_hybrid_cpu_moe =
-        ggml_backend_is_cpu(compute_backend_.get()) ||
-        (hybrid_prefill_threshold_ > 0 &&
-         B >= hybrid_prefill_threshold_ &&
-         cpu_fallback_backend_ != nullptr);
+        !tier2_stream &&
+        (ggml_backend_is_cpu(compute_backend_.get()) || tier2_cpu ||
+         (hybrid_prefill_threshold_ > 0 &&
+          B >= hybrid_prefill_threshold_ &&
+          cpu_fallback_backend_ != nullptr));
 
     for (size_t b = 0; b < B; ++b) {
         for (size_t k = 0; k < sels[b].expert_ids.size(); ++k) {

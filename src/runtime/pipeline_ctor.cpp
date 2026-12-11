@@ -1,6 +1,7 @@
 #include "onion_gguf/runtime/pipeline.hpp"
 
 #include "onion_gguf/architectures/attention.hpp"
+#include "onion_gguf/core/hardware_probe.hpp"
 #include "onion_gguf/runtime/pipeline_support.hpp"
 
 #include <algorithm>
@@ -15,19 +16,6 @@ using namespace detail;
 
 namespace {
 
-size_t detect_available_ram_bytes() noexcept {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    size_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit) {
-        if (key == "MemAvailable:") {
-            return kb * 1024ULL;
-        }
-    }
-    return 0;
-}
-
 size_t resolve_ram_budget_bytes_cfg(const PipelineConfig& config) noexcept {
     if (config.ram_budget_mb == 0) {
         return 0;
@@ -35,7 +23,9 @@ size_t resolve_ram_budget_bytes_cfg(const PipelineConfig& config) noexcept {
     if (config.ram_budget_mb > 0) {
         return static_cast<size_t>(config.ram_budget_mb) * 1024ULL * 1024ULL;
     }
-    return detect_available_ram_bytes() / 2ULL;
+    const size_t available = detect_available_ram_bytes();
+    const size_t headroom = config.ram_headroom_mb * 1024ULL * 1024ULL;
+    return available > headroom ? (available - headroom) : (available / 2ULL);
 }
 
 }  // namespace
@@ -50,7 +40,11 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                              std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment)))
     , mmap_file_(config.use_mmap ? MappedFile::open_readonly(config.model_path) : MappedFile())
     , reader_(config.model_path, 64)
-    , host_pool_(2, std::max<size_t>(index_.max_layer_io_bytes(), kDirectIoBlockSize), is_cuda_ && config.pinned_dma)
+    , host_pool_(2, std::max<size_t>({index_.max_layer_io_bytes(), kDirectIoBlockSize,
+                                    config.nvme_ring_mb > 0
+                                        ? (config.nvme_ring_mb * 1024ULL * 1024ULL / 2ULL)
+                                        : 0}),
+                 is_cuda_ && config.pinned_dma)
     , vram_ring_(compute_backend_.get(), 2, std::max<size_t>(index_.max_layer_vram_bytes(), 4096))
     , kv_cache_(compute_backend_.get(),
                 count_kv_attention_layers(index_),
@@ -226,6 +220,9 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     eval_batch_size_          = std::max<size_t>(prefill_batch_size_, config.eval_batch_size);
     kv_checkpoints_           = config.kv_checkpoints;
     verbose_                  = config.verbose;
+    tier2_compute_            = config.tier2_compute;
+    nvme_ring_mb_             = config.nvme_ring_mb;
+    fuse_moe_decode_          = config.fuse_moe_decode;
     expert_map_save_path_     = config.expert_map_save_path;
     dynamic_expert_cache_     = config.dynamic_expert_cache;
 
@@ -266,7 +263,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     expert_ram_pinned_  = expert_cache_.ram_pinned();
 
     if (!cpu_fallback_backend_ &&
-        hybrid_prefill_threshold_ > 0 &&
+        (hybrid_prefill_threshold_ > 0 || tier2_compute_ == Tier2ComputePolicy::Cpu) &&
         expert_ram_count_ > 0 &&
         !ggml_backend_is_cpu(compute_backend_.get())) {
         cpu_fallback_backend_.reset(ggml_backend_cpu_init());

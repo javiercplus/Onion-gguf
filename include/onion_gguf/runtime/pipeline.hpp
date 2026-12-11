@@ -2,6 +2,7 @@
 
 #include "onion_gguf/memory/expert_tier_cache.hpp"
 #include "onion_gguf/architectures/moe_router.hpp"
+#include "onion_gguf/core/telemetry.hpp"
 #include "onion_gguf/gguf/gguf_parser.hpp"
 #include "onion_gguf/memory/io_uring_reader.hpp"
 #include "onion_gguf/memory/kv_cache.hpp"
@@ -31,27 +32,6 @@
 
 namespace onion_gguf {
 
-struct TelemetryReport {
-    double nvme_read_ms = 0.0;
-    double pcie_transfer_ms = 0.0;
-    double gpu_compute_ms = 0.0;
-    double wall_token_ms = 0.0;
-    double effective_tokens_per_sec = 0.0;
-    double overlap_efficiency_pct = 0.0;
-    size_t layers_executed = 0;
-    size_t bytes_read_nvme = 0;
-    size_t bytes_transferred_pcie = 0;
-
-    // Phase 3: MoE sparse streaming metrics
-    size_t experts_loaded = 0;
-    size_t experts_skipped = 0;
-    double moe_io_savings_pct = 0.0;
-
-    // 3-tier MoE expert hit/miss breakdown
-    size_t expert_vram_hits = 0;
-    size_t expert_ram_hits = 0;
-    size_t expert_disk_misses = 0;
-};
 
 enum class BackendPreference {
     Auto = 0,
@@ -74,6 +54,8 @@ enum class ExpertPreloadPolicy {
     Disk,
     None,
 };
+
+enum class Tier2ComputePolicy { Auto = 0, Cpu, GpuStream };
 
 struct PipelineConfig {
     std::string model_path;
@@ -98,6 +80,11 @@ struct PipelineConfig {
     size_t prefill_batch_size = 512;       // Physical prefill batch size (LM Studio parity: 512)
     size_t eval_batch_size = 2048;         // Logical evaluation batch size (LM Studio parity: 2048)
     size_t kv_checkpoints = 32;            // Context checkpoint stride in tokens (0 disables)
+    size_t vram_headroom_mb = 250;         // safety margin for auto VRAM budget
+    size_t ram_headroom_mb = 2048;         // safety margin for auto RAM budget
+    size_t nvme_ring_mb = 0;               // NVMe staging ring size hint (0 = auto)
+    Tier2ComputePolicy tier2_compute = Tier2ComputePolicy::Auto;
+    bool fuse_moe_decode = true;
     bool verbose = false;
     int n_threads = 0;                   // 0 = auto-detect physical CPU cores (fallback: hw_concurrency / 2)
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
@@ -427,6 +414,9 @@ private:
     size_t prefill_batch_size_ = 512;
     size_t eval_batch_size_ = 2048;
     size_t kv_checkpoints_ = 32;
+    Tier2ComputePolicy tier2_compute_ = Tier2ComputePolicy::Auto;
+    size_t nvme_ring_mb_ = 0;
+    bool fuse_moe_decode_ = true;
     bool verbose_ = false;
 
     // Reusable 64B-aligned L3 scratchpad for Decompress-Once batch MoE weights (F16)

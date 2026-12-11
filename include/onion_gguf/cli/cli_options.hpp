@@ -59,6 +59,8 @@ struct CliOptions {
 };
 
 std::optional<CliOptions> parse_cli_args(int argc, char** argv);
+bool apply_config_file(CliOptions& opts, const std::string& path, std::string* err = nullptr);
+void apply_auto_hardware_defaults(CliOptions& opts);
 void print_usage(const char* argv0);
 void generate_synthetic_model(const std::string& path, bool moe);
 

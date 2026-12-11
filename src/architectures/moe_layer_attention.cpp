@@ -220,7 +220,8 @@ void DoubleBufferedPipeline::execute_moe_layer(int layer_idx,
     std::vector<const ExpertTierCache::VramExpert*> vram_hits(sel.expert_ids.size(), nullptr);
     std::vector<const ExpertTierCache::RamExpert*>  ram_hits(sel.expert_ids.size(), nullptr);
     const bool cpu_backend = ggml_backend_is_cpu(compute_backend_.get());
-    const bool hybrid_cpu_ram_n1 = !cpu_backend && is_cuda_ && cpu_fallback_backend_ != nullptr &&
+    const bool hybrid_cpu_ram_n1 = tier2_compute_ != Tier2ComputePolicy::GpuStream &&
+                                   !cpu_backend && is_cuda_ && cpu_fallback_backend_ != nullptr &&
                                    mmap_file_.valid() && plan.moe.gate_exps.n_dims == 3 &&
                                    plan.moe.up_exps.n_dims == 3 && plan.moe.down_exps.n_dims == 3;
 

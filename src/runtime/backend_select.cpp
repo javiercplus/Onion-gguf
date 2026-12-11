@@ -1,6 +1,7 @@
 #include "onion_gguf/runtime/pipeline.hpp"
 
 #include "onion_gguf/architectures/attention.hpp"
+#include "onion_gguf/core/hardware_probe.hpp"
 #include "onion_gguf/runtime/pipeline_support.hpp"
 
 #include "ggml-cpu.h"
@@ -129,39 +130,7 @@ int DoubleBufferedPipeline::resolve_cpu_threads(int requested) noexcept {
     if (requested > 0) {
         return requested;
     }
-    // Auto-detect physical CPU cores from /proc/cpuinfo to avoid SMT/Hyper-Threading contention
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    if (cpuinfo) {
-        std::set<std::pair<int, int>> phys_cores;
-        int cur_phys = -1;
-        int cur_core = -1;
-        std::string line;
-        while (std::getline(cpuinfo, line)) {
-            if (line.rfind("physical id", 0) == 0) {
-                if (const auto pos = line.find(':'); pos != std::string::npos) {
-                    cur_phys = std::atoi(line.c_str() + pos + 1);
-                }
-            } else if (line.rfind("core id", 0) == 0) {
-                if (const auto pos = line.find(':'); pos != std::string::npos) {
-                    cur_core = std::atoi(line.c_str() + pos + 1);
-                }
-            } else if (line.empty()) {
-                if (cur_phys >= 0 && cur_core >= 0) {
-                    phys_cores.emplace(cur_phys, cur_core);
-                }
-                cur_phys = -1;
-                cur_core = -1;
-            }
-        }
-        if (cur_phys >= 0 && cur_core >= 0) {
-            phys_cores.emplace(cur_phys, cur_core);
-        }
-        if (!phys_cores.empty()) {
-            return static_cast<int>(phys_cores.size());
-        }
-    }
-    const unsigned hw = std::thread::hardware_concurrency();
-    return static_cast<int>(std::max<unsigned>(1u, hw / 2u));
+    return detect_physical_cores();
 }
 
 ggml_backend_ptr DoubleBufferedPipeline::create_backend(const PipelineConfig& config) {

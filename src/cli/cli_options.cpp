@@ -143,6 +143,15 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
         }
     }
 
+    for (int k = 1; k + 1 < argc; ++k) {
+        if (std::string_view(argv[k]) == "--config") {
+            std::string cfg_err;
+            if (!apply_config_file(opts, argv[k + 1], &cfg_err)) {
+                throw std::invalid_argument(cfg_err);
+            }
+        }
+    }
+
     int i = 1;
     auto next_arg = [&](std::string_view flag) -> std::string {
         if (i + 1 >= argc) {
@@ -179,6 +188,11 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
         {"cuda",   onion_gguf::BackendPreference::Cuda},
         {"vulkan", onion_gguf::BackendPreference::Vulkan},
         {"cpu",    onion_gguf::BackendPreference::Cpu},
+    }};
+    static constexpr std::array<std::pair<std::string_view, onion_gguf::Tier2ComputePolicy>, 3> kTier2Table = {{
+        {"auto",       onion_gguf::Tier2ComputePolicy::Auto},
+        {"cpu",        onion_gguf::Tier2ComputePolicy::Cpu},
+        {"gpu-stream", onion_gguf::Tier2ComputePolicy::GpuStream},
     }};
 
     bool help_requested = false;
@@ -353,6 +367,24 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     bind_flag(table, {"--eval-batch-size"}, [&](std::string_view f) {
         opts.cfg.eval_batch_size = std::max<size_t>(1, std::stoull(next_arg(f)));
     });
+    bind_flag(table, {"--vram-headroom-mb"}, [&](std::string_view f) { opts.cfg.vram_headroom_mb = std::stoull(next_arg(f)); });
+    bind_flag(table, {"--ram-headroom-mb"}, [&](std::string_view f) { opts.cfg.ram_headroom_mb = std::stoull(next_arg(f)); });
+    bind_flag(table, {"--batch-size"}, [&](std::string_view f) {
+        const size_t b = std::max<size_t>(1, std::stoull(next_arg(f)));
+        opts.cfg.prefill_batch_size = b;
+        opts.cfg.eval_batch_size = std::max(b, opts.cfg.eval_batch_size);
+    });
+    bind_flag(table, {"--tier-policy"}, [&](std::string_view f) {
+        opts.cfg.weights_tier = parse_enum<onion_gguf::TierPolicy>(next_arg(f), kTierTable, "--tier-policy");
+    });
+    bind_flag(table, {"--nvme-ring-mb"}, [&](std::string_view f) { opts.cfg.nvme_ring_mb = std::stoull(next_arg(f)); });
+    bind_flag(table, {"--tier2-compute"}, [&](std::string_view f) {
+        opts.cfg.tier2_compute = parse_enum<onion_gguf::Tier2ComputePolicy>(
+            next_arg(f), kTier2Table, "--tier2-compute", "auto|cpu|gpu-stream");
+    });
+    bind_flag(table, {"--fuse-moe-decode"}, [&](std::string_view) { opts.cfg.fuse_moe_decode = true; });
+    bind_flag(table, {"--no-fuse-moe-decode"}, [&](std::string_view) { opts.cfg.fuse_moe_decode = false; });
+    bind_flag(table, {"--config"}, [&](std::string_view) { (void)next_arg("--config"); });
     bind_flag(table, {"-v", "--verbose"}, [&](std::string_view) {
         opts.cfg.verbose = true;
         opts.srv_cfg.verbose = true;
@@ -446,6 +478,7 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
             return std::nullopt;
         }
     }
+    apply_auto_hardware_defaults(opts);
     if (opts.cfg.backend == onion_gguf::BackendPreference::Cpu && !opts.vram_budget_explicit) {
         opts.cfg.vram_budget_mb = 0;
     }

@@ -48,11 +48,14 @@ void DoubleBufferedPipeline::moe_batch_experts(
     };
 
     // Step 4a & 4b: Split RAM vs Disk experts, and overlap GPU (VRAM experts) || CPU (RAM experts + Decompress-Once L3)
+    const bool tier2_stream = (tier2_compute_ == Tier2ComputePolicy::GpuStream);
+    const bool tier2_cpu    = (tier2_compute_ == Tier2ComputePolicy::Cpu);
     const bool use_hybrid_cpu_moe =
-        ggml_backend_is_cpu(compute_backend_.get()) ||
-        (hybrid_prefill_threshold_ > 0 &&
-         B >= hybrid_prefill_threshold_ &&
-         cpu_fallback_backend_ != nullptr);
+        !tier2_stream &&
+        (ggml_backend_is_cpu(compute_backend_.get()) || tier2_cpu ||
+         (hybrid_prefill_threshold_ > 0 &&
+          B >= hybrid_prefill_threshold_ &&
+          cpu_fallback_backend_ != nullptr));
 
     std::vector<int> ram_union;
     std::vector<int> stream_union;
