@@ -3,6 +3,9 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
+#if defined(ONION_GGUF_HAS_VULKAN) || defined(ONION_GGUF_USE_VULKAN)
+#include "ggml-vulkan.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
