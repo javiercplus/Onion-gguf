@@ -36,7 +36,7 @@ flowchart LR
 
 ## Benchmarks
 
-### `NVIDIA Quadro T2000 (4 GB VRAM, sm_75)` — Large MoE & Hybrid Models (`--vram-budget 3200`, `FlashAttn=ON`, `q8_0`)
+### `NVIDIA MOBILE Quadro T2000 (4 GB VRAM, sm_75)` — Large MoE & Hybrid Models (`--vram-budget 3200`, `FlashAttn=ON`, `q8_0`)
 
 | Engine / Model Profile | Storage / Tiers | Avg Disk Read | Avg PCIe DMA | Avg GPU Compute | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |
