@@ -54,8 +54,8 @@ cmake --build build-cpu -j
 | `-m, --model <path>` | *(required)* | Path to `.gguf` model file |
 | `-p, --prompt <text>` | `"Hello onion-gguf"` | Input prompt for CLI generation |
 | `-n, --n-predict <N>` | `64` | Maximum tokens to generate |
-| `--vram-budget <MB>` | `3500` | Hard GPU VRAM cap in MiB (e.g., `3200` on 4 GB cards) |
-| `--ram-budget <MB\|auto>` | `auto` | Hard pinned host RAM cap (`0` disables RAM preloading; `auto` uses up to 50% of `MemAvailable` from `/proc/meminfo`) |
+| `--vram-budget <MB>` | `auto` | Hard GPU VRAM cap in MiB. When unset, auto-detected as free VRAM − `--vram-headroom-mb` (nominal `3500`) |
+| `--ram-budget <MB\|auto>` | `auto` | Hard host RAM preload cap in MiB (`0` disables RAM preloading; `auto` = `MemAvailable` − `--ram-headroom-mb`, default 2048 MiB) |
 | `--weights-tier <mode>` | `auto` | Non-expert layer placement (`attn`/`norm`/`router`/`embd`): `auto`, `vram`, `ram`, or `disk` |
 | `--experts-preload <mode>` | `auto` | MoE expert preload tier: `auto` (VRAM → pinned RAM → Disk), `vram`, `ram`, `disk`, or `none` |
 | `--experts-preload-cap <MB>` | `0` *(uncapped)* | Optional explicit cap on total preloaded expert memory across tiers |
@@ -114,6 +114,25 @@ cmake --build build-cpu -j
 | `--reasoning-format <fmt>` | `deepseek` | Reasoning output format: `deepseek` (`reasoning_content`) or `none` (raw in `content`) |
 | `--prefill-batch-size <N>` | `512` | Physical prefill batch size |
 | `--eval-batch-size <N>` | `2048` | Logical evaluation batch size |
+| `--vram-headroom-mb <MB>` | `250` | VRAM headroom reserved below the auto-detected free VRAM |
+| `--ram-headroom-mb <MB>` | `2048` | RAM headroom reserved below `MemAvailable` for the auto RAM budget |
+| `--tier-policy <mode>` | `auto` | Alias of `--weights-tier` (`auto`/`vram`/`ram`/`disk`) |
+| `--tier2-compute <mode>` | `auto` | Tier-2 (RAM-resident) expert compute: `auto`/`cpu` (AVX2, no PCIe) or `gpu-stream` |
+| `--nvme-ring-mb <MB>` | `0` | NVMe `io_uring` staging-ring size for Tier-3 disk experts |
+| `--batch-size <N>` | `512` | Sets the prefill batch size (and raises eval batch to match) |
+| `--fuse-moe-decode` / `--no-fuse-moe-decode` | `on` | Fused `ggml_mul_mat_id` decode path (disable to force the per-expert loop) |
+| `--hybrid-prefill-threshold <N>` | `32` | Batches ≥ N run RAM-resident MoE experts on CPU-AVX2 (`0` = off) |
+| `--config <file.json>` | *(none)* | Load defaults from a JSON config file (CLI flags override) |
+| `--system <text>` | *(none)* | System prompt for `--chat` / `-i` / `--agent` |
+| `--no-think` | `off` | Disable thinking / reasoning mode |
+| `--chat-template-file <path>` | *(none)* | Load an external `.jinja` / `.txt` chat template |
+| `--mmap` / `--no-mmap` / `--pinned` | `mmap` | Weight loader: lazy `mmap` (default), `io_uring` O_DIRECT (`--no-mmap`), or pinned host (`--pinned`) |
+| `--agent` | `off` | Agentic mode: native tool-calling loop (implies `--chat`) |
+| `--mcp-config <file>` | *(none)* | Attach MCP servers from JSON (`{"mcpServers": {...}}`) |
+| `--auto-approve` | `off` | Skip `[y/N/a]` approval for `bash` / `write_file` / `edit_file` |
+| `--workspace <dir>` | `.` | Root directory the file tools are confined to |
+| `--max-agent-steps <N>` | `12` | Maximum agent steps per task |
+| `--tool-timeout-ms <ms>` | `30000` | Timeout for each `bash` tool call |
 | `-v, --verbose` | `off` | Print real-time HTTP, prefill, parser state, and turn metrics to `stderr` |
 | `--log-tokens` / `--no-log-tokens` | `auto` | Stream live `[AI Think]`, `[AI Out]`, and `[AI Tool]` to `stderr` (ON by default with `-v`) |
 | `--chat`, `-i` | `off` | Interactive multi-turn terminal chat (`/clear`, `/stats`, `/exit`) |
@@ -306,8 +325,13 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | **`qwen4exp`** | Qwen4 Hybrid (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XS`, 256 experts + 11 GiB PLE) | Hybrid Gated-DeltaNet SSM (`ggml_ssm_conv` + `ggml_gated_delta_net_ext`, sigmoid output gate) + Gated Full-Attention + 4-stream `GatedResidual` Hyper-Connections + **zero-VRAM on-demand `io_uring` PLE lookup** on `blk.1` | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
 | **`gpt-oss`** | OpenAI `gpt-oss-20b` (32 experts), `gpt-oss-120b` (128 experts) | Native `GGML_TYPE_MXFP4` experts, clamped SwiGLU (`ggml_swiglu_oai`), router & per-expert biases, Attention Sinks (`ggml_flash_attn_ext_set_sinks`), alternating SWA (`window=128`), YaRN RoPE | `harmony` (`<\|start\|>role<\|message\|>...<\|end\|>`) |
 | **`bailingmoe` / `bailingmoe2`** | InclusionAI Ling (`Ling-Lite`, `Ling-Plus`, `Ling-2.0`, 64/256 experts) | Per-head QK-Norm, partial NEOX RoPE (`rope.dimension_count`), sigmoid router gating with `exp_probs_b` bias, resident shared experts (`ffn_*_shexp`) | `ling` (`<role>HUMAN</role>...<\|role_end\|>`) or `chatml` |
+| **`bailingmoe3`** | Ling 3.0 (`Ling-3.0-tiny`, hybrid KDA + MLA) | Gated KDA recurrent layer + Multi-Head Latent Attention (compressed KV), sigmoid router, resident shared experts | `ling` / `chatml` |
 | **`granitemoe` / `granitemoehybrid`** | IBM Granite 3.x MoE & Granite 4.0 Hybrid | `embedding_scale`, `residual_scale`, `attention.scale`, `1 / logit_scale`, NoPE (`rope.type=none`), Mamba-2 SSM (`ggml_ssm_conv` + `ggml_ssm_scan`) hybrid MoE + shared experts | `granite` (`<\|start_of_role\|>...<\|end_of_role\|>...<\|end_of_text\|>`) |
 | **`llama` / `mistral`** | Llama 3.x, Mistral / Mixtral dense GQA models | Standard/NEOX RoPE, GQA, FlashAttention, dense 3-tier layer spill (`VRAM → Pinned RAM → io_uring Disk`) | `llama3` (`<\|start_header_id\|>`) / `mistral` (`[INST]`) |
+| **`granite` / `granitehybrid`** | IBM Granite dense & hybrid | `embedding_scale`, `residual_scale`, NoPE/NEOX RoPE, Mamba-2 SSM hybrid dense | `granite` |
+| **`cohere` / `command-r`** | Cohere Command-R | Multiplicative `logit_scale`, GQA, NEOX RoPE | `chatml` |
+| **`phi3` / `phi4`** | Phi-3 / Phi-4 dense | GQA, partial/NEOX RoPE, fused QKV | `chatml` |
+| **`deepseek2`** | DeepSeek-V2 style | MLA (compressed KV), NEOX RoPE | `chatml` |
 
 ---
 
@@ -317,4 +341,4 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ctest --test-dir build-cuda --output-on-failure -V
 ```
 
-All 10 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`, `phase8_speculative`, `phase9_qwen4exp`, `phase10_gpt_oss`, `phase11_ling_granite`, `phase12_qwen25`) verify functional correctness plus `/proc/self/fd` file-descriptor balance and `mallinfo2()` steady-state heap balance (`0` leaks).
+All 13 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`, `phase8_speculative`, `phase9_qwen4exp`, `phase10_gpt_oss`, `phase11_ling_granite`, `phase12_qwen25`, `phase13_mmap_hybrid_bailing3`, `agent_tools`, `agent_mcp`) verify functional correctness plus `/proc/self/fd` file-descriptor balance and `mallinfo2()` steady-state heap balance (`0` leaks).

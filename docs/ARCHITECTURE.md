@@ -118,3 +118,32 @@ sequenceDiagram
 | Per-step compute graphs & scratch | Scope-local `ggml_context_ptr` + `ggml_gallocr_ptr` | Graph metadata freed at scope exit; scratch reused. |
 | Background prefetch worker | `DoubleBufferedPipeline::io_thread_` | Declared last; stopped, woken, and joined in `~DoubleBufferedPipeline()`. |
 | HTTP/1.1 + SSE server sockets & loop | `HttpServer` (`UniqueFd`, `std::jthread`) | `listen_fd_`, `wakeup_fd_`, and per-client `UniqueFd` closed deterministically; `accept_thread_` joined in `stop()`. |
+
+## 6. Layered Modules & Agent Tooling (v0.2.0)
+
+Sources and public headers are organized into acyclic layers (a lower layer never
+includes a higher one); every `.hpp`/`.cpp` is ≤ 500 lines.
+
+```
+core/           hardware probe, telemetry, RAII, config/logging types
+gguf/           GGUF parser, metadata, tokenizer, tensor classification
+memory/         VramLayerCache, ExpertTierCache, PinnedHostPool, KvCache, io_uring, recurrent state
+architectures/  dense / moe / qwen4exp graphs; batched GQA + router; DeltaNet / Mamba-2 / KDA
+runtime/        DoubleBufferedPipeline (prefill / decode / static graph), sampler, speculative
+chat/           ChatML / Ling / Harmony / Granite templates + <think> separation
+server/         OpenAI-compatible HTTP + SSE (/v1/chat/completions, tool_calls)
+cli/            argument parsing, --config JSON, interactive chat and --agent loop
+tools/          ToolRegistry, MCP stdio client, multi-format tool-call parser
+```
+
+- **Batched prefill:** `execute_moe_layer_batch` / `execute_dense_layer_batch` build a
+  single per-layer graph over all `N` prompt tokens (batched QKV + RoPE + QK-norm, one
+  strided KV write, causal `ggml_flash_attn_ext`, batched router `[n_experts, N]`),
+  falling back to per-token for recurrent / MLA / gated-Q / offloaded-KV layers.
+- **Dynamic 3-tier autoconfig:** `core/hardware_probe` detects physical cores, free
+  VRAM (− `--vram-headroom-mb`) and `MemAvailable` (− `--ram-headroom-mb`); every
+  parameter is overridable via CLI flag or `--config <file.json>`.
+- **Agent tooling:** `tools/ToolRegistry` runs workspace-confined file/shell tools with
+  `[y/N/a]` approval; `tools/McpClient` speaks JSON-RPC 2.0 over POSIX
+  `fork`/`execvp`/`pipe`; `tools/tool_call_parser` normalizes ChatML/Qwen,
+  Ling/Bailing and Harmony tool calls and splits `<think>` reasoning.

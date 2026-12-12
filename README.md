@@ -19,7 +19,7 @@ C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA 
   - **Dense VRAM (`StaticDecodeGraph`):** Single persistent CUDA graph (~470 tok/s steady-state).
   - **Pure CPU Zero-Copy (`--backend cpu`):** Auto `vram_budget=0` + `bind_layer_zero_copy` + fused attention/router + `ggml_mul_mat_id` (`0.000 ms` DMA).
 - **Fused FlashAttention & Quantized KV:** Native `F16` / `Q8_0` / `Q4_0` KV caches with GQA, QK-Norm, NEOX/YaRN RoPE, Attention Sinks, and Longest-Common-Prefix (LCP) reuse.
-- **Supported Architectures:** `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, `qwen4exp` (Gated-DeltaNet + Hyper-Connections + zero-VRAM PLE), `gpt-oss` (`MXFP4` + Harmony), `bailingmoe`/`bailingmoe2`, `granitemoe`/`granitemoehybrid` (Mamba-2), and `llama`/`mistral` *(Gemma excluded)*.
+- **Supported Architectures:** `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, `qwen4exp` (Gated-DeltaNet + Hyper-Connections + zero-VRAM PLE), `gpt-oss` (`MXFP4` + Harmony), `bailingmoe`/`bailingmoe2`/`bailingmoe3` (Ling 3.0 KDA + MLA), `granite`/`granitehybrid`/`granitemoe`/`granitemoehybrid` (Mamba-2), `cohere`/`command-r`, `phi3`/`phi4`, `deepseek2`, and `llama`/`mistral` *(Gemma excluded)*.
 - **OpenAI Server & IDE Preset (`--profile ide`):** Drop-in `/v1/chat/completions` & `/v1/completions` for **Zed**, Open WebUI, Cline, and Roo Code — `max_concurrent=1` (FIFO queue), `reasoning_content` (`deepseek`/`none`), JSON + Qwen XML + Harmony `tool_calls`, N-gram speculative decoding, dynamic hot-expert VRAM promotion, and `/v1/cache/{stats,clear}`.
 
 ## Architecture
@@ -35,6 +35,9 @@ flowchart LR
 ```
 
 ## Benchmarks
+
+> Historical throughput snapshots from specific hardware/configurations. For a reproducible prefill/decode comparison against `llama.cpp`, see [docs/PERF_BENCHMARK.md](docs/PERF_BENCHMARK.md).
+
 
 ### `NVIDIA MOBILE Quadro T2000 (4 GB VRAM, sm_75)` — Large MoE & Hybrid Models (`--vram-budget 3200`, `FlashAttn=ON`, `q8_0`)
 
@@ -127,5 +130,8 @@ See **[docs/AGENT_MODE.md](docs/AGENT_MODE.md)** for flag reference, tool format
 
 - **[MANUAL.md](MANUAL.md)** / **[MANUAL_ES.md](MANUAL_ES.md)** — Full CLI reference, server endpoints, `curl` examples, and architecture comparison.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** & **[graphify-out/GRAPH_REPORT.md](graphify-out/GRAPH_REPORT.md)** — Mermaid diagrams, synchronization, and RAII audit.
+- **[docs/PERF_BENCHMARK.md](docs/PERF_BENCHMARK.md)** — onion-gguf vs llama.cpp prefill/decode benchmark (Inicial vs Paso A vs 3-Tier Final) on a 4 GB GPU.
+- **[docs/AGENT_MODE.md](docs/AGENT_MODE.md)** — `--agent`, MCP `stdio` configuration, native tool-call formats, and KV-cache reuse.
+- **[CHANGELOG.md](CHANGELOG.md)** — release notes and versioned changes.
 - **Credits:** [ggml](https://github.com/ggml-org/ggml) & [llama.cpp](https://github.com/ggml-org/llama.cpp) (compute graph/kernels/GGUF); [AirLLM](https://github.com/lyogavin/airllm) (layer-streaming inspiration).
 - **License:** [WTFPL-BABE](LICENSE).

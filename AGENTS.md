@@ -30,4 +30,4 @@ ctest --test-dir build-asan --output-on-failure
 2. **Zero Steady-State Heap Leaks:** All `4096B`-aligned host buffers (`AlignedHostBuffer`), `mmap` rings (`MmapRegion`), and `ggml` contexts/buffers/events (`ggml_context_ptr`, `ggml_backend_buffer_ptr`, `ggml_backend_event_ptr`) MUST use RAII. Steady-state `mallinfo2().uordblks` must not grow across repeated pipeline runs.
 3. **4096-Byte Alignment for `O_DIRECT`:** All `IoUringReader` offsets, lengths, and destination pointers must be 4096-byte aligned; preserve automatic `pread`/`preadv` fallback for seccomp-restricted environments.
 4. **Thread Lifecycle:** `DoubleBufferedPipeline::io_thread_` (`std::jthread`) must remain declared last in `DoubleBufferedPipeline` and be cleanly stopped, woken, and joined in `~DoubleBufferedPipeline()`.
-5. **Namespace & Headers:** All public headers live under `include/onion_gguf/` in `namespace onion_gguf`.
+5. **Namespace & Modules:** Public headers live under `include/onion_gguf/` in `namespace onion_gguf`, organized in acyclic layers (`core` → `gguf` → `memory` → `architectures` → `runtime` → `chat` → `server`/`cli`, plus `tools`); keep every `.hpp`/`.cpp` ≤ 500 lines.

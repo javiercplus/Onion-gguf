@@ -32,7 +32,7 @@ Before opening a PR, verify locally:
 
 ```
 
-* **All test suites pass (`10/10`):**
+* **All test suites pass (`13/13`):**
 ```bash
 ctest --test-dir build --output-on-failure
 

@@ -54,8 +54,8 @@ cmake --build build-cpu -j
 | `-m, --model <ruta>` | *(obligatorio)* | Ruta al archivo `.gguf` |
 | `-p, --prompt <texto>` | `"Hello onion-gguf"` | Prompt de entrada para inferencia CLI |
 | `-n, --n-predict <N>` | `64` | Número máximo de tokens a generar |
-| `--vram-budget <MB>` | `3500` | Límite estricto de VRAM en MiB (ej. `3200` en GPUs de 4 GB) |
-| `--ram-budget <MB\|auto>` | `auto` | Límite de RAM fijada (`0` desactiva precarga en RAM; `auto` usa hasta 50% de `MemAvailable` de `/proc/meminfo`) |
+| `--vram-budget <MB>` | `auto` | Límite estricto de VRAM en MiB. Sin especificar = VRAM libre − `--vram-headroom-mb` (nominal `3500`) |
+| `--ram-budget <MB\|auto>` | `auto` | Límite de RAM de precarga en MiB (`0` desactiva; `auto` = `MemAvailable` − `--ram-headroom-mb`, 2048 MiB por defecto) |
 | `--weights-tier <modo>` | `auto` | Ubicación de capas no-expertas (`attn`/`norm`/`router`/`embd`): `auto`, `vram`, `ram` o `disk` |
 | `--experts-preload <modo>` | `auto` | Precarga de expertos MoE: `auto` (VRAM → RAM fijada → Disco), `vram`, `ram`, `disk` o `none` |
 | `--experts-preload-cap <MB>` | `0` *(sin tope)* | Tope explícito opcional para memoria total de expertos precargados |
@@ -114,6 +114,25 @@ cmake --build build-cpu -j
 | `--reasoning-format <fmt>` | `deepseek` | Formato de pensamiento: `deepseek` (`reasoning_content`) o `none` (crudo en `content`) |
 | `--prefill-batch-size <N>` | `512` | Tamaño de lote físico de prefill |
 | `--eval-batch-size <N>` | `2048` | Tamaño de lote lógico de evaluación |
+| `--vram-headroom-mb <MB>` | `250` | VRAM reservada por debajo de la VRAM libre autodetectada |
+| `--ram-headroom-mb <MB>` | `2048` | RAM reservada por debajo de `MemAvailable` para el presupuesto automático |
+| `--tier-policy <modo>` | `auto` | Alias de `--weights-tier` (`auto`/`vram`/`ram`/`disk`) |
+| `--tier2-compute <modo>` | `auto` | Cómputo de expertos del Tier 2 (en RAM): `auto`/`cpu` (AVX2, sin PCIe) o `gpu-stream` |
+| `--nvme-ring-mb <MB>` | `0` | Tamaño del ring de staging `io_uring` para expertos del Tier 3 en disco |
+| `--batch-size <N>` | `512` | Fija el lote de prefill (y eleva el de evaluación acorde) |
+| `--fuse-moe-decode` / `--no-fuse-moe-decode` | `on` | Ruta de decode fusionada `ggml_mul_mat_id` (desactivar para forzar bucle por experto) |
+| `--hybrid-prefill-threshold <N>` | `32` | Lotes ≥ N ejecutan expertos MoE en RAM en CPU-AVX2 (`0` = off) |
+| `--config <archivo.json>` | *(ninguno)* | Carga valores por defecto desde un JSON (los flags CLI tienen prioridad) |
+| `--system <texto>` | *(ninguno)* | Prompt de sistema para `--chat` / `-i` / `--agent` |
+| `--no-think` | `off` | Desactiva el modo de razonamiento (thinking) |
+| `--chat-template-file <ruta>` | *(ninguno)* | Carga una plantilla de chat externa `.jinja` / `.txt` |
+| `--mmap` / `--no-mmap` / `--pinned` | `mmap` | Cargador de pesos: `mmap` perezoso (defecto), `io_uring` O_DIRECT (`--no-mmap`) o RAM fijada (`--pinned`) |
+| `--agent` | `off` | Modo agéntico: bucle de tool-calling nativo (implica `--chat`) |
+| `--mcp-config <archivo>` | *(ninguno)* | Conecta servidores MCP desde JSON (`{"mcpServers": {...}}`) |
+| `--auto-approve` | `off` | Omite la aprobación `[y/N/a]` para `bash` / `write_file` / `edit_file` |
+| `--workspace <dir>` | `.` | Directorio raíz al que se confinan las herramientas de archivos |
+| `--max-agent-steps <N>` | `12` | Máximo de pasos del agente por tarea |
+| `--tool-timeout-ms <ms>` | `30000` | Timeout de cada llamada a la herramienta `bash` |
 | `-v, --verbose` | `off` | Imprime logs HTTP, prefill, estado del parser y métricas en `stderr` |
 | `--log-tokens` / `--no-log-tokens` | `auto` | Muestra `[AI Think]`, `[AI Out]` y `[AI Tool]` en vivo en `stderr` (activo con `-v`) |
 | `--chat`, `-i` | `off` | Chat interactivo multi-turno en terminal (`/clear`, `/stats`, `/exit`) |
@@ -306,8 +325,13 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | **`qwen4exp`** | Qwen4 Híbrido (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XS`, 256 expertos + 11 GiB PLE) | Híbrido Gated-DeltaNet SSM (`ggml_ssm_conv` + `ggml_gated_delta_net_ext`, compuerta sigmoide) + Atención Completa con Compuerta + Hyper-Connections `GatedResidual` de 4 flujos + **búsqueda PLE bajo demanda por `io_uring` con 0 MiB en VRAM** en `blk.1` | `chatml` (`<\|im_start\|>...<\|im_end\|>`) |
 | **`gpt-oss`** | OpenAI `gpt-oss-20b` (32 expertos), `gpt-oss-120b` (128 expertos) | Expertos nativos `GGML_TYPE_MXFP4`, SwiGLU acotado (`ggml_swiglu_oai`), sesgos de router y por experto, Attention Sinks (`ggml_flash_attn_ext_set_sinks`), SWA alternado (`window=128`), YaRN RoPE | `harmony` (`<\|start\|>role<\|message\|>...<\|end\|>`) |
 | **`bailingmoe` / `bailingmoe2`** | InclusionAI Ling (`Ling-Lite`, `Ling-Plus`, `Ling-2.0`, 64/256 expertos) | QK-Norm por cabeza, RoPE NEOX parcial (`rope.dimension_count`), enrutamiento sigmoide con sesgo `exp_probs_b`, expertos compartidos residentes (`ffn_*_shexp`) | `ling` (`<role>HUMAN</role>...<\|role_end\|>`) o `chatml` |
+| **`bailingmoe3`** | Ling 3.0 (`Ling-3.0-tiny`, híbrido KDA + MLA) | Capa recurrente Gated KDA + Multi-Head Latent Attention (KV comprimida), router sigmoide, expertos compartidos residentes | `ling` / `chatml` |
 | **`granitemoe` / `granitemoehybrid`** | IBM Granite 3.x MoE y Granite 4.0 Híbrido | `embedding_scale`, `residual_scale`, `attention.scale`, `1 / logit_scale`, NoPE (`rope.type=none`), Mamba-2 SSM (`ggml_ssm_conv` + `ggml_ssm_scan`) híbrido MoE + expertos compartidos | `granite` (`<\|start_of_role\|>...<\|end_of_role\|>...<\|end_of_text\|>`) |
 | **`llama` / `mistral`** | Llama 3.x, Mistral / Mixtral densos con GQA | RoPE estándar/NEOX, GQA, FlashAttention, volcado denso en 3 niveles (`VRAM → RAM Fijada → Disco io_uring`) | `llama3` (`<\|start_header_id\|>`) / `mistral` (`[INST]`) |
+| **`granite` / `granitehybrid`** | IBM Granite denso e híbrido | `embedding_scale`, `residual_scale`, RoPE NoPE/NEOX, Mamba-2 SSM híbrido denso | `granite` |
+| **`cohere` / `command-r`** | Cohere Command-R | `logit_scale` multiplicativo, GQA, RoPE NEOX | `chatml` |
+| **`phi3` / `phi4`** | Phi-3 / Phi-4 densos | GQA, RoPE parcial/NEOX, QKV fusionado | `chatml` |
+| **`deepseek2`** | Estilo DeepSeek-V2 | MLA (KV comprimida), RoPE NEOX | `chatml` |
 
 ---
 
@@ -317,4 +341,4 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ctest --test-dir build-cuda --output-on-failure -V
 ```
 
-Las 10 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`, `phase8_speculative`, `phase9_qwen4exp`, `phase10_gpt_oss`, `phase11_ling_granite`, `phase12_qwen25`) verifican exactitud funcional, balance de descriptores `/proc/self/fd` y balance de heap `mallinfo2()` (`0` fugas).
+Las 13 suites (`phase1_phase2`, `phase3_moe`, `phase5_generation`, `phase6_server`, `phase7_prefix_cache`, `phase8_speculative`, `phase9_qwen4exp`, `phase10_gpt_oss`, `phase11_ling_granite`, `phase12_qwen25`, `phase13_mmap_hybrid_bailing3`, `agent_tools`, `agent_mcp`) verifican exactitud funcional, balance de descriptores `/proc/self/fd` y balance de heap `mallinfo2()` (`0` fugas).
