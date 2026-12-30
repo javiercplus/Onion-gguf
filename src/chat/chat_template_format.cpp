@@ -227,7 +227,9 @@ std::string format_chat_messages(ChatTemplateFamily family,
                 }
             }
             if (add_generation_prompt) {
-                out += "<|start|>assistant<|channel|>final<|message|>";
+                out += tools_block.empty()
+                           ? "<|start|>assistant<|channel|>final<|message|>"
+                           : "<|start|>assistant";
             }
             break;
         }

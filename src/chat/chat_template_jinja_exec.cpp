@@ -19,6 +19,7 @@ bool skip_jinja_block(const std::vector<JTok>& toks,
                       std::string* err) {
     int if_depth = 0;
     int for_depth = 0;
+    int macro_depth = 0;
     while (idx < toks.size()) {
         const JTok& tk = toks[idx];
         if (tk.type != JTok::Stmt) {
@@ -26,8 +27,9 @@ bool skip_jinja_block(const std::vector<JTok>& toks,
             continue;
         }
         const std::string_view st = tk.text;
-        if (if_depth == 0 && for_depth == 0 &&
-            (st.starts_with("elif ") || st == "else" || st == "endif" || st == "endfor")) {
+        if (if_depth == 0 && for_depth == 0 && macro_depth == 0 &&
+            (st.starts_with("elif ") || st == "else" || st == "endif" ||
+             st == "endfor" || st == "endmacro")) {
             if (stop_tag) *stop_tag = std::string(st);
             return true;
         }
@@ -47,10 +49,19 @@ bool skip_jinja_block(const std::vector<JTok>& toks,
                 return false;
             }
             --for_depth;
+        } else if (st.starts_with("macro ")) {
+            ++macro_depth;
+        } else if (st == "endmacro") {
+            if (macro_depth == 0) {
+                if (err) *err = "unexpected {% endmacro %}";
+                return false;
+            }
+            --macro_depth;
         }
         ++idx;
     }
-    if (err) *err = (for_depth > 0) ? "unclosed {% for %}" : "unclosed {% if %}";
+    if (err) *err = (for_depth > 0) ? "unclosed {% for %}" :
+                    (macro_depth > 0) ? "unclosed {% macro %}" : "unclosed {% if %}";
     return false;
 }
 
@@ -155,7 +166,8 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
         } else {
             std::string_view st = tk.text;
             if (stop_on_branch &&
-                (st.starts_with("elif ") || st == "else" || st == "endif" || st == "endfor")) {
+                (st.starts_with("elif ") || st == "else" || st == "endif" ||
+                 st == "endfor" || st == "endmacro")) {
                 if (stop_tag) *stop_tag = std::string(st);
                 return true;
             }
@@ -224,14 +236,37 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                 const size_t after_endfor = idx + 1;
 
                 auto run_item = [&](const JVal& item, size_t i, size_t len) -> bool {
-                    auto prev_var = ev.vars.find(var_name);
-                    bool had_prev = (prev_var != ev.vars.end());
-                    JVal saved = had_prev ? prev_var->second : JVal::make_none();
+                    std::string k_name = var_name;
+                    std::string v_name;
+                    const size_t comma = var_name.find(',');
+                    const bool is_pair = (comma != std::string::npos);
+                    if (is_pair) {
+                        k_name = var_name.substr(0, comma);
+                        v_name = var_name.substr(comma + 1);
+                        while (!k_name.empty() && std::isspace(static_cast<unsigned char>(k_name.back()))) k_name.pop_back();
+                        while (!v_name.empty() && std::isspace(static_cast<unsigned char>(v_name.front()))) v_name.erase(v_name.begin());
+                        while (!v_name.empty() && std::isspace(static_cast<unsigned char>(v_name.back()))) v_name.pop_back();
+                    }
+                    auto prev_k = ev.vars.find(k_name);
+                    bool had_k = (prev_k != ev.vars.end());
+                    JVal saved_k = had_k ? prev_k->second : JVal::make_none();
+                    bool had_v = false;
+                    JVal saved_v = JVal::make_none();
+                    if (is_pair) {
+                        auto prev_v = ev.vars.find(v_name);
+                        had_v = (prev_v != ev.vars.end());
+                        if (had_v) saved_v = prev_v->second;
+                    }
                     auto prev_loop = ev.vars.find("loop");
                     bool had_loop = (prev_loop != ev.vars.end());
                     JVal saved_loop = had_loop ? prev_loop->second : JVal::make_none();
 
-                    ev.vars[var_name] = item;
+                    if (is_pair && item.kind == JKind::List && item.list && item.list->size() >= 2) {
+                        ev.vars[k_name] = (*item.list)[0];
+                        ev.vars[v_name] = (*item.list)[1];
+                    } else {
+                        ev.vars[k_name] = item;
+                    }
                     JVal lv;
                     lv.kind = JKind::LoopObj;
                     lv.loop_idx = i;
@@ -240,8 +275,12 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                     size_t loop_idx = body_start;
                     std::string tag;
                     bool ok = exec_jinja_block(toks, loop_idx, ev, out, true, &tag, err);
-                    if (had_prev) ev.vars[var_name] = saved;
-                    else ev.vars.erase(var_name);
+                    if (had_k) ev.vars[k_name] = saved_k;
+                    else ev.vars.erase(k_name);
+                    if (is_pair) {
+                        if (had_v) ev.vars[v_name] = saved_v;
+                        else ev.vars.erase(v_name);
+                    }
                     if (had_loop) ev.vars["loop"] = saved_loop;
                     else ev.vars.erase("loop");
                     return ok;
@@ -268,8 +307,51 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                         item.tc = &(*iter.tcs)[i];
                         if (!run_item(item, i, iter.tcs->size())) return false;
                     }
+                } else if (iter.kind == JKind::List && iter.list) {
+                    for (size_t i = 0; i < iter.list->size(); ++i) {
+                        if (!run_item((*iter.list)[i], i, iter.list->size())) return false;
+                    }
                 }
                 idx = after_endfor;
+            } else if (st.starts_with("macro ")) {
+                const size_t lp = st.find('(');
+                const size_t rp = st.rfind(')');
+                if (lp == std::string_view::npos || rp == std::string_view::npos || rp < lp) {
+                    if (err) *err = "malformed {% macro %}";
+                    return false;
+                }
+                std::string mname(st.substr(6, lp - 6));
+                while (!mname.empty() && std::isspace(static_cast<unsigned char>(mname.back()))) mname.pop_back();
+                JMacro macro;
+                std::string_view plist = st.substr(lp + 1, rp - lp - 1);
+                size_t p0 = 0;
+                while (p0 < plist.size()) {
+                    const size_t comma = plist.find(',', p0);
+                    std::string_view part = (comma == std::string_view::npos)
+                                                ? plist.substr(p0)
+                                                : plist.substr(p0, comma - p0);
+                    const size_t eq = part.find('=');
+                    std::string pname = std::string(eq == std::string_view::npos ? part : part.substr(0, eq));
+                    std::string pdef = (eq == std::string_view::npos) ? "" : std::string(part.substr(eq + 1));
+                    while (!pname.empty() && std::isspace(static_cast<unsigned char>(pname.front()))) pname.erase(pname.begin());
+                    while (!pname.empty() && std::isspace(static_cast<unsigned char>(pname.back()))) pname.pop_back();
+                    if (!pname.empty()) {
+                        macro.params.push_back(std::move(pname));
+                        macro.defaults.push_back(std::move(pdef));
+                    }
+                    if (comma == std::string_view::npos) break;
+                    p0 = comma + 1;
+                }
+                ++idx;
+                macro.body_start = idx;
+                std::string end_tag;
+                if (!skip_jinja_block(toks, idx, &end_tag, err) || end_tag != "endmacro") {
+                    if (err && err->empty()) *err = "unclosed {% macro %}";
+                    return false;
+                }
+                macro.body_end = idx;
+                ev.macros[std::move(mname)] = std::move(macro);
+                ++idx;
             } else if (st.starts_with("set ")) {
                 size_t eq = st.find('=');
                 if (eq == std::string_view::npos) {
@@ -280,7 +362,21 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                 while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
                 JVal val;
                 if (!ev.eval_expr(st.substr(eq + 1), val)) return false;
-                ev.vars[name] = val;
+                const size_t dot = name.find('.');
+                if (dot != std::string::npos) {
+                    const std::string obj_name = name.substr(0, dot);
+                    const std::string attr_name = name.substr(dot + 1);
+                    auto it = ev.vars.find(obj_name);
+                    if (it != ev.vars.end() && it->second.kind == JKind::Dict && it->second.dict) {
+                        bool updated = false;
+                        for (auto& [k, v] : *it->second.dict) {
+                            if (k == attr_name) { v = val; updated = true; break; }
+                        }
+                        if (!updated) it->second.dict->emplace_back(attr_name, val);
+                    }
+                } else {
+                    ev.vars[name] = val;
+                }
                 ++idx;
             } else {
                 if (err) *err = "unsupported Jinja tag: " + std::string(st);
@@ -305,10 +401,12 @@ bool render_jinja_chat_template(
     }
 
     JinjaEval ev;
+    ev.toks = &toks;
     ev.err = out_error;
     ev.vars["bos_token"] = JVal::make_str(opts.bos_token);
     ev.vars["eos_token"] = JVal::make_str(opts.eos_token);
     ev.vars["add_generation_prompt"] = JVal::make_bool(opts.add_generation_prompt);
+    ev.vars["enable_thinking"] = JVal::make_bool(opts.enable_thinking);
 
     std::string sys_prompt = "You are a helpful assistant.";
     for (const auto& m : messages) {

@@ -172,6 +172,9 @@ inline bool try_parse_json_tool_call(std::string_view trimmed, ToolCall& out) {
         out.id = next_tool_call_id();
         out.name = std::move(func_name);
         auto args_it = fn_obj->find("arguments");
+        if (args_it == fn_obj->end()) {
+            args_it = fn_obj->find("parameters");
+        }
         if (args_it == fn_obj->end() || args_it->second.is_null()) {
             out.arguments = "{}";
         } else if (args_it->second.is_string()) {
@@ -185,9 +188,57 @@ inline bool try_parse_json_tool_call(std::string_view trimmed, ToolCall& out) {
     }
 }
 
+inline bool try_parse_ling_xml_tool_call(std::string_view trimmed, ToolCall& out) {
+    constexpr std::string_view kKeyOpen = "<arg_key>";
+    constexpr std::string_view kKeyClose = "</arg_key>";
+    constexpr std::string_view kValOpen = "<arg_value>";
+    constexpr std::string_view kValClose = "</arg_value>";
+
+    const size_t first_key = trimmed.find(kKeyOpen);
+    if (first_key == std::string_view::npos) {
+        return false;
+    }
+    const std::string func_name = trim_ascii(trimmed.substr(0, first_key));
+    if (func_name.empty()) {
+        return false;
+    }
+
+    std::string args_json = "{";
+    bool first_param = true;
+    size_t pos = first_key;
+    while (pos < trimmed.size()) {
+        const size_t k_pos = trimmed.find(kKeyOpen, pos);
+        if (k_pos == std::string_view::npos) break;
+        const size_t k_start = k_pos + kKeyOpen.size();
+        const size_t k_end = trimmed.find(kKeyClose, k_start);
+        if (k_end == std::string_view::npos) break;
+        const std::string key = trim_ascii(trimmed.substr(k_start, k_end - k_start));
+
+        const size_t v_pos = trimmed.find(kValOpen, k_end + kKeyClose.size());
+        if (v_pos == std::string_view::npos) break;
+        const size_t v_start = v_pos + kValOpen.size();
+        const size_t v_end = trimmed.find(kValClose, v_start);
+        if (v_end == std::string_view::npos) break;
+        const std::string_view raw_val = trimmed.substr(v_start, v_end - v_start);
+        if (!key.empty()) {
+            if (!first_param) args_json += ",";
+            first_param = false;
+            args_json += "\"" + json_escape(key) + "\":" + serialize_xml_param_value(raw_val);
+        }
+        pos = v_end + kValClose.size();
+    }
+    args_json += "}";
+
+    out.id = next_tool_call_id();
+    out.name = func_name;
+    out.arguments = std::move(args_json);
+    return true;
+}
+
 using ToolCallExtractor = bool (*)(std::string_view, ToolCall&);
-constexpr std::array<ToolCallExtractor, 3> kToolCallExtractors = {
+constexpr std::array<ToolCallExtractor, 4> kToolCallExtractors = {
     try_parse_qwen_xml_tool_call,
+    try_parse_ling_xml_tool_call,
     try_parse_harmony_tool_call,
     try_parse_json_tool_call,
 };

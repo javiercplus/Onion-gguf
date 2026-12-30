@@ -1,4 +1,5 @@
 #include "onion_gguf/server/http_server.hpp"
+#include "onion_gguf/server/http_tool_parse.hpp"
 #include "onion_gguf/runtime/pipeline.hpp"
 #include "onion_gguf/core/raii.hpp"
 #include "onion_gguf/gguf/tokenizer.hpp"
@@ -1460,6 +1461,8 @@ void test_three_tier_chat_template_and_all_families() {
 
     const std::string p_harmony = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Harmony, msgs, tools, "auto", true);
     CHECK(p_harmony.find("<|start|>developer<|message|>") != std::string::npos && p_harmony.find("commentary to=functions.web_search") != std::string::npos && p_harmony.find("functions.web_search to=assistant") != std::string::npos);
+    CHECK(p_harmony.ends_with("<|start|>assistant"));
+    CHECK(!p_harmony.ends_with("<|channel|>final<|message|>"));
 
     const std::string p_granite = onion_gguf::format_chat_messages(onion_gguf::ChatTemplateFamily::Granite, msgs, tools, "auto", true);
     CHECK(p_granite.find("<|start_of_role|>available_tools<|end_of_role|>") != std::string::npos && p_granite.find("<|tool_call|>") != std::string::npos && p_granite.find("<|start_of_role|>tool_response<|end_of_role|>") != std::string::npos);
@@ -1624,6 +1627,70 @@ void test_qwen_tool_calling_jinja_template() {
     std::cout << "[PASS] Test 17: Qwen tool-calling Jinja2 template (subscript, arithmetic, tojson, tool grouping) verified.\n";
 }
 
+void test_llama3_ling_qwen38_jinja_and_tool_parsers() {
+    // 1. Llama 3 Jinja2: slicing messages[1:], tojson(indent=4), strftime_now, parameters fallback
+    const std::string llama3_tmpl =
+        "{{- bos_token }}"
+        "{%- if not date_string is defined %}{%- set date_string = strftime_now(\"%d %b %Y\") %}{%- endif %}"
+        "{%- if messages[0]['role'] == 'system' %}{%- set sys = messages[0]['content'] | trim %}{%- set messages = messages[1:] %}{%- else %}{%- set sys = '' %}{%- endif %}"
+        "{{- '<|start_header_id|>system<|end_header_id|>\n\nToday Date: ' + date_string + '\n\n' + sys + '<|eot_id|>' }}"
+        "{%- for t in tools %}{{- t | tojson(indent=4) }}{%- endfor %}"
+        "{%- for m in messages %}{{- '<|start_header_id|>' + m.role + '<|end_header_id|>\n\n' + m.content | trim + '<|eot_id|>' }}{%- endfor %}";
+    std::vector<onion_gguf::ToolFunctionDef> tools = {
+        {"edit_file", "Edit a file", R"({"type":"object","properties":{"path":{"type":"string"}}})"}
+    };
+    std::vector<onion_gguf::ChatMessage> msgs;
+    msgs.emplace_back("system", "  SYS  ");
+    msgs.emplace_back("user", "  Hi  ");
+    onion_gguf::JinjaRenderOptions opts;
+    opts.bos_token = "<|begin_of_text|>";
+    std::string out, err;
+    CHECK(onion_gguf::render_jinja_chat_template(llama3_tmpl, msgs, tools, "auto", opts, out, &err));
+    CHECK(out.find("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nToday Date: ") != std::string::npos);
+    CHECK(out.find("\n\nSYS<|eot_id|>") != std::string::npos);
+    CHECK(out.find("<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>") != std::string::npos);
+
+    // Llama 3 "parameters" JSON tool call parsing
+    onion_gguf::ToolCall tc_llama;
+    CHECK(onion_gguf::detail::try_parse_tool_call(R"({"name":"edit_file","parameters":{"path":"a.py"}})", tc_llama));
+    CHECK(tc_llama.name == "edit_file");
+    CHECK(tc_llama.arguments.find("\"path\":\"a.py\"") != std::string::npos);
+
+    // 2. Ling/Bailing V3 Jinja2: enable_thinking, namespace, messages[::-1], .items()
+    const std::string ling_tmpl =
+        "{%- set ns = namespace(last_idx=messages | length - 1) %}"
+        "{%- for m in messages[::-1] %}{%- if m.role == 'user' %}{%- set ns.last_idx = (messages | length - 1) - loop.index0 %}{%- endif %}{%- endfor %}"
+        "{%- for m in messages %}{%- if m.role == 'assistant' and m.tool_calls %}"
+        "{%- for tc in m.tool_calls %}<tool_call>{{ tc.name }}"
+        "{%- for k, v in tc.arguments.items() %}<arg_key>{{ k }}</arg_key><arg_value>{{ v }}</arg_value>{%- endfor %}"
+        "</tool_call>{%- endfor %}{%- endif %}{%- endfor %}"
+        "{%- if add_generation_prompt %}<think>{{ 'on' if enable_thinking else 'off' }}</think>{%- endif %}";
+    std::vector<onion_gguf::ChatMessage> ling_msgs;
+    ling_msgs.emplace_back("user", "Run");
+    onion_gguf::ChatMessage ling_asst("assistant", "");
+    ling_asst.tool_calls.push_back({"c1", "write_file", R"({"path":"b.py","content":"x=1"})"});
+    ling_msgs.push_back(std::move(ling_asst));
+    opts.enable_thinking = true;
+    CHECK(onion_gguf::render_jinja_chat_template(ling_tmpl, ling_msgs, tools, "auto", opts, out, &err));
+    CHECK(out.find("<tool_call>write_file<arg_key>content</arg_key><arg_value>x=1</arg_value><arg_key>path</arg_key><arg_value>b.py</arg_value></tool_call><think>on</think>") != std::string::npos);
+
+    // Ling XML <arg_key>/<arg_value> tool call parsing
+    onion_gguf::ToolCall tc_ling;
+    CHECK(onion_gguf::detail::try_parse_tool_call("write_file\n<arg_key>path</arg_key>\n<arg_value>b.py</arg_value>", tc_ling));
+    CHECK(tc_ling.name == "write_file");
+    CHECK(tc_ling.arguments == R"({"path":"b.py"})");
+
+    // 3. Qwen 3.8 Jinja2: {% macro %}, ternary, split/join/rstrip/lstrip, [:5] slicing
+    const std::string qwen38_tmpl =
+        "{%- macro fmt(txt, pfx='>') %}{{ pfx ~ (txt.rstrip('\n').lstrip(' ')[:5] | upper) }}{%- endmacro %}"
+        "{%- set parts = 'a|b|c'.split('|') %}"
+        "{{ fmt('  hello world\n') }}|{{ parts | join(',') }}|{{ 'yes' if (parts | length == 3) else 'no' }}";
+    CHECK(onion_gguf::render_jinja_chat_template(qwen38_tmpl, msgs, {}, "auto", opts, out, &err));
+    CHECK(out == ">HELLO|a,b,c|yes");
+
+    std::cout << "[PASS] Test 18: Llama 3, Ling/Bailing V3, and Qwen 3.8 Jinja2 + tool parsers verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1647,6 +1714,7 @@ int main() {
     test_tokenizer_atomic_special_tokens();
     test_tokenizer_sentencepiece_decode();
     test_qwen_tool_calling_jinja_template();
+    test_llama3_ling_qwen38_jinja_and_tool_parsers();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

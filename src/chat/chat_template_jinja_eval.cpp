@@ -12,15 +12,6 @@ namespace detail {
 
 namespace {
 
-template <typename Vec, typename MakeObj>
-JVal index_list(const Vec* vec, int64_t idx, MakeObj&& make_obj) {
-    if (!vec || vec->empty()) return JVal::make_none();
-    const int64_t len = static_cast<int64_t>(vec->size());
-    const int64_t norm = (idx < 0) ? (len + idx) : idx;
-    if (norm < 0 || norm >= len) return JVal::make_none();
-    return make_obj(&(*vec)[static_cast<size_t>(norm)]);
-}
-
 bool has_member(const JVal& obj, std::string_view key) {
     if (obj.kind == JKind::MsgObj && obj.msg) {
         if (key == "role" || key == "content") return true;
@@ -46,7 +37,7 @@ bool has_member(const JVal& obj, std::string_view key) {
 
 bool JinjaEval::eval_expr(std::string_view expr, JVal& out) {
     size_t p = 0;
-    return parse_or(expr, p, out) && skip_ws(expr, p, true);
+    return parse_ternary(expr, p, out) && skip_ws(expr, p, true);
 }
 
 bool JinjaEval::skip_ws(std::string_view s, size_t& p, bool check_eof) {
@@ -74,6 +65,25 @@ bool JinjaEval::jval_equals(const JVal& a, const JVal& b) {
     const bool b_str = (b.kind == JKind::Str || b.kind == JKind::RawJson);
     if (a_str && b_str) return a.s == b.s;
     return false;
+}
+
+bool JinjaEval::parse_ternary(std::string_view s, size_t& p, JVal& out) {
+    if (!parse_or(s, p, out)) return false;
+    const size_t saved = p;
+    if (match_kw(s, p, "if")) {
+        JVal cond;
+        if (!parse_or(s, p, cond)) return false;
+        if (!match_kw(s, p, "else")) {
+            if (err) *err = "expected 'else' in Jinja ternary expression";
+            return false;
+        }
+        JVal alt;
+        if (!parse_ternary(s, p, alt)) return false;
+        out = cond.truthy() ? out : alt;
+        return true;
+    }
+    p = saved;
+    return true;
 }
 
 bool JinjaEval::parse_or(std::string_view s, size_t& p, JVal& out) {
@@ -142,20 +152,37 @@ bool JinjaEval::parse_cmp(std::string_view s, size_t& p, JVal& out) {
         }
     } else if (match_kw(s, p, "is")) {
         const bool neg = match_kw(s, p, "not");
+        bool res = false;
         if (match_kw(s, p, "defined")) {
-            out = JVal::make_bool(neg ? (out.kind == JKind::None) : (out.kind != JKind::None));
+            res = (out.kind != JKind::None);
+        } else if (match_kw(s, p, "undefined")) {
+            res = (out.kind == JKind::None);
         } else if (match_kw(s, p, "none") || match_kw(s, p, "None")) {
-            out = JVal::make_bool(neg ? (out.kind != JKind::None) : (out.kind == JKind::None));
+            res = (out.kind == JKind::None);
         } else if (match_kw(s, p, "true") || match_kw(s, p, "True")) {
-            const bool is_t = (out.kind == JKind::Bool && out.b);
-            out = JVal::make_bool(neg ? !is_t : is_t);
+            res = (out.kind == JKind::Bool && out.b);
         } else if (match_kw(s, p, "false") || match_kw(s, p, "False")) {
-            const bool is_f = (out.kind == JKind::Bool && !out.b);
-            out = JVal::make_bool(neg ? !is_f : is_f);
+            res = (out.kind == JKind::Bool && !out.b);
+        } else if (match_kw(s, p, "string")) {
+            res = (out.kind == JKind::Str || out.kind == JKind::RawJson);
+        } else if (match_kw(s, p, "mapping")) {
+            if (out.kind == JKind::Dict || out.kind == JKind::MsgObj ||
+                out.kind == JKind::ToolObj || out.kind == JKind::ToolCallObj) {
+                res = true;
+            } else if (out.kind == JKind::RawJson) {
+                size_t k = 0;
+                while (k < out.s.size() && std::isspace(static_cast<unsigned char>(out.s[k]))) ++k;
+                res = (k < out.s.size() && out.s[k] == '{');
+            }
+        } else if (match_kw(s, p, "iterable") || match_kw(s, p, "sequence")) {
+            res = (out.kind == JKind::List || out.kind == JKind::MessagesList ||
+                   out.kind == JKind::ToolsList || out.kind == JKind::ToolCallsList ||
+                   out.kind == JKind::Dict || out.kind == JKind::Str || out.kind == JKind::RawJson);
         } else {
             if (err) *err = "unsupported 'is' test in Jinja";
             return false;
         }
+        out = JVal::make_bool(neg ? !res : res);
     } else {
         const size_t saved_p = p;
         const bool neg = match_kw(s, p, "not");
@@ -217,6 +244,12 @@ bool JinjaEval::parse_filter(std::string_view s, size_t& p, JVal& out) {
             const size_t id_start = p;
             while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
             const std::string_view flt = s.substr(id_start, p - id_start);
+            std::vector<JVal> f_pos;
+            std::vector<std::pair<std::string, JVal>> f_kw;
+            skip_ws(s, p);
+            if (p < s.size() && s[p] == '(') {
+                if (!parse_call_args(s, p, f_pos, f_kw)) return false;
+            }
             if (flt == "tojson") {
                 out = JVal::make_str(out.to_json());
             } else if (flt == "trim") {
@@ -224,11 +257,34 @@ bool JinjaEval::parse_filter(std::string_view s, size_t& p, JVal& out) {
                 while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.erase(t.begin());
                 while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
                 out = JVal::make_str(std::move(t));
+            } else if (flt == "string") {
+                out = JVal::make_str(out.to_str());
+            } else if (flt == "lower") {
+                out = JVal::make_str(to_lower_copy(out.to_str()));
+            } else if (flt == "upper") {
+                std::string u = out.to_str();
+                std::transform(u.begin(), u.end(), u.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                out = JVal::make_str(std::move(u));
+            } else if (flt == "join") {
+                const std::string sep = f_pos.empty() ? "" : f_pos[0].to_str();
+                std::string res;
+                if (out.kind == JKind::List && out.list) {
+                    for (size_t i = 0; i < out.list->size(); ++i) {
+                        if (i > 0) res += sep;
+                        res += (*out.list)[i].to_str();
+                    }
+                } else {
+                    res = out.to_str();
+                }
+                out = JVal::make_str(std::move(res));
             } else if (flt == "length") {
                 int64_t len = 0;
                 if (out.kind == JKind::MessagesList && out.msgs) len = static_cast<int64_t>(out.msgs->size());
                 else if (out.kind == JKind::ToolsList && out.tools) len = static_cast<int64_t>(out.tools->size());
                 else if (out.kind == JKind::ToolCallsList && out.tcs) len = static_cast<int64_t>(out.tcs->size());
+                else if (out.kind == JKind::List && out.list) len = static_cast<int64_t>(out.list->size());
+                else if (out.kind == JKind::Dict && out.dict) len = static_cast<int64_t>(out.dict->size());
                 else if (out.kind == JKind::Str || out.kind == JKind::RawJson) len = static_cast<int64_t>(out.s.size());
                 out = JVal::make_int(len);
             } else {
@@ -310,7 +366,13 @@ bool JinjaEval::parse_primary(std::string_view s, size_t& p, JVal& out) {
             return false;
         }
         const std::string_view ident = s.substr(id_start, p - id_start);
-        if (ident == "true" || ident == "True") {
+        skip_ws(s, p);
+        if (p < s.size() && s[p] == '(') {
+            std::vector<JVal> pos_args;
+            std::vector<std::pair<std::string, JVal>> kw_args;
+            if (!parse_call_args(s, p, pos_args, kw_args)) return false;
+            if (!call_builtin_or_macro(ident, pos_args, kw_args, out)) return false;
+        } else if (ident == "true" || ident == "True") {
             out = JVal::make_bool(true);
         } else if (ident == "false" || ident == "False") {
             out = JVal::make_bool(false);
@@ -322,7 +384,7 @@ bool JinjaEval::parse_primary(std::string_view s, size_t& p, JVal& out) {
         }
     }
 
-    // Attribute / subscript chain: .attr or ['key'] or [index]
+    // Attribute / method / subscript / slice chain
     for (;;) {
         skip_ws(s, p);
         if (p < s.size() && s[p] == '.') {
@@ -330,18 +392,62 @@ bool JinjaEval::parse_primary(std::string_view s, size_t& p, JVal& out) {
             const size_t a_start = p;
             while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
             const std::string_view attr = s.substr(a_start, p - a_start);
-            if (!resolve_attr(out, attr, out)) return false;
+            skip_ws(s, p);
+            if (p < s.size() && s[p] == '(') {
+                std::vector<JVal> pos_args;
+                std::vector<std::pair<std::string, JVal>> kw_args;
+                if (!parse_call_args(s, p, pos_args, kw_args)) return false;
+                if (!call_method(out, attr, pos_args, out)) return false;
+            } else {
+                if (!resolve_attr(out, attr, out)) return false;
+            }
         } else if (p < s.size() && s[p] == '[') {
             ++p;
-            JVal key;
-            if (!parse_or(s, p, key)) return false;
             skip_ws(s, p);
-            if (p >= s.size() || s[p] != ']') {
-                if (err) *err = "missing ']' in Jinja subscript";
-                return false;
+            bool has_start = false, has_end = false, has_step = false;
+            int64_t start_v = 0, end_v = 0, step_v = 1;
+            JVal first_key;
+            if (p < s.size() && s[p] != ':') {
+                if (!parse_ternary(s, p, first_key)) return false;
+                has_start = true;
+                start_v = first_key.i;
+                skip_ws(s, p);
             }
-            ++p;
-            if (!resolve_subscript(out, key, out)) return false;
+            if (p < s.size() && s[p] == ':') {
+                ++p;
+                skip_ws(s, p);
+                if (p < s.size() && s[p] != ':' && s[p] != ']') {
+                    JVal ev;
+                    if (!parse_ternary(s, p, ev)) return false;
+                    has_end = true;
+                    end_v = ev.i;
+                    skip_ws(s, p);
+                }
+                if (p < s.size() && s[p] == ':') {
+                    ++p;
+                    skip_ws(s, p);
+                    if (p < s.size() && s[p] != ']') {
+                        JVal sv;
+                        if (!parse_ternary(s, p, sv)) return false;
+                        has_step = true;
+                        step_v = sv.i;
+                        skip_ws(s, p);
+                    }
+                }
+                if (p >= s.size() || s[p] != ']') {
+                    if (err) *err = "missing ']' in Jinja slice";
+                    return false;
+                }
+                ++p;
+                if (!resolve_slice(out, has_start, start_v, has_end, end_v, has_step, step_v, out)) return false;
+            } else {
+                if (p >= s.size() || s[p] != ']') {
+                    if (err) *err = "missing ']' in Jinja subscript";
+                    return false;
+                }
+                ++p;
+                if (!resolve_subscript(out, first_key, out)) return false;
+            }
         } else {
             break;
         }
@@ -349,88 +455,46 @@ bool JinjaEval::parse_primary(std::string_view s, size_t& p, JVal& out) {
     return true;
 }
 
-bool JinjaEval::resolve_subscript(const JVal& obj, const JVal& key, JVal& out) {
-    if (key.kind == JKind::Int) {
-        if (obj.kind == JKind::MessagesList) {
-            out = index_list(obj.msgs, key.i, [](const ChatMessage* m) {
-                JVal v; v.kind = JKind::MsgObj; v.msg = m; return v;
-            });
+bool JinjaEval::parse_call_args(std::string_view s,
+                                size_t& p,
+                                std::vector<JVal>& pos_args,
+                                std::vector<std::pair<std::string, JVal>>& kw_args) {
+    if (p >= s.size() || s[p] != '(') return false;
+    ++p;
+    for (;;) {
+        skip_ws(s, p);
+        if (p < s.size() && s[p] == ')') {
+            ++p;
             return true;
         }
-        if (obj.kind == JKind::ToolsList) {
-            out = index_list(obj.tools, key.i, [](const ToolFunctionDef* t) {
-                JVal v; v.kind = JKind::ToolObj; v.tool = t; return v;
-            });
+        const size_t saved = p;
+        size_t id_start = p;
+        while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
+        const std::string_view maybe_kw = s.substr(id_start, p - id_start);
+        skip_ws(s, p);
+        if (!maybe_kw.empty() && p < s.size() && s[p] == '=' && (p + 1 >= s.size() || s[p + 1] != '=')) {
+            ++p;
+            JVal val;
+            if (!parse_ternary(s, p, val)) return false;
+            kw_args.emplace_back(std::string(maybe_kw), std::move(val));
+        } else {
+            p = saved;
+            JVal val;
+            if (!parse_ternary(s, p, val)) return false;
+            pos_args.push_back(std::move(val));
+        }
+        skip_ws(s, p);
+        if (p < s.size() && s[p] == ',') {
+            ++p;
+            continue;
+        }
+        if (p < s.size() && s[p] == ')') {
+            ++p;
             return true;
         }
-        if (obj.kind == JKind::ToolCallsList) {
-            out = index_list(obj.tcs, key.i, [](const ToolCall* tc) {
-                JVal v; v.kind = JKind::ToolCallObj; v.tc = tc; return v;
-            });
-            return true;
-        }
-        if (obj.kind == JKind::Str) {
-            const int64_t len = static_cast<int64_t>(obj.s.size());
-            const int64_t norm = (key.i < 0) ? (len + key.i) : key.i;
-            out = (norm >= 0 && norm < len)
-                      ? JVal::make_str(std::string(1, obj.s[static_cast<size_t>(norm)]))
-                      : JVal::make_none();
-            return true;
-        }
-        out = JVal::make_none();
-        return true;
+        if (err) *err = "malformed call arguments in Jinja";
+        return false;
     }
-    return resolve_attr(obj, key.to_str(), out);
-}
-
-bool JinjaEval::resolve_attr(const JVal& obj, std::string_view attr, JVal& out) {
-    if (obj.kind == JKind::MsgObj && obj.msg) {
-        if (attr == "role") { out = JVal::make_str(obj.msg->role); return true; }
-        if (attr == "content") { out = JVal::make_str(obj.msg->content); return true; }
-        if (attr == "tool_calls") {
-            JVal v;
-            v.kind = JKind::ToolCallsList;
-            v.tcs = &obj.msg->tool_calls;
-            out = v;
-            return true;
-        }
-        if (attr == "tool_call_id") { out = JVal::make_str(obj.msg->tool_call_id); return true; }
-        if (attr == "name") { out = JVal::make_str(obj.msg->name); return true; }
-        out = JVal::make_none();
-        return true;
-    }
-    if (obj.kind == JKind::ToolObj && obj.tool) {
-        if (attr == "function") { out = obj; return true; }
-        if (attr == "type") { out = JVal::make_str("function"); return true; }
-        if (attr == "name") { out = JVal::make_str(obj.tool->name); return true; }
-        if (attr == "description") { out = JVal::make_str(obj.tool->description); return true; }
-        if (attr == "parameters") {
-            out = JVal::make_json(obj.tool->parameters_json.empty() ? std::string("{}") : obj.tool->parameters_json);
-            return true;
-        }
-        out = JVal::make_none();
-        return true;
-    }
-    if (obj.kind == JKind::ToolCallObj && obj.tc) {
-        if (attr == "function") { out = obj; return true; }
-        if (attr == "id") { out = JVal::make_str(obj.tc->id); return true; }
-        if (attr == "name") { out = JVal::make_str(obj.tc->name); return true; }
-        if (attr == "arguments") {
-            out = JVal::make_json(obj.tc->arguments.empty() ? std::string("{}") : obj.tc->arguments);
-            return true;
-        }
-        out = JVal::make_none();
-        return true;
-    }
-    if (obj.kind == JKind::LoopObj) {
-        if (attr == "first") { out = JVal::make_bool(obj.loop_idx == 0); return true; }
-        if (attr == "last") { out = JVal::make_bool(obj.loop_idx + 1 >= obj.loop_len); return true; }
-        if (attr == "index0") { out = JVal::make_int(static_cast<int64_t>(obj.loop_idx)); return true; }
-        if (attr == "index") { out = JVal::make_int(static_cast<int64_t>(obj.loop_idx + 1)); return true; }
-        if (attr == "length") { out = JVal::make_int(static_cast<int64_t>(obj.loop_len)); return true; }
-    }
-    out = JVal::make_none();
-    return true;
 }
 
 }  // namespace detail
