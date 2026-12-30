@@ -1,6 +1,8 @@
 #include "chat_template_jinja.hpp"
+#include "onion_gguf/server/http_json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -30,8 +32,108 @@ bool has_member(const JVal& obj, std::string_view key) {
         if (key == "id") return !obj.tc->id.empty();
         return false;
     }
+    if (obj.kind == JKind::Dict && obj.dict) {
+        for (const auto& [k, _] : *obj.dict) {
+            if (k == key) return true;
+        }
+        return false;
+    }
+    if (obj.kind == JKind::RawJson) {
+        try {
+            const JsonValue parsed = JsonParser(obj.s).parse();
+            if (parsed.is_object()) {
+                return parsed.as_object().find(std::string(key)) != parsed.as_object().end();
+            }
+        } catch (...) {
+        }
+        return false;
+    }
     return false;
 }
+
+struct JinjaIsTestEntry {
+    std::string_view name;
+    bool (*fn)(const JVal&);
+};
+
+bool is_test_mapping(const JVal& v) {
+    if (v.kind == JKind::Dict || v.kind == JKind::MsgObj ||
+        v.kind == JKind::ToolObj || v.kind == JKind::ToolCallObj) {
+        return true;
+    }
+    if (v.kind == JKind::RawJson) {
+        size_t k = 0;
+        while (k < v.s.size() && std::isspace(static_cast<unsigned char>(v.s[k]))) ++k;
+        return k < v.s.size() && v.s[k] == '{';
+    }
+    return false;
+}
+
+constexpr std::array<JinjaIsTestEntry, 12> kJinjaIsTests = {{
+    {"defined",   [](const JVal& v) { return v.kind != JKind::None; }},
+    {"undefined", [](const JVal& v) { return v.kind == JKind::None; }},
+    {"none",      [](const JVal& v) { return v.kind == JKind::None; }},
+    {"None",      [](const JVal& v) { return v.kind == JKind::None; }},
+    {"true",      [](const JVal& v) { return v.kind == JKind::Bool && v.b; }},
+    {"True",      [](const JVal& v) { return v.kind == JKind::Bool && v.b; }},
+    {"false",     [](const JVal& v) { return v.kind == JKind::Bool && !v.b; }},
+    {"False",     [](const JVal& v) { return v.kind == JKind::Bool && !v.b; }},
+    {"string",    [](const JVal& v) { return v.kind == JKind::Str || v.kind == JKind::RawJson; }},
+    {"mapping",   is_test_mapping},
+    {"iterable",  [](const JVal& v) {
+        return v.kind == JKind::List || v.kind == JKind::MessagesList ||
+               v.kind == JKind::ToolsList || v.kind == JKind::ToolCallsList ||
+               v.kind == JKind::Dict || v.kind == JKind::Str || v.kind == JKind::RawJson;
+    }},
+    {"sequence",  [](const JVal& v) {
+        return v.kind == JKind::List || v.kind == JKind::MessagesList ||
+               v.kind == JKind::ToolsList || v.kind == JKind::ToolCallsList ||
+               v.kind == JKind::Str || v.kind == JKind::RawJson;
+    }},
+}};
+
+struct JinjaFilterEntry {
+    std::string_view name;
+    JVal (*fn)(const JVal&, const std::vector<JVal>&);
+};
+
+constexpr std::array<JinjaFilterEntry, 7> kJinjaFilters = {{
+    {"tojson", [](const JVal& v, const std::vector<JVal>&) { return JVal::make_str(v.to_json()); }},
+    {"trim",   [](const JVal& v, const std::vector<JVal>&) {
+        std::string t = v.to_str();
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.erase(t.begin());
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
+        return JVal::make_str(std::move(t));
+    }},
+    {"string", [](const JVal& v, const std::vector<JVal>&) { return JVal::make_str(v.to_str()); }},
+    {"lower",  [](const JVal& v, const std::vector<JVal>&) { return JVal::make_str(to_lower_copy(v.to_str())); }},
+    {"upper",  [](const JVal& v, const std::vector<JVal>&) {
+        std::string u = v.to_str();
+        std::transform(u.begin(), u.end(), u.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        return JVal::make_str(std::move(u));
+    }},
+    {"join",   [](const JVal& v, const std::vector<JVal>& args) {
+        const std::string sep = args.empty() ? "" : args[0].to_str();
+        if (v.kind != JKind::List || !v.list) return JVal::make_str(v.to_str());
+        std::string res;
+        for (size_t i = 0; i < v.list->size(); ++i) {
+            if (i > 0) res += sep;
+            res += (*v.list)[i].to_str();
+        }
+        return JVal::make_str(std::move(res));
+    }},
+    {"length", [](const JVal& v, const std::vector<JVal>&) {
+        int64_t len = 0;
+        if (v.kind == JKind::MessagesList && v.msgs) len = static_cast<int64_t>(v.msgs->size());
+        else if (v.kind == JKind::ToolsList && v.tools) len = static_cast<int64_t>(v.tools->size());
+        else if (v.kind == JKind::ToolCallsList && v.tcs) len = static_cast<int64_t>(v.tcs->size());
+        else if (v.kind == JKind::List && v.list) len = static_cast<int64_t>(v.list->size());
+        else if (v.kind == JKind::Dict && v.dict) len = static_cast<int64_t>(v.dict->size());
+        else if (v.kind == JKind::Str || v.kind == JKind::RawJson) len = static_cast<int64_t>(v.s.size());
+        return JVal::make_int(len);
+    }},
+}};
 
 }  // namespace
 
@@ -152,33 +254,16 @@ bool JinjaEval::parse_cmp(std::string_view s, size_t& p, JVal& out) {
         }
     } else if (match_kw(s, p, "is")) {
         const bool neg = match_kw(s, p, "not");
+        bool matched = false;
         bool res = false;
-        if (match_kw(s, p, "defined")) {
-            res = (out.kind != JKind::None);
-        } else if (match_kw(s, p, "undefined")) {
-            res = (out.kind == JKind::None);
-        } else if (match_kw(s, p, "none") || match_kw(s, p, "None")) {
-            res = (out.kind == JKind::None);
-        } else if (match_kw(s, p, "true") || match_kw(s, p, "True")) {
-            res = (out.kind == JKind::Bool && out.b);
-        } else if (match_kw(s, p, "false") || match_kw(s, p, "False")) {
-            res = (out.kind == JKind::Bool && !out.b);
-        } else if (match_kw(s, p, "string")) {
-            res = (out.kind == JKind::Str || out.kind == JKind::RawJson);
-        } else if (match_kw(s, p, "mapping")) {
-            if (out.kind == JKind::Dict || out.kind == JKind::MsgObj ||
-                out.kind == JKind::ToolObj || out.kind == JKind::ToolCallObj) {
-                res = true;
-            } else if (out.kind == JKind::RawJson) {
-                size_t k = 0;
-                while (k < out.s.size() && std::isspace(static_cast<unsigned char>(out.s[k]))) ++k;
-                res = (k < out.s.size() && out.s[k] == '{');
+        for (const auto& entry : kJinjaIsTests) {
+            if (match_kw(s, p, entry.name)) {
+                res = entry.fn(out);
+                matched = true;
+                break;
             }
-        } else if (match_kw(s, p, "iterable") || match_kw(s, p, "sequence")) {
-            res = (out.kind == JKind::List || out.kind == JKind::MessagesList ||
-                   out.kind == JKind::ToolsList || out.kind == JKind::ToolCallsList ||
-                   out.kind == JKind::Dict || out.kind == JKind::Str || out.kind == JKind::RawJson);
-        } else {
+        }
+        if (!matched) {
             if (err) *err = "unsupported 'is' test in Jinja";
             return false;
         }
@@ -190,7 +275,16 @@ bool JinjaEval::parse_cmp(std::string_view s, size_t& p, JVal& out) {
             JVal rhs;
             if (!parse_add(s, p, rhs)) return false;
             bool found = false;
-            if (rhs.kind == JKind::MsgObj || rhs.kind == JKind::ToolObj || rhs.kind == JKind::ToolCallObj) {
+            if (rhs.kind == JKind::List && rhs.list) {
+                for (const auto& elem : *rhs.list) {
+                    if (jval_equals(out, elem)) {
+                        found = true;
+                        break;
+                    }
+                }
+            } else if (rhs.kind == JKind::Dict || rhs.kind == JKind::RawJson ||
+                       rhs.kind == JKind::MsgObj || rhs.kind == JKind::ToolObj ||
+                       rhs.kind == JKind::ToolCallObj) {
                 found = has_member(rhs, out.to_str());
             } else {
                 found = (rhs.to_str().find(out.to_str()) != std::string::npos);
@@ -250,44 +344,15 @@ bool JinjaEval::parse_filter(std::string_view s, size_t& p, JVal& out) {
             if (p < s.size() && s[p] == '(') {
                 if (!parse_call_args(s, p, f_pos, f_kw)) return false;
             }
-            if (flt == "tojson") {
-                out = JVal::make_str(out.to_json());
-            } else if (flt == "trim") {
-                std::string t = out.to_str();
-                while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.erase(t.begin());
-                while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
-                out = JVal::make_str(std::move(t));
-            } else if (flt == "string") {
-                out = JVal::make_str(out.to_str());
-            } else if (flt == "lower") {
-                out = JVal::make_str(to_lower_copy(out.to_str()));
-            } else if (flt == "upper") {
-                std::string u = out.to_str();
-                std::transform(u.begin(), u.end(), u.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-                out = JVal::make_str(std::move(u));
-            } else if (flt == "join") {
-                const std::string sep = f_pos.empty() ? "" : f_pos[0].to_str();
-                std::string res;
-                if (out.kind == JKind::List && out.list) {
-                    for (size_t i = 0; i < out.list->size(); ++i) {
-                        if (i > 0) res += sep;
-                        res += (*out.list)[i].to_str();
-                    }
-                } else {
-                    res = out.to_str();
+            bool handled = false;
+            for (const auto& entry : kJinjaFilters) {
+                if (entry.name == flt) {
+                    out = entry.fn(out, f_pos);
+                    handled = true;
+                    break;
                 }
-                out = JVal::make_str(std::move(res));
-            } else if (flt == "length") {
-                int64_t len = 0;
-                if (out.kind == JKind::MessagesList && out.msgs) len = static_cast<int64_t>(out.msgs->size());
-                else if (out.kind == JKind::ToolsList && out.tools) len = static_cast<int64_t>(out.tools->size());
-                else if (out.kind == JKind::ToolCallsList && out.tcs) len = static_cast<int64_t>(out.tcs->size());
-                else if (out.kind == JKind::List && out.list) len = static_cast<int64_t>(out.list->size());
-                else if (out.kind == JKind::Dict && out.dict) len = static_cast<int64_t>(out.dict->size());
-                else if (out.kind == JKind::Str || out.kind == JKind::RawJson) len = static_cast<int64_t>(out.s.size());
-                out = JVal::make_int(len);
-            } else {
+            }
+            if (!handled) {
                 if (err) *err = "unsupported Jinja filter: " + std::string(flt);
                 return false;
             }

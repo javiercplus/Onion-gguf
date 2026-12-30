@@ -1691,6 +1691,34 @@ void test_llama3_ling_qwen38_jinja_and_tool_parsers() {
     std::cout << "[PASS] Test 18: Llama 3, Ling/Bailing V3, and Qwen 3.8 Jinja2 + tool parsers verified.\n";
 }
 
+void test_harmony_rawjson_schema_attrs_and_in() {
+    const std::string harmony_schema_tmpl =
+        "{%- for t in tools %}"
+        "type {{ t.function.name }} = ("
+        "{%- if t.function.parameters.properties is defined %}"
+        "{%- for pname, pspec in t.function.parameters.properties.items() %}"
+        "{{ pname }}{{ '?' if (t.function.parameters.required is defined and pname not in t.function.parameters.required) else '' }}: {{ pspec.type }}"
+        "{{ ', ' if not loop.last else '' }}"
+        "{%- endfor %}"
+        "{%- endif %}"
+        ") => any;\n"
+        "{%- endfor %}";
+    std::vector<onion_gguf::ToolFunctionDef> tools = {
+        {"edit_file", "Edit file", R"({"type":"object","required":["path","old_text","new_text"],"properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}})"}
+    };
+    std::vector<onion_gguf::ChatMessage> msgs;
+    msgs.emplace_back("user", "hi");
+    onion_gguf::JinjaRenderOptions opts;
+    std::string out, err;
+    CHECK(onion_gguf::render_jinja_chat_template(harmony_schema_tmpl, msgs, tools, "auto", opts, out, &err));
+    CHECK(out.find("type edit_file = (") != std::string::npos);
+    CHECK(out.find("new_text: string") != std::string::npos);
+    CHECK(out.find("old_text: string") != std::string::npos);
+    CHECK(out.find("path: string") != std::string::npos);
+    CHECK(out.find("() => any") == std::string::npos);
+    std::cout << "[PASS] Test 19: Harmony RawJson schema attribute & 'in' list membership verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1715,6 +1743,7 @@ int main() {
     test_tokenizer_sentencepiece_decode();
     test_qwen_tool_calling_jinja_template();
     test_llama3_ling_qwen38_jinja_and_tool_parsers();
+    test_harmony_rawjson_schema_attrs_and_in();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

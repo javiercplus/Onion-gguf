@@ -2,6 +2,7 @@
 #include "onion_gguf/server/http_json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <ctime>
 #include <string>
@@ -28,7 +29,15 @@ JVal json_to_jval(const JsonValue& jv) {
     if (jv.is_bool()) return JVal::make_bool(jv.as_bool());
     if (jv.is_number()) return JVal::make_int(static_cast<int64_t>(jv.as_number()));
     if (jv.is_string()) return JVal::make_str(jv.as_string());
-    if (jv.is_array() || jv.is_object()) return JVal::make_json(json_stringify(jv));
+    if (jv.is_array()) {
+        std::vector<JVal> items;
+        items.reserve(jv.as_array().size());
+        for (const auto& elem : jv.as_array()) {
+            items.push_back(json_to_jval(elem));
+        }
+        return JVal::make_list(std::move(items));
+    }
+    if (jv.is_object()) return JVal::make_json(json_stringify(jv));
     return JVal::make_none();
 }
 
@@ -76,6 +85,67 @@ JVal slice_vec(const Vec& vec,
     }
     return JVal::make_list(std::move(out));
 }
+
+struct JinjaStrMethodEntry {
+    std::string_view name;
+    JVal (*fn)(const std::string&, const std::vector<JVal>&);
+};
+
+JVal str_method_split(const std::string& s, const std::vector<JVal>& pos_args) {
+    const std::string sep = pos_args.empty() ? "" : pos_args[0].to_str();
+    std::vector<JVal> parts;
+    if (sep.empty()) {
+        size_t p = 0;
+        while (p < s.size()) {
+            while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+            if (p >= s.size()) break;
+            size_t q = p;
+            while (q < s.size() && !std::isspace(static_cast<unsigned char>(s[q]))) ++q;
+            parts.push_back(JVal::make_str(s.substr(p, q - p)));
+            p = q;
+        }
+    } else {
+        size_t p = 0;
+        for (;;) {
+            const size_t hit = s.find(sep, p);
+            if (hit == std::string::npos) {
+                parts.push_back(JVal::make_str(s.substr(p)));
+                break;
+            }
+            parts.push_back(JVal::make_str(s.substr(p, hit - p)));
+            p = hit + sep.size();
+        }
+    }
+    return JVal::make_list(std::move(parts));
+}
+
+constexpr std::array<JinjaStrMethodEntry, 8> kJinjaStrMethods = {{
+    {"startswith", [](const std::string& s, const std::vector<JVal>& a) {
+        return JVal::make_bool(std::string_view(s).starts_with(a.empty() ? "" : a[0].to_str()));
+    }},
+    {"endswith",   [](const std::string& s, const std::vector<JVal>& a) {
+        return JVal::make_bool(std::string_view(s).ends_with(a.empty() ? "" : a[0].to_str()));
+    }},
+    {"strip",      [](const std::string& s, const std::vector<JVal>& a) {
+        return JVal::make_str(strip_chars(s, a.empty() ? "" : a[0].to_str(), true, true));
+    }},
+    {"lstrip",     [](const std::string& s, const std::vector<JVal>& a) {
+        return JVal::make_str(strip_chars(s, a.empty() ? "" : a[0].to_str(), true, false));
+    }},
+    {"rstrip",     [](const std::string& s, const std::vector<JVal>& a) {
+        return JVal::make_str(strip_chars(s, a.empty() ? "" : a[0].to_str(), false, true));
+    }},
+    {"lower",      [](const std::string& s, const std::vector<JVal>&) {
+        return JVal::make_str(to_lower_copy(s));
+    }},
+    {"upper",      [](const std::string& s, const std::vector<JVal>&) {
+        std::string u = s;
+        std::transform(u.begin(), u.end(), u.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        return JVal::make_str(std::move(u));
+    }},
+    {"split",      str_method_split},
+}};
 
 }  // namespace
 
@@ -154,60 +224,11 @@ bool JinjaEval::call_method(const JVal& obj,
                             const std::vector<JVal>& pos_args,
                             JVal& out) {
     if (obj.kind == JKind::Str || obj.kind == JKind::RawJson) {
-        const std::string& s = obj.s;
-        if (method == "startswith") {
-            const std::string pfx = pos_args.empty() ? "" : pos_args[0].to_str();
-            out = JVal::make_bool(std::string_view(s).starts_with(pfx));
-            return true;
-        }
-        if (method == "endswith") {
-            const std::string sfx = pos_args.empty() ? "" : pos_args[0].to_str();
-            out = JVal::make_bool(std::string_view(s).ends_with(sfx));
-            return true;
-        }
-        if (method == "strip" || method == "lstrip" || method == "rstrip") {
-            const std::string chars = pos_args.empty() ? "" : pos_args[0].to_str();
-            out = JVal::make_str(strip_chars(s, chars, method != "rstrip", method != "lstrip"));
-            return true;
-        }
-        if (method == "lower") {
-            out = JVal::make_str(to_lower_copy(s));
-            return true;
-        }
-        if (method == "upper") {
-            std::string u = s;
-            std::transform(u.begin(), u.end(), u.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            out = JVal::make_str(std::move(u));
-            return true;
-        }
-        if (method == "split") {
-            const std::string sep = pos_args.empty() ? "" : pos_args[0].to_str();
-            std::vector<JVal> parts;
-            if (sep.empty()) {
-                size_t p = 0;
-                while (p < s.size()) {
-                    while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
-                    if (p >= s.size()) break;
-                    size_t q = p;
-                    while (q < s.size() && !std::isspace(static_cast<unsigned char>(s[q]))) ++q;
-                    parts.push_back(JVal::make_str(s.substr(p, q - p)));
-                    p = q;
-                }
-            } else {
-                size_t p = 0;
-                for (;;) {
-                    const size_t hit = s.find(sep, p);
-                    if (hit == std::string::npos) {
-                        parts.push_back(JVal::make_str(s.substr(p)));
-                        break;
-                    }
-                    parts.push_back(JVal::make_str(s.substr(p, hit - p)));
-                    p = hit + sep.size();
-                }
+        for (const auto& entry : kJinjaStrMethods) {
+            if (entry.name == method) {
+                out = entry.fn(obj.s, pos_args);
+                return true;
             }
-            out = JVal::make_list(std::move(parts));
-            return true;
         }
     }
     if (method == "items") {
@@ -346,6 +367,22 @@ bool JinjaEval::resolve_attr(const JVal& obj, std::string_view attr, JVal& out) 
         if (attr == "arguments") {
             out = JVal::make_json(obj.tc->arguments.empty() ? std::string("{}") : obj.tc->arguments);
             return true;
+        }
+        out = JVal::make_none();
+        return true;
+    }
+    if (obj.kind == JKind::RawJson) {
+        try {
+            const JsonValue parsed = JsonParser(obj.s).parse();
+            if (parsed.is_object()) {
+                const auto& jobj = parsed.as_object();
+                auto it = jobj.find(std::string(attr));
+                if (it != jobj.end()) {
+                    out = json_to_jval(it->second);
+                    return true;
+                }
+            }
+        } catch (...) {
         }
         out = JVal::make_none();
         return true;
