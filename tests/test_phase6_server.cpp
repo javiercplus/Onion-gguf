@@ -1527,6 +1527,103 @@ void test_tokenizer_sentencepiece_decode() {
     std::cout << "[PASS] Test 16: SentencePiece U+2581 & <0xHH> byte token decoding verified.\n";
 }
 
+void test_qwen_tool_calling_jinja_template() {
+    const std::string qwen_tmpl =
+        "{%- if tools %}\n"
+        "    {{- '<|im_start|>system\\n' }}\n"
+        "    {%- if messages[0]['role'] == 'system' %}\n"
+        "        {{- messages[0]['content'] }}\n"
+        "    {%- else %}\n"
+        "        {{- 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.' }}\n"
+        "    {%- endif %}\n"
+        "    {{- \"\\n\\n# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\" }}\n"
+        "    {%- for tool in tools %}\n"
+        "        {{- \"\\n\" }}\n"
+        "        {{- tool | tojson }}\n"
+        "    {%- endfor %}\n"
+        "    {{- \"\\n</tools>\\n\\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\n</tool_call><|im_end|>\\n\" }}\n"
+        "{%- else %}\n"
+        "    {%- if messages[0]['role'] == 'system' %}\n"
+        "        {{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}\n"
+        "    {%- else %}\n"
+        "        {{- '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n' }}\n"
+        "    {%- endif %}\n"
+        "{%- endif %}\n"
+        "{%- for message in messages %}\n"
+        "    {%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) or (message.role == \"assistant\" and not message.tool_calls) %}\n"
+        "        {{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>' + '\\n' }}\n"
+        "    {%- elif message.role == \"assistant\" %}\n"
+        "        {{- '<|im_start|>' + message.role }}\n"
+        "        {%- if message.content %}\n"
+        "            {{- '\\n' + message.content }}\n"
+        "        {%- endif %}\n"
+        "        {%- for tool_call in message.tool_calls %}\n"
+        "            {%- if tool_call.function is defined %}\n"
+        "                {%- set tool_call = tool_call.function %}\n"
+        "            {%- endif %}\n"
+        "            {{- '\\n<tool_call>\\n{\"name\": \"' }}\n"
+        "            {{- tool_call.name }}\n"
+        "            {{- '\", \"arguments\": ' }}\n"
+        "            {{- tool_call.arguments | tojson }}\n"
+        "            {{- '}\\n</tool_call>' }}\n"
+        "        {%- endfor %}\n"
+        "        {{- '<|im_end|>\\n' }}\n"
+        "    {%- elif message.role == \"tool\" %}\n"
+        "        {%- if (loop.index0 == 0) or (messages[loop.index0 - 1].role != \"tool\") %}\n"
+        "            {{- '<|im_start|>user' }}\n"
+        "        {%- endif %}\n"
+        "        {{- '\\n<tool_response>\\n' }}\n"
+        "        {{- message.content }}\n"
+        "        {{- '\\n</tool_response>' }}\n"
+        "        {%- if loop.last or (messages[loop.index0 + 1].role != \"tool\") %}\n"
+        "            {{- '<|im_end|>\\n' }}\n"
+        "        {%- endif %}\n"
+        "    {%- endif %}\n"
+        "{%- endfor %}\n"
+        "{%- if add_generation_prompt %}\n"
+        "    {{- '<|im_start|>assistant\\n' }}\n"
+        "{%- endif %}";
+
+    std::vector<onion_gguf::ToolFunctionDef> tools = {
+        {"write_file", "Write a file", R"({"type":"object","properties":{"path":{"type":"string"}}})"},
+        {"read_file", "Read a file", R"({"type":"object","properties":{"path":{"type":"string"}}})"},
+    };
+    std::vector<onion_gguf::ChatMessage> msgs;
+    msgs.emplace_back("system", "IDE_SYSTEM_PROMPT");
+    msgs.emplace_back("user", "Edit app.py");
+    onion_gguf::ChatMessage asst("assistant", "");
+    asst.tool_calls.push_back({"call_1", "read_file", R"({"path":"app.py"})"});
+    asst.tool_calls.push_back({"call_2", "write_file", R"({"path":"app.py","content":"x=1"})"});
+    msgs.push_back(std::move(asst));
+    msgs.emplace_back("tool", "file contents");
+    msgs.emplace_back("tool", "written ok");
+
+    onion_gguf::JinjaRenderOptions opts;
+    opts.add_generation_prompt = true;
+    std::string rendered;
+    std::string err;
+    const bool ok = onion_gguf::render_jinja_chat_template(
+        qwen_tmpl, msgs, tools, "auto", opts, rendered, &err);
+    if (!ok) {
+        std::cerr << "Jinja error: " << err << "\n";
+    }
+    CHECK(ok);
+    CHECK(err.empty());
+    // System prompt from messages[0] must be preserved, not replaced by default
+    CHECK(rendered.find("<|im_start|>system\nIDE_SYSTEM_PROMPT\n\n# Tools") != std::string::npos);
+    CHECK(rendered.find("You are Qwen, created by Alibaba Cloud") == std::string::npos);
+    // Assistant tool_calls arguments | tojson must be raw JSON object, not double-quoted string
+    CHECK(rendered.find("{\"name\": \"read_file\", \"arguments\": {\"path\":\"app.py\"}}") != std::string::npos);
+    CHECK(rendered.find("{\"name\": \"write_file\", \"arguments\": {\"path\":\"app.py\",\"content\":\"x=1\"}}") != std::string::npos);
+    // Consecutive tool messages grouped into a single user turn
+    const std::string expected_tools_turn =
+        "<|im_start|>user\n<tool_response>\nfile contents\n</tool_response>"
+        "\n<tool_response>\nwritten ok\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n";
+    CHECK(rendered.find(expected_tools_turn) != std::string::npos);
+    std::cout << "[PASS] Test 17: Qwen tool-calling Jinja2 template (subscript, arithmetic, tojson, tool grouping) verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1549,6 +1646,7 @@ int main() {
     test_three_tier_chat_template_and_all_families();
     test_tokenizer_atomic_special_tokens();
     test_tokenizer_sentencepiece_decode();
+    test_qwen_tool_calling_jinja_template();
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

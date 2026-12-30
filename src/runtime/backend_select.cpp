@@ -101,26 +101,19 @@ ggml_type DoubleBufferedPipeline::resolve_kv_type(const PipelineConfig& config,
     const int64_t kv_dim = infer_kv_dim(idx);
     const bool q8_aligned = (kv_dim % ggml_blck_size(GGML_TYPE_Q8_0)) == 0;
 
-    if (backend && std::string_view(ggml_backend_name(backend)).starts_with("Vulkan")) {
-        const bool has_int_dot = vulkan_device_has_int_dot(config.gpu_device);
-        if (!has_int_dot) {
-            const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
-            if (budget_bytes == 0) {
-                return GGML_TYPE_F16;
-            }
-            const size_t f16_kv = KvCache::estimate_vram_bytes(
-                backend, count_kv_attention_layers(idx), kv_dim, config.ctx_size, GGML_TYPE_F16, KvOffloadMode::Vram);
-            const size_t mandatory = idx.resident_vram_bytes() + 2 * ring_slot_bytes + idx.max_moe_active_vram_bytes();
-            const size_t headroom = std::min<size_t>(256ULL * 1024ULL * 1024ULL, budget_bytes / 8);
-            if (mandatory + f16_kv + headroom <= budget_bytes || !q8_aligned) {
-                return GGML_TYPE_F16;
-            }
-            return GGML_TYPE_Q8_0;
+    if (backend_is_cuda(backend) ||
+        (backend && std::string_view(ggml_backend_name(backend)).starts_with("Vulkan"))) {
+        const size_t budget_bytes = config.vram_budget_mb * 1024ULL * 1024ULL;
+        if (budget_bytes == 0 || !q8_aligned) {
+            return GGML_TYPE_F16;
         }
-        return q8_aligned ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
-    }
-
-    if (backend_is_cuda(backend) && q8_aligned) {
+        const size_t f16_kv = KvCache::estimate_vram_bytes(
+            backend, count_kv_attention_layers(idx), kv_dim, config.ctx_size, GGML_TYPE_F16, KvOffloadMode::Vram);
+        const size_t mandatory = idx.resident_vram_bytes() + 2 * ring_slot_bytes + idx.max_moe_active_vram_bytes();
+        const size_t headroom = std::min<size_t>(256ULL * 1024ULL * 1024ULL, budget_bytes / 8);
+        if (mandatory + f16_kv + headroom <= budget_bytes) {
+            return GGML_TYPE_F16;
+        }
         return GGML_TYPE_Q8_0;
     }
     return GGML_TYPE_F16;

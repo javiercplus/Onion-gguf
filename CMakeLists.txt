@@ -72,6 +72,7 @@ add_library(onion_gguf STATIC
     src/chat/chat_template.cpp
     src/chat/chat_template_format.cpp
     src/chat/chat_template_custom.cpp
+    src/chat/chat_template_jinja_eval.cpp
     src/chat/chat_template_jinja_exec.cpp
     src/gguf/tokenizer.cpp
     src/architectures/attention_gqa.cpp

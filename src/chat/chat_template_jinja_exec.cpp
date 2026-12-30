@@ -11,6 +11,130 @@ namespace onion_gguf {
 
 using namespace detail;
 
+namespace {
+
+bool skip_jinja_block(const std::vector<JTok>& toks,
+                      size_t& idx,
+                      std::string* stop_tag,
+                      std::string* err) {
+    int if_depth = 0;
+    int for_depth = 0;
+    while (idx < toks.size()) {
+        const JTok& tk = toks[idx];
+        if (tk.type != JTok::Stmt) {
+            ++idx;
+            continue;
+        }
+        const std::string_view st = tk.text;
+        if (if_depth == 0 && for_depth == 0 &&
+            (st.starts_with("elif ") || st == "else" || st == "endif" || st == "endfor")) {
+            if (stop_tag) *stop_tag = std::string(st);
+            return true;
+        }
+        if (st.starts_with("if ")) {
+            ++if_depth;
+        } else if (st == "endif") {
+            if (if_depth == 0) {
+                if (err) *err = "unexpected {% endif %}";
+                return false;
+            }
+            --if_depth;
+        } else if (st.starts_with("for ")) {
+            ++for_depth;
+        } else if (st == "endfor") {
+            if (for_depth == 0) {
+                if (err) *err = "unexpected {% endfor %}";
+                return false;
+            }
+            --for_depth;
+        }
+        ++idx;
+    }
+    if (err) *err = (for_depth > 0) ? "unclosed {% for %}" : "unclosed {% if %}";
+    return false;
+}
+
+}  // namespace
+
+namespace detail {
+
+bool tokenize_jinja(std::string_view tmpl, std::vector<JTok>& out, std::string* err) {
+    out.clear();
+    size_t pos = 0;
+    auto trim_prev_lit = [&]() {
+        if (!out.empty() && out.back().type == JTok::Lit) {
+            while (!out.back().text.empty() &&
+                   std::isspace(static_cast<unsigned char>(out.back().text.back()))) {
+                out.back().text.pop_back();
+            }
+        }
+    };
+    bool trim_next = false;
+    while (pos < tmpl.size()) {
+        const size_t p_var = tmpl.find("{{", pos);
+        const size_t p_stmt = tmpl.find("{%", pos);
+        const size_t p_cmt = tmpl.find("{#", pos);
+        const size_t p = std::min({p_var, p_stmt, p_cmt});
+        if (p == std::string_view::npos) {
+            std::string lit(tmpl.substr(pos));
+            if (trim_next) {
+                size_t first = 0;
+                while (first < lit.size() && std::isspace(static_cast<unsigned char>(lit[first]))) ++first;
+                lit.erase(0, first);
+                trim_next = false;
+            }
+            if (!lit.empty()) out.push_back({JTok::Lit, std::move(lit)});
+            break;
+        }
+        if (p > pos) {
+            std::string lit(tmpl.substr(pos, p - pos));
+            if (trim_next) {
+                size_t first = 0;
+                while (first < lit.size() && std::isspace(static_cast<unsigned char>(lit[first]))) ++first;
+                lit.erase(0, first);
+                trim_next = false;
+            }
+            if (!lit.empty()) out.push_back({JTok::Lit, std::move(lit)});
+        } else {
+            trim_next = false;
+        }
+
+        if (p == p_cmt) {
+            const size_t end = tmpl.find("#}", p + 2);
+            if (end == std::string_view::npos) {
+                if (err) *err = "unclosed Jinja comment {#";
+                return false;
+            }
+            pos = end + 2;
+            continue;
+        }
+
+        const bool is_var = (p == p_var);
+        const std::string_view close_tag = is_var ? "}}" : "%}";
+        const size_t end = tmpl.find(close_tag, p + 2);
+        if (end == std::string_view::npos) {
+            if (err) *err = is_var ? "unclosed Jinja {{ ... }}" : "unclosed Jinja {% ... %}";
+            return false;
+        }
+        std::string_view inner = tmpl.substr(p + 2, end - (p + 2));
+        if (!inner.empty() && inner.front() == '-') {
+            trim_prev_lit();
+            inner.remove_prefix(1);
+        }
+        if (!inner.empty() && inner.back() == '-') {
+            trim_next = true;
+            inner.remove_suffix(1);
+        }
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.front()))) inner.remove_prefix(1);
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.back()))) inner.remove_suffix(1);
+        out.push_back({is_var ? JTok::Var : JTok::Stmt, std::string(inner)});
+        pos = end + 2;
+    }
+    return true;
+}
+
+}  // namespace detail
+
 bool exec_jinja_block(const std::vector<JTok>& toks,
                       size_t& idx,
                       JinjaEval& ev,
@@ -46,8 +170,7 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                 if (matched) {
                     if (!exec_jinja_block(toks, idx, ev, out, true, &branch_tag, err)) return false;
                 } else {
-                    std::string dummy;
-                    if (!exec_jinja_block(toks, idx, ev, dummy, true, &branch_tag, err)) return false;
+                    if (!skip_jinja_block(toks, idx, &branch_tag, err)) return false;
                 }
                 while (branch_tag != "endif") {
                     if (idx >= toks.size()) {
@@ -66,16 +189,14 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                         if (take) {
                             if (!exec_jinja_block(toks, idx, ev, out, true, &branch_tag, err)) return false;
                         } else {
-                            std::string dummy;
-                            if (!exec_jinja_block(toks, idx, ev, dummy, true, &branch_tag, err)) return false;
+                            if (!skip_jinja_block(toks, idx, &branch_tag, err)) return false;
                         }
                     } else if (branch_tag == "else") {
                         if (!matched) {
                             matched = true;
                             if (!exec_jinja_block(toks, idx, ev, out, true, &branch_tag, err)) return false;
                         } else {
-                            std::string dummy;
-                            if (!exec_jinja_block(toks, idx, ev, dummy, true, &branch_tag, err)) return false;
+                            if (!skip_jinja_block(toks, idx, &branch_tag, err)) return false;
                         }
                     } else {
                         if (err) *err = "unexpected tag in {% if %}: " + branch_tag;
@@ -95,10 +216,9 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                 if (!ev.eval_expr(st.substr(in_pos + 4), iter)) return false;
                 ++idx;
                 const size_t body_start = idx;
-                std::string dummy;
                 std::string end_tag;
-                if (!exec_jinja_block(toks, idx, ev, dummy, true, &end_tag, err) || end_tag != "endfor") {
-                    if (err) *err = "unclosed {% for %}";
+                if (!skip_jinja_block(toks, idx, &end_tag, err) || end_tag != "endfor") {
+                    if (err && err->empty()) *err = "unclosed {% for %}";
                     return false;
                 }
                 const size_t after_endfor = idx + 1;
@@ -107,6 +227,10 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                     auto prev_var = ev.vars.find(var_name);
                     bool had_prev = (prev_var != ev.vars.end());
                     JVal saved = had_prev ? prev_var->second : JVal::make_none();
+                    auto prev_loop = ev.vars.find("loop");
+                    bool had_loop = (prev_loop != ev.vars.end());
+                    JVal saved_loop = had_loop ? prev_loop->second : JVal::make_none();
+
                     ev.vars[var_name] = item;
                     JVal lv;
                     lv.kind = JKind::LoopObj;
@@ -118,6 +242,8 @@ bool exec_jinja_block(const std::vector<JTok>& toks,
                     bool ok = exec_jinja_block(toks, loop_idx, ev, out, true, &tag, err);
                     if (had_prev) ev.vars[var_name] = saved;
                     else ev.vars.erase(var_name);
+                    if (had_loop) ev.vars["loop"] = saved_loop;
+                    else ev.vars.erase("loop");
                     return ok;
                 };
 
