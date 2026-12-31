@@ -25,7 +25,7 @@ ExpertTierCache::RebalanceResult ExpertTierCache::rebalance_hot_experts(
     const GgufIndex& index,
     IoUringReader& reader,
     const std::vector<std::vector<uint64_t>>& hit_counts,
-    const uint8_t* mmap_base,
+    std::span<const uint8_t* const> mmap_shards,
     bool pin_ram_cuda,
     size_t max_swaps,
     uint64_t min_hit_margin) {
@@ -148,7 +148,7 @@ ExpertTierCache::RebalanceResult ExpertTierCache::rebalance_hot_experts(
         const uint64_t aligned_off = align_down(raw_off, kDirectIoBlockSize);
         const size_t head_pad = static_cast<size_t>(raw_off - aligned_off);
         const size_t aligned_sz = align_up_size(head_pad + raw_sz, kDirectIoBlockSize);
-        const ReadRequest req{aligned_off, staging.data(), aligned_sz};
+        const ReadRequest req{aligned_off, staging.data(), aligned_sz, packed.shard_idx};
         reader.read_batch(std::span<const ReadRequest>(&req, 1));
         return staging.data() + head_pad;
     };
@@ -204,6 +204,11 @@ ExpertTierCache::RebalanceResult ExpertTierCache::rebalance_hot_experts(
 
         if (hot_in_ram) {
             ram_map_.erase(ram_it);
+            const uint8_t* mmap_base = mmap_shards.empty() ? nullptr : mmap_shards[0];
+            auto shard_ptr = [&](uint32_t s) -> const uint8_t* {
+                if (s < mmap_shards.size()) return mmap_shards[s];
+                return mmap_base;
+            };
             if (ram_mapped_ && mmap_base != nullptr) {
                 const auto& cold_moe = layers[static_cast<size_t>(sp.cold.layer_idx)].moe;
                 const size_t cold_n_exp = static_cast<size_t>(cold_moe.n_experts);
@@ -211,9 +216,9 @@ ExpertTierCache::RebalanceResult ExpertTierCache::rebalance_hot_experts(
                 const size_t cu_sz = cold_moe.up_exps.raw_size   / cold_n_exp;
                 const size_t cd_sz = cold_moe.down_exps.raw_size / cold_n_exp;
                 RamExpert cold_ram;
-                cold_ram.gate = mmap_base + cold_moe.gate_exps.raw_file_offset + static_cast<uint64_t>(sp.cold.expert_id) * cg_sz;
-                cold_ram.up   = mmap_base + cold_moe.up_exps.raw_file_offset   + static_cast<uint64_t>(sp.cold.expert_id) * cu_sz;
-                cold_ram.down = mmap_base + cold_moe.down_exps.raw_file_offset + static_cast<uint64_t>(sp.cold.expert_id) * cd_sz;
+                cold_ram.gate = shard_ptr(cold_moe.gate_exps.shard_idx) + cold_moe.gate_exps.raw_file_offset + static_cast<uint64_t>(sp.cold.expert_id) * cg_sz;
+                cold_ram.up   = shard_ptr(cold_moe.up_exps.shard_idx)   + cold_moe.up_exps.raw_file_offset   + static_cast<uint64_t>(sp.cold.expert_id) * cu_sz;
+                cold_ram.down = shard_ptr(cold_moe.down_exps.shard_idx) + cold_moe.down_exps.raw_file_offset + static_cast<uint64_t>(sp.cold.expert_id) * cd_sz;
                 ram_map_.emplace(cold_key, cold_ram);
             } else {
                 ram_map_.emplace(cold_key, hot_ram);

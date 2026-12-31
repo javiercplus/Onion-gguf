@@ -74,7 +74,7 @@ bool DoubleBufferedPipeline::promote_hot_experts() {
                                     expert_cap_bytes_,
                                     is_cuda_ && allow_pinned_dma_,
                                     priority_order,
-                                    mmap_file_.data());
+                                    mmap_shard_ptrs());
 
     expert_vram_count_ = expert_cache_.vram_expert_count();
     expert_ram_count_  = expert_cache_.ram_expert_count();
@@ -110,7 +110,7 @@ size_t DoubleBufferedPipeline::rebalance_hot_experts(size_t max_swaps, uint64_t 
         index_,
         reader_,
         snapshot,
-        mmap_file_.data(),
+        mmap_shard_ptrs(),
         is_cuda_ && allow_pinned_dma_,
         max_swaps,
         min_hit_margin);

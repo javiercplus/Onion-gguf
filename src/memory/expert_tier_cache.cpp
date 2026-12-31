@@ -35,7 +35,12 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                                  size_t total_cap_bytes,
                                  bool pin_ram_cuda,
                                  const std::vector<std::pair<int, int>>& priority_order,
-                                 const uint8_t* mmap_base) {
+                                 std::span<const uint8_t* const> mmap_shards) {
+    const uint8_t* mmap_base = mmap_shards.empty() ? nullptr : mmap_shards[0];
+    auto shard_ptr = [&](uint32_t s) -> const uint8_t* {
+        if (s < mmap_shards.size()) return mmap_shards[s];
+        return mmap_base;
+    };
     const auto& layers = index.layers();
     for (const auto& layer : layers) {
         if (layer.is_nextn) {
@@ -151,7 +156,7 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
         const uint64_t aligned_off = align_down(raw_off, kDirectIoBlockSize);
         const size_t head_pad = static_cast<size_t>(raw_off - aligned_off);
         const size_t aligned_sz = align_up_size(head_pad + raw_sz, kDirectIoBlockSize);
-        const ReadRequest req{aligned_off, staging.data(), aligned_sz};
+        const ReadRequest req{aligned_off, staging.data(), aligned_sz, packed.shard_idx};
         reader.read_batch(std::span<const ReadRequest>(&req, 1));
         return staging.data() + head_pad;
     };
@@ -187,8 +192,8 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                 if (ggml_backend_buffer_init_tensor(vram_buffer_.get(), t) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("ExpertTierCache: init_tensor failed");
                 }
-                const uint8_t* payload = (mmap_base != nullptr)
-                                             ? (mmap_base + packed.raw_file_offset + static_cast<uint64_t>(eid) * raw_sz)
+                const uint8_t* payload = (shard_ptr(packed.shard_idx) != nullptr)
+                                             ? (shard_ptr(packed.shard_idx) + packed.raw_file_offset + static_cast<uint64_t>(eid) * raw_sz)
                                              : read_slice(packed, eid);
                 ggml_backend_tensor_set(t, payload, 0, raw_sz);
                 cursor = align_up_size(cursor + alloc_sz, align);
@@ -224,9 +229,9 @@ ExpertTierCache::ExpertTierCache(ggml_backend_t backend,
                 const size_t down_sz = moe.down_exps.raw_size / n_exp;
 
                 RamExpert re;
-                re.gate = mmap_base + moe.gate_exps.raw_file_offset + static_cast<uint64_t>(ref.expert_id) * gate_sz;
-                re.up   = mmap_base + moe.up_exps.raw_file_offset   + static_cast<uint64_t>(ref.expert_id) * up_sz;
-                re.down = mmap_base + moe.down_exps.raw_file_offset + static_cast<uint64_t>(ref.expert_id) * down_sz;
+                re.gate = shard_ptr(moe.gate_exps.shard_idx) + moe.gate_exps.raw_file_offset + static_cast<uint64_t>(ref.expert_id) * gate_sz;
+                re.up   = shard_ptr(moe.up_exps.shard_idx)   + moe.up_exps.raw_file_offset   + static_cast<uint64_t>(ref.expert_id) * up_sz;
+                re.down = shard_ptr(moe.down_exps.shard_idx) + moe.down_exps.raw_file_offset + static_cast<uint64_t>(ref.expert_id) * down_sz;
                 ram_map_.emplace(make_key(ref.layer_idx, ref.expert_id), re);
             }
             ram_count_  = ram_plan.size();

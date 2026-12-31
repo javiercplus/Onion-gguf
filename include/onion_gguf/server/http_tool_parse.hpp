@@ -351,5 +351,26 @@ inline size_t find_balanced_json_end(std::string_view s) noexcept {
     return std::string_view::npos;
 }
 
+inline std::string format_timings_json(size_t prompt_n,
+                                       double prompt_ms,
+                                       int predicted_n,
+                                       double predicted_ms,
+                                       size_t cache_n) {
+    const double prompt_tps = (prompt_n > 0 && prompt_ms > 0.0)
+                                  ? (static_cast<double>(prompt_n) * 1000.0 / prompt_ms)
+                                  : 0.0;
+    const double pred_tps = (predicted_n > 0 && predicted_ms > 0.0)
+                                ? (static_cast<double>(predicted_n) * 1000.0 / predicted_ms)
+                                : 0.0;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"prompt_n\":%zu,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+                  "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
+                  "\"cache_n\":%zu}",
+                  prompt_n, prompt_ms, prompt_tps,
+                  predicted_n, predicted_ms, pred_tps, cache_n);
+    return std::string(buf);
+}
+
 }  // namespace detail
 }  // namespace onion_gguf

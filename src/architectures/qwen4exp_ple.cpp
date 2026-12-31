@@ -81,7 +81,7 @@ void DoubleBufferedPipeline::fetch_ple_embedding(int32_t token_id,
             }
             dst_offsets[static_cast<size_t>(h_i)] = host_cursor;
             head_pads[static_cast<size_t>(h_i)]   = h_pad;
-            reqs.push_back(ReadRequest{aligned_off, base + host_cursor, aligned_sz});
+            reqs.push_back(ReadRequest{aligned_off, base + host_cursor, aligned_sz, ple_loc->shard_idx});
             host_cursor += aligned_sz;
         }
     }

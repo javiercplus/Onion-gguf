@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -53,7 +54,7 @@ public:
                     size_t total_cap_bytes,
                     bool pin_ram_cuda,
                     const std::vector<std::pair<int, int>>& priority_order = {},
-                    const uint8_t* mmap_base = nullptr);
+                    std::span<const uint8_t* const> mmap_shards = {});
     ~ExpertTierCache() = default;
 
     static void save_frequency_map(const std::string& path,
@@ -89,7 +90,7 @@ public:
         const GgufIndex& index,
         IoUringReader& reader,
         const std::vector<std::vector<uint64_t>>& hit_counts,
-        const uint8_t* mmap_base,
+        std::span<const uint8_t* const> mmap_shards,
         bool pin_ram_cuda,
         size_t max_swaps = 32,
         uint64_t min_hit_margin = 2);

@@ -39,7 +39,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     , index_(GgufIndex::load(config.model_path,
                              std::max<size_t>(ggml_backend_get_alignment(compute_backend_.get()), kMinVramTensorAlignment)))
     , mmap_file_(config.use_mmap ? MappedFile::open_readonly(config.model_path) : MappedFile())
-    , reader_(config.model_path, 64)
+    , reader_(index_.shard_paths(), 64)
     , host_pool_(2, std::max<size_t>({index_.max_layer_io_bytes(), kDirectIoBlockSize,
                                     config.nvme_ring_mb > 0
                                         ? (config.nvme_ring_mb * 1024ULL * 1024ULL / 2ULL)
@@ -70,6 +70,13 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
     , graph_allocr_(ggml_gallocr_new(ggml_backend_get_default_buffer_type(compute_backend_.get()))) {
     if (!graph_allocr_) {
         throw std::runtime_error("DoubleBufferedPipeline: ggml_gallocr_new failed");
+    }
+    if (config.use_mmap && index_.shard_count() > 1) {
+        const auto& sp = index_.shard_paths();
+        extra_mmaps_.reserve(sp.size() - 1);
+        for (size_t s = 1; s < sp.size(); ++s) {
+            extra_mmaps_.push_back(MappedFile::open_readonly(sp[s]));
+        }
     }
 
     flash_attn_active_ =
@@ -179,7 +186,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
             : ram_after_kv;
     vram_cache_ = VramLayerCache(compute_backend_.get(), index_, reader_,
                                  weights_pin_budget, weights_ram_budget, is_cuda_ && config.pinned_dma,
-                                 mmap_file_.data());
+                                 mmap_shard_ptrs());
 
     // 3-tier MoE expert preloading (--experts-preload + --experts-preload-cap)
     const size_t vram_after_weights =
@@ -253,7 +260,7 @@ DoubleBufferedPipeline::DoubleBufferedPipeline(const PipelineConfig& config)
                                     exp_cap_bytes,
                                     is_cuda_ && config.pinned_dma,
                                     initial_priority,
-                                    mmap_file_.data());
+                                    mmap_shard_ptrs());
 
     expert_total_count_ = expert_cache_.total_expert_count();
     expert_vram_count_  = expert_cache_.vram_expert_count();

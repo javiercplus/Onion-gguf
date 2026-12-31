@@ -393,13 +393,18 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
             if (stream_parser.has_tool_calls()) {
                 finish_reason = "tool_calls";
             }
+            const double pred_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - decode_t0).count();
+            const std::string timings_json = format_timings_json(
+                eval_tokens, ttft_ms, completion_tokens, pred_ms, cached_prefix);
             const int prompt_tokens = static_cast<int>(prompt_ids.size());
             const int total_tokens = prompt_tokens + completion_tokens;
             const std::string usage_json =
                 "{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
                 ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
                 ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-                ",\"total_tokens\":" + std::to_string(total_tokens) + "}";
+                ",\"total_tokens\":" + std::to_string(total_tokens) +
+                "},\"timings\":" + timings_json;
             if (client_alive && emit_sse_chunk("{}", finish_reason.c_str(), &usage_json)) {
                 send_all(fd, "data: [DONE]\n\n");
             }
@@ -433,6 +438,10 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
     }
     message_json += "}";
 
+    const double pred_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - decode_t0).count();
+    const std::string timings_json = format_timings_json(
+        eval_tokens, ttft_ms, completion_tokens, pred_ms, cached_prefix);
     const int prompt_tokens = static_cast<int>(prompt_ids.size());
     const int total_tokens = prompt_tokens + completion_tokens;
     const std::string json =
@@ -444,7 +453,8 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-        ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";
+        ",\"total_tokens\":" + std::to_string(total_tokens) +
+        "},\"timings\":" + timings_json + "}";
     send_json_response(fd, 200, "OK", json);
 
 }

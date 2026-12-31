@@ -196,8 +196,18 @@ bool HttpServer::parse_chat_request(const JsonValue& root,
         }
     }
 
+    out.enable_thinking = true;
+    if (auto re_it = obj.find("reasoning_effort"); re_it != obj.end() && re_it->second.is_string()) {
+        std::string re = re_it->second.as_string();
+        for (char& ch : re) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (re == "none" || re == "off") {
+            out.enable_thinking = false;
+        }
+    }
+
     JinjaRenderOptions jinja_opts;
     jinja_opts.add_generation_prompt = true;
+    jinja_opts.enable_thinking = out.enable_thinking;
     std::string fallback_warn;
     out.formatted_prompt = resolve_and_format_chat_messages(
         cfg_.chat_template,
@@ -367,6 +377,7 @@ size_t HttpServer::compute_static_prefix_len(const ChatCompletionRequest& req) c
 
     JinjaRenderOptions static_opts;
     static_opts.add_generation_prompt = false;
+    static_opts.enable_thinking = req.enable_thinking;
     const std::string static_str = resolve_and_format_chat_messages(
         cfg_.chat_template,
         cfg_.custom_chat_template,

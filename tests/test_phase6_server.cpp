@@ -1719,6 +1719,46 @@ void test_harmony_rawjson_schema_attrs_and_in() {
     std::cout << "[PASS] Test 19: Harmony RawJson schema attribute & 'in' list membership verified.\n";
 }
 
+void test_reasoning_effort_none_and_timings(const std::string& model_path) {
+    auto tok = onion_gguf::GgufTokenizer::load_from_gguf(model_path);
+    onion_gguf::PipelineConfig pcfg;
+    pcfg.model_path = model_path;
+    pcfg.ctx_size = 256;
+    pcfg.use_gpu = false;
+    pcfg.use_mmap = false;
+    onion_gguf::DoubleBufferedPipeline pipe(pcfg);
+
+    onion_gguf::ServerConfig scfg;
+    scfg.port = 0;
+    scfg.kv_cache_dir = "none";
+    scfg.chat_template = onion_gguf::ChatTemplateFamily::ChatML;
+    onion_gguf::HttpServer srv(scfg, pipe, tok);
+    srv.start();
+    const uint16_t port = srv.bound_port();
+
+    auto post_json = [&](const std::string& path, const std::string& body) {
+        const std::string raw = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        return http_exchange(port, raw);
+    };
+
+    const std::string req_chat =
+        R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"none","max_tokens":4,"stream":false})";
+    const std::string resp_chat = post_json("/v1/chat/completions", req_chat);
+    CHECK(resp_chat.find("\"timings\":{") != std::string::npos);
+    CHECK(resp_chat.find("\"prompt_n\":") != std::string::npos);
+    CHECK(resp_chat.find("\"predicted_per_second\":") != std::string::npos);
+    CHECK(resp_chat.find("\"cache_n\":") != std::string::npos);
+
+    const std::string req_cmpl = R"({"prompt":"Hi","max_tokens":4,"stream":false})";
+    const std::string resp_cmpl = post_json("/v1/completions", req_cmpl);
+    CHECK(resp_cmpl.find("\"timings\":{") != std::string::npos);
+    CHECK(resp_cmpl.find("\"usage\":{") != std::string::npos);
+
+    srv.stop();
+    std::cout << "[PASS] Test 20: reasoning_effort='none' & timings JSON object verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1744,6 +1784,7 @@ int main() {
     test_qwen_tool_calling_jinja_template();
     test_llama3_ling_qwen38_jinja_and_tool_parsers();
     test_harmony_rawjson_schema_attrs_and_in();
+    test_reasoning_effort_none_and_timings(tmp_path);
     test_server_leak_audit(tmp_path);
 
     std::cout << "ALL PHASE 6 SERVER TESTS PASSED.\n";

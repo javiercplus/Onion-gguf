@@ -1,4 +1,5 @@
 #include "onion_gguf/memory/vram_layer_cache.hpp"
+#include "onion_gguf/cli/cli_progress.hpp"
 #include "onion_gguf/memory/memory_pool.hpp"
 #include "onion_gguf/core/raii.hpp"
 
@@ -14,7 +15,12 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
                                size_t available_vram_bytes,
                                size_t available_ram_bytes,
                                bool pin_ram,
-                               const uint8_t* mmap_base) {
+                               std::span<const uint8_t* const> mmap_shards) {
+    const uint8_t* mmap_base = mmap_shards.empty() ? nullptr : mmap_shards[0];
+    auto shard_ptr = [&](uint32_t s) -> const uint8_t* {
+        if (s < mmap_shards.size()) return mmap_shards[s];
+        return mmap_base;
+    };
     const auto& layers = index.layers();
     layer_tensors_.resize(layers.size());
     ram_layer_ptrs_.resize(layers.size());
@@ -110,7 +116,7 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
                         throw std::runtime_error("VramLayerCache: init_tensor failed for " + tloc.name);
                     }
 
-                    const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
+                    const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size, tloc.shard_idx};
                     reader.read_batch(std::span<const ReadRequest>(&req, 1));
                     ggml_backend_tensor_set(tensor, staging.data() + tloc.head_pad, 0, tloc.raw_size);
 
@@ -130,7 +136,7 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
                 auto& ptrs = ram_layer_ptrs_[l];
                 ptrs.reserve(layer.tensors.size());
                 for (const auto& tloc : layer.tensors) {
-                    ptrs.push_back(mmap_base + tloc.raw_file_offset);
+                    ptrs.push_back(shard_ptr(tloc.shard_idx) + tloc.raw_file_offset);
                 }
             }
         } else {
@@ -138,19 +144,22 @@ VramLayerCache::VramLayerCache(ggml_backend_t backend,
             ram_buffer_ = AlignedHostBuffer(ram_bytes_, pin_ram);
             uint8_t* ram_base = ram_buffer_.data();
             size_t ram_cursor = 0;
+            CliProgressBar pbar("Pinned RAM Layers", used_ram, false);
 
             for (size_t l = pinned_count_; l < pinned_count_ + ram_count_; ++l) {
                 const auto& layer = layers[l];
                 auto& ptrs = ram_layer_ptrs_[l];
                 ptrs.reserve(layer.tensors.size());
                 for (const auto& tloc : layer.tensors) {
-                    const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size};
+                    const ReadRequest req{tloc.aligned_offset, staging.data(), tloc.aligned_size, tloc.shard_idx};
                     reader.read_batch(std::span<const ReadRequest>(&req, 1));
                     std::memcpy(ram_base + ram_cursor, staging.data() + tloc.head_pad, tloc.raw_size);
                     ptrs.push_back(ram_base + ram_cursor);
                     ram_cursor += align_up_size(tloc.raw_size, 64);
+                    pbar.update(ram_cursor);
                 }
             }
+            pbar.finish();
         }
     }
 }

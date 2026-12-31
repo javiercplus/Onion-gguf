@@ -1,4 +1,5 @@
 #include "onion_gguf/cli/cli_options.hpp"
+#include "onion_gguf/cli/cli_progress.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -127,6 +128,7 @@ int run_generate(DoubleBufferedPipeline& pipeline,
                 std::cout << "\n";
             } else {
             const auto bench_pf0 = std::chrono::steady_clock::now();
+            CliPrefillSpinner prefill_spinner("Prefill", opts.quiet || cfg.verbose);
             const bool use_batch_prefill =
                 pipeline.hybrid_prefill_threshold() > 0 &&
                 prompt_ids.size() >= pipeline.hybrid_prefill_threshold() &&
@@ -187,6 +189,7 @@ int run_generate(DoubleBufferedPipeline& pipeline,
                 pipeline.promote_hot_experts();
             }
             const auto bench_pf1 = std::chrono::steady_clock::now();
+            prefill_spinner.stop();
             bench_pp_ms = std::chrono::duration<double, std::milli>(bench_pf1 - bench_pf0).count();
             bench_pp_tokens = prompt_ids.size();
             next_tok = sampler.sample(logits);

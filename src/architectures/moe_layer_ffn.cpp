@@ -71,7 +71,7 @@ void DoubleBufferedPipeline::moe_ffn_forward(const std::string& prefix,
             const int64_t top_k = static_cast<int64_t>(sel.expert_ids.size());
             auto make_3d_mmap = [&](const TensorLocation& loc) {
                 ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
-                t->data = const_cast<uint8_t*>(mmap_file_.data() + loc.raw_file_offset);
+                t->data = const_cast<uint8_t*>(mmap_data_for_shard(loc.shard_idx) + loc.raw_file_offset);
                 return t;
             };
             ggml_tensor* w_gate_3d = make_3d_mmap(plan.moe.gate_exps);
@@ -237,7 +237,7 @@ void DoubleBufferedPipeline::moe_ffn_forward(const std::string& prefix,
             }
             auto make_3d_mmap = [&](const TensorLocation& loc) {
                 ggml_tensor* t = ggml_new_tensor(ctx.get(), loc.type, loc.n_dims, loc.ne.data());
-                t->data = const_cast<uint8_t*>(mmap_file_.data() + loc.raw_file_offset);
+                t->data = const_cast<uint8_t*>(mmap_data_for_shard(loc.shard_idx) + loc.raw_file_offset);
                 return t;
             };
             ggml_tensor* w_gate_3d = make_3d_mmap(plan.moe.gate_exps);

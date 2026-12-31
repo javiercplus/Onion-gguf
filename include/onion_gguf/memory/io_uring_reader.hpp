@@ -17,11 +17,13 @@ struct ReadRequest {
     uint64_t aligned_offset = 0;  // Must be multiple of 4096
     void*    aligned_dst    = nullptr;  // Must be 4096-byte aligned
     size_t   aligned_len    = 0;  // Must be multiple of 4096
+    uint32_t shard_idx      = 0;
 };
 
 struct ReadvRequest {
     uint64_t aligned_offset = 0;
     std::vector<iovec> iovs;
+    uint32_t shard_idx      = 0;
 };
 
 struct MadviseRegion {
@@ -37,6 +39,7 @@ struct MadviseRegion {
 class IoUringReader {
 public:
     explicit IoUringReader(const std::string& file_path, unsigned queue_depth = 64);
+    explicit IoUringReader(std::span<const std::string> shard_paths, unsigned queue_depth = 64);
     ~IoUringReader();
 
     IoUringReader(const IoUringReader&) = delete;
@@ -52,12 +55,18 @@ public:
     [[nodiscard]] bool is_direct_io() const noexcept { return o_direct_active_; }
     [[nodiscard]] bool is_io_uring_active() const noexcept { return io_uring_active_; }
     [[nodiscard]] int fd() const noexcept { return fd_.get(); }
+    [[nodiscard]] int fd_for_shard(uint32_t shard_idx) const noexcept {
+        if (shard_idx == 0) return fd_.get();
+        const size_t idx = static_cast<size_t>(shard_idx - 1);
+        return (idx < extra_fds_.size()) ? extra_fds_[idx].get() : fd_.get();
+    }
 
 private:
     friend class IoUringMadviseQueue;
     struct RingImpl;
 
     UniqueFd fd_;
+    std::vector<UniqueFd> extra_fds_;
     uint64_t file_size_ = 0;
     bool o_direct_active_ = false;
     bool io_uring_active_ = false;

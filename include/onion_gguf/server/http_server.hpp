@@ -131,6 +131,7 @@ struct ChatCompletionRequest {
     int max_tokens = 4096;
     bool stream = false;
     bool tools_active = false;
+    bool enable_thinking = true;
     std::vector<std::string> stop_seqs;
 };
 

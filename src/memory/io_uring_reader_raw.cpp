@@ -132,7 +132,8 @@ struct IoUringReader::RingImpl {
         }
     }
 
-    void submit_reads(int fd, std::span<const ReadRequest> reqs) {
+    template <typename Fn>
+    void submit_reads(Fn&& fd_fn, std::span<const ReadRequest> reqs) {
         const unsigned ring_cap = *sq_ring_entries;
         size_t idx = 0;
         while (idx < reqs.size()) {
@@ -144,7 +145,7 @@ struct IoUringReader::RingImpl {
                 io_uring_sqe& sqe = sqes[slot];
                 std::memset(&sqe, 0, sizeof(sqe));
                 sqe.opcode    = IORING_OP_READ;
-                sqe.fd        = fd;
+                sqe.fd        = fd_fn(r.shard_idx);
                 sqe.off       = r.aligned_offset;
                 sqe.addr      = reinterpret_cast<uint64_t>(r.aligned_dst);
                 sqe.len       = static_cast<unsigned>(r.aligned_len);
@@ -159,7 +160,8 @@ struct IoUringReader::RingImpl {
         }
     }
 
-    void submit_readv_batch(int fd, std::span<const ReadvRequest> reqs) {
+    template <typename Fn>
+    void submit_readv_batch(Fn&& fd_fn, std::span<const ReadvRequest> reqs) {
         const unsigned ring_cap = *sq_ring_entries;
         size_t idx = 0;
         while (idx < reqs.size()) {
@@ -171,7 +173,7 @@ struct IoUringReader::RingImpl {
                 io_uring_sqe& sqe = sqes[slot];
                 std::memset(&sqe, 0, sizeof(sqe));
                 sqe.opcode    = IORING_OP_READV;
-                sqe.fd        = fd;
+                sqe.fd        = fd_fn(r.shard_idx);
                 sqe.off       = r.aligned_offset;
                 sqe.addr      = reinterpret_cast<uint64_t>(r.iovs.data());
                 sqe.len       = static_cast<unsigned>(r.iovs.size());
@@ -298,6 +300,21 @@ IoUringReader::IoUringReader(const std::string& file_path, unsigned queue_depth)
     }
 }
 
+IoUringReader::IoUringReader(std::span<const std::string> shard_paths, unsigned queue_depth)
+    : IoUringReader(shard_paths.empty() ? std::string{} : shard_paths[0], queue_depth) {
+    for (size_t i = 1; i < shard_paths.size(); ++i) {
+        const int flags = o_direct_active_ ? (O_RDONLY | O_DIRECT) : O_RDONLY;
+        int sfd = ::open(shard_paths[i].c_str(), flags);
+        if (sfd < 0 && o_direct_active_) {
+            sfd = ::open(shard_paths[i].c_str(), O_RDONLY);
+        }
+        if (sfd < 0) {
+            throw std::system_error(errno, std::generic_category(), "open shard failed: " + shard_paths[i]);
+        }
+        extra_fds_.emplace_back(sfd);
+    }
+}
+
 IoUringReader::~IoUringReader() = default;
 IoUringReader::IoUringReader(IoUringReader&&) noexcept = default;
 IoUringReader& IoUringReader::operator=(IoUringReader&&) noexcept = default;
@@ -315,10 +332,11 @@ void IoUringReader::read_batch(std::span<const ReadRequest> requests) {
         return;
     }
     if (ring_) {
-        ring_->submit_reads(fd_.get(), non_empty);
+        ring_->submit_reads([this](uint32_t s) { return fd_for_shard(s); }, non_empty);
     } else {
         for (const auto& r : non_empty) {
-            pread_exact(fd_.get(), r.aligned_dst, r.aligned_len, r.aligned_offset, file_size_);
+            pread_exact(fd_for_shard(r.shard_idx), r.aligned_dst, r.aligned_len, r.aligned_offset,
+                        r.shard_idx == 0 ? file_size_ : 0);
         }
     }
 }
@@ -350,10 +368,11 @@ void IoUringReader::readv_batch(std::span<const ReadvRequest> requests) {
         return;
     }
     if (ring_) {
-        ring_->submit_readv_batch(fd_.get(), non_empty);
+        ring_->submit_readv_batch([this](uint32_t s) { return fd_for_shard(s); }, non_empty);
     } else {
         for (const auto& req : non_empty) {
-            preadv_exact(fd_.get(), req.iovs, req.aligned_offset, file_size_);
+            preadv_exact(fd_for_shard(req.shard_idx), req.iovs, req.aligned_offset,
+                         req.shard_idx == 0 ? file_size_ : 0);
         }
     }
 }

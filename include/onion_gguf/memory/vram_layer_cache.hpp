@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,7 +30,7 @@ public:
                    size_t available_vram_bytes,
                    size_t available_ram_bytes = 0,
                    bool pin_ram = false,
-                   const uint8_t* mmap_base = nullptr);
+                   std::span<const uint8_t* const> mmap_shards = {});
     ~VramLayerCache() = default;
 
     VramLayerCache(const VramLayerCache&) = delete;

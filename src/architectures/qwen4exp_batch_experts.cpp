@@ -247,6 +247,7 @@ void DoubleBufferedPipeline::qwen4exp_batch_experts(
             TensorLocation slice = plan.moe.slice_for_expert(packed, eid, sname);
             ReadvRequest r;
             r.aligned_offset = slice.aligned_offset;
+            r.shard_idx = slice.shard_idx;
             r.iovs.push_back(iovec{moe_host_base + host_cursor, slice.aligned_size});
             readv_reqs.push_back(std::move(r));
             dma_src_ptrs.push_back(moe_host_base + host_cursor + slice.head_pad);

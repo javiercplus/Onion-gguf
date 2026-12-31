@@ -352,6 +352,11 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, uint64_t req
         std::cerr << "\n" << std::flush;
     };
 
+    const double pred_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - decode_t0).count();
+    const std::string timings_json = format_timings_json(
+        eval_tokens, ttft_ms, completion_tokens, pred_ms, cached_prefix);
+
     if (stream) {
         if (client_alive) {
             const int prompt_tokens = static_cast<int>(prompt_ids.size());
@@ -364,7 +369,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, uint64_t req
                 finish_reason + "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
                 ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
                 ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-                ",\"total_tokens\":" + std::to_string(total_tokens) + "}}\n\ndata: [DONE]\n\n";
+                ",\"total_tokens\":" + std::to_string(total_tokens) +
+                "},\"timings\":" + timings_json + "}\n\ndata: [DONE]\n\n";
             send_all(fd, fin);
         }
         log_turn_done();
@@ -383,7 +389,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, uint64_t req
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_prefix) + "}" +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-        ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";
+        ",\"total_tokens\":" + std::to_string(total_tokens) +
+        "},\"timings\":" + timings_json + "}";
     send_json_response(fd, 200, "OK", json);
 }
 

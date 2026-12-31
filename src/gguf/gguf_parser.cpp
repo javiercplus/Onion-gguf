@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
+#include <filesystem>
 #include <stdexcept>
 #include <string_view>
 
@@ -102,6 +104,7 @@ TensorLocation MoeExpertTable::slice_for_expert(const TensorLocation& packed,
     slice.type            = packed.type;
     slice.ne              = {packed.ne[0], packed.ne[1], 1, 1};
     slice.n_dims          = 2;
+    slice.shard_idx       = packed.shard_idx;
     slice.raw_file_offset = packed.raw_file_offset + static_cast<uint64_t>(expert_id) * slice_bytes;
     slice.raw_size        = slice_bytes;
     slice.aligned_offset  = align_down(slice.raw_file_offset, kDirectIoBlockSize);
@@ -126,6 +129,40 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
     index.file_path_ = path;
     index.data_offset_ = static_cast<uint64_t>(gguf_get_data_offset(ctx.get()));
     index.hparams_.alignment = gguf_get_alignment(ctx.get());
+
+    // Discover multi-shard GGUF files (*-00001-of-0000N.gguf or split.count metadata)
+    {
+        uint32_t split_count = 1;
+        if (const int64_t sc_id = gguf_find_key(ctx.get(), "split.count"); sc_id >= 0) {
+            const auto t = gguf_get_kv_type(ctx.get(), sc_id);
+            if (t == GGUF_TYPE_UINT16) split_count = gguf_get_val_u16(ctx.get(), sc_id);
+            else if (t == GGUF_TYPE_UINT32) split_count = gguf_get_val_u32(ctx.get(), sc_id);
+            else if (t == GGUF_TYPE_INT32) split_count = static_cast<uint32_t>(std::max(1, gguf_get_val_i32(ctx.get(), sc_id)));
+        }
+        const std::string_view psv(path);
+        const size_t of_pos = psv.rfind("-of-");
+        const size_t ext_pos = psv.rfind(".gguf");
+        if (of_pos != std::string_view::npos && ext_pos != std::string_view::npos &&
+            of_pos > 6 && ext_pos > of_pos + 4 && psv[of_pos - 6] == '-') {
+            const uint32_t fn_count = static_cast<uint32_t>(std::stoul(std::string(psv.substr(of_pos + 4, ext_pos - (of_pos + 4)))));
+            if (fn_count > split_count) split_count = fn_count;
+            if (split_count > 1) {
+                const std::string_view prefix = psv.substr(0, of_pos - 6);
+                for (uint32_t s = 1; s <= split_count; ++s) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "-%05u-of-%05u.gguf", s, split_count);
+                    std::string sp = std::string(prefix) + buf;
+                    if (!std::filesystem::exists(sp)) {
+                        throw std::runtime_error("GgufIndex::load: missing GGUF shard: " + sp);
+                    }
+                    index.shard_paths_.push_back(std::move(sp));
+                }
+            }
+        }
+        if (index.shard_paths_.empty()) {
+            index.shard_paths_.push_back(path);
+        }
+    }
 
     if (const int64_t arch_id = gguf_find_key(ctx.get(), "general.architecture");
         arch_id >= 0 && gguf_get_kv_type(ctx.get(), arch_id) == GGUF_TYPE_STRING) {
@@ -311,23 +348,38 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
         }
     }
 
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        TensorLocation loc;
-        loc.name = gguf_get_tensor_name(ctx.get(), i);
-        loc.type = gguf_get_tensor_type(ctx.get(), i);
-
-        const int64_t* ne = gguf_get_tensor_ne(ctx.get(), i);
-        loc.n_dims = 1;
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            loc.ne[static_cast<size_t>(d)] = ne[d];
-            if (ne[d] > 1) {
-                loc.n_dims = d + 1;
+    for (size_t s = 0; s < index.shard_paths_.size(); ++s) {
+        gguf_context_ptr shard_ctx;
+        gguf_context* sctx = ctx.get();
+        uint64_t shard_data_off = index.data_offset_;
+        if (s > 0) {
+            shard_ctx.reset(gguf_init_from_file(index.shard_paths_[s].c_str(), params));
+            if (!shard_ctx) {
+                throw std::runtime_error("GgufIndex::load: failed to open GGUF shard: " + index.shard_paths_[s]);
             }
+            sctx = shard_ctx.get();
+            shard_data_off = static_cast<uint64_t>(gguf_get_data_offset(sctx));
         }
 
-        const uint64_t rel_offset = static_cast<uint64_t>(gguf_get_tensor_offset(ctx.get(), i));
-        loc.raw_file_offset = index.data_offset_ + rel_offset;
-        loc.raw_size        = gguf_get_tensor_size(ctx.get(), i);
+        const int64_t shard_n_tensors = gguf_get_n_tensors(sctx);
+        for (int64_t i = 0; i < shard_n_tensors; ++i) {
+            TensorLocation loc;
+            loc.name = gguf_get_tensor_name(sctx, i);
+            loc.type = gguf_get_tensor_type(sctx, i);
+
+            const int64_t* ne = gguf_get_tensor_ne(sctx, i);
+            loc.n_dims = 1;
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                loc.ne[static_cast<size_t>(d)] = ne[d];
+                if (ne[d] > 1) {
+                    loc.n_dims = d + 1;
+                }
+            }
+
+            const uint64_t rel_offset = static_cast<uint64_t>(gguf_get_tensor_offset(sctx, i));
+            loc.shard_idx       = static_cast<uint32_t>(s);
+            loc.raw_file_offset = shard_data_off + rel_offset;
+            loc.raw_size        = gguf_get_tensor_size(sctx, i);
 
         loc.aligned_offset  = align_down(loc.raw_file_offset, kDirectIoBlockSize);
         loc.head_pad        = static_cast<size_t>(loc.raw_file_offset - loc.aligned_offset);
@@ -401,6 +453,7 @@ GgufIndex GgufIndex::load(const std::string& path, size_t vram_alignment) {
             layer.total_aligned_io_bytes += loc.aligned_size;
             layer.total_vram_bytes += padded_tensor_vram_bytes(loc.type, loc.ne[0], loc.raw_size, vram_alignment);
             layer.tensors.push_back(std::move(loc));
+        }
         }
     }
 

@@ -135,7 +135,7 @@ void DoubleBufferedPipeline::load_resident_tensors() {
                 throw std::runtime_error("DoubleBufferedPipeline: init_tensor failed for " + tloc->name);
             }
 
-            const ReadRequest req{tloc->aligned_offset, staging.data(), tloc->aligned_size};
+            const ReadRequest req{tloc->aligned_offset, staging.data(), tloc->aligned_size, tloc->shard_idx};
             reader_.read_batch(std::span<const ReadRequest>(&req, 1));
             ggml_backend_tensor_set(tensor, staging.data() + tloc->head_pad, 0, tloc->raw_size);
 
@@ -190,6 +190,7 @@ void DoubleBufferedPipeline::io_worker_loop(std::stop_token stoken) {
                     tloc.aligned_offset,
                     dst_base + cursor,
                     tloc.aligned_size,
+                    tloc.shard_idx,
                 });
                 offsets.push_back(cursor);
                 cursor += tloc.aligned_size;

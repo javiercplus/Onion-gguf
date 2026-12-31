@@ -341,6 +341,68 @@ void test_gqa_and_weight_tied() {
               << ") + QKV bias + weight-tied output embeddings verified.\n";
 }
 
+void test_multi_shard_gguf_and_fd_balance() {
+    const std::string s1 = "/tmp/onion_gguf_split-00001-of-00002.gguf";
+    const std::string s2 = "/tmp/onion_gguf_split-00002-of-00002.gguf";
+    TempFileGuard g1{s1};
+    TempFileGuard g2{s2};
+
+    auto make_shard = [](const std::string& path, uint16_t split_no, const char* tensor_name, float val) {
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(gguf_init_empty(), &gguf_free);
+        assert(gctx != nullptr);
+        gguf_set_val_str(gctx.get(), "general.architecture", "llama");
+        gguf_set_val_u32(gctx.get(), "llama.block_count", 1);
+        gguf_set_val_u32(gctx.get(), "llama.embedding_length", 16);
+        gguf_set_val_u32(gctx.get(), "llama.feed_forward_length", 32);
+        gguf_set_val_u32(gctx.get(), "llama.attention.head_count", 2);
+        gguf_set_val_u32(gctx.get(), "llama.attention.head_count_kv", 2);
+        gguf_set_val_u16(gctx.get(), "split.count", 2);
+        gguf_set_val_u16(gctx.get(), "split.no", split_no);
+
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> mctx(
+            ggml_init({ggml_tensor_overhead() * 4 + 4096, nullptr, false}), &ggml_free);
+        ggml_tensor* t = ggml_new_tensor_1d(mctx.get(), GGML_TYPE_F32, 16);
+        ggml_set_name(t, tensor_name);
+        float* ptr = static_cast<float*>(t->data);
+        for (int i = 0; i < 16; ++i) ptr[i] = val;
+        gguf_add_tensor(gctx.get(), t);
+        if (!gguf_write_to_file(gctx.get(), path.c_str(), false)) {
+            throw std::runtime_error("failed to write shard: " + path);
+        }
+    };
+
+    make_shard(s1, 0, "token_embd.weight", 1.5f);
+    make_shard(s2, 1, "blk.0.attn_norm.weight", 2.5f);
+
+    const size_t fds_before = count_open_fds();
+    {
+        const auto idx = onion_gguf::GgufIndex::load(s1, 512);
+        assert(idx.shard_count() == 2);
+        assert(idx.resident_tensors().size() == 1);
+        assert(idx.resident_tensors()[0].shard_idx == 0);
+        assert(idx.layers().size() == 1);
+        assert(idx.layers()[0].tensors.size() == 1);
+        assert(idx.layers()[0].tensors[0].shard_idx == 1);
+
+        onion_gguf::IoUringReader reader(idx.shard_paths(), 16);
+        onion_gguf::AlignedHostBuffer buf(8192, false);
+        const auto& t0 = idx.resident_tensors()[0];
+        const auto& t1 = idx.layers()[0].tensors[0];
+        onion_gguf::ReadRequest r0{t0.aligned_offset, buf.data(), t0.aligned_size, t0.shard_idx};
+        onion_gguf::ReadRequest r1{t1.aligned_offset, buf.data() + 4096, t1.aligned_size, t1.shard_idx};
+        std::vector<onion_gguf::ReadRequest> reqs = {r0, r1};
+        reader.read_batch(reqs);
+
+        const float* p0 = reinterpret_cast<const float*>(buf.data() + t0.head_pad);
+        const float* p1 = reinterpret_cast<const float*>(buf.data() + 4096 + t1.head_pad);
+        assert(std::fabs(p0[0] - 1.5f) < 1e-5f);
+        assert(std::fabs(p1[0] - 2.5f) < 1e-5f);
+    }
+    const size_t fds_after = count_open_fds();
+    assert(fds_after == fds_before);
+    std::cout << "[PASS] Test 6: Multi-shard GGUF discovery, cross-shard I/O, and FD balance verified.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +421,7 @@ int main() {
     test_double_buffered_pipeline(tmp_path);
     test_error_paths_and_raii(tmp_path);
     test_gqa_and_weight_tied();
+    test_multi_shard_gguf_and_fd_balance();
 
     std::cout << "ALL PHASE 1 & PHASE 2 TESTS PASSED.\n";
     return 0;

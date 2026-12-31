@@ -46,6 +46,7 @@ struct CliOptions {
     bool serve_mode = false;
     bool top_p_explicit = false;
     bool no_think = false;
+    bool quiet = false;
     bool clear_cache_flag = false;
     bool clear_cache_only = false;
     bool log_tokens_explicit = false;

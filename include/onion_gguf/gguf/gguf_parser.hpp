@@ -40,7 +40,8 @@ struct TensorLocation {
     std::array<int64_t, GGML_MAX_DIMS> ne{1, 1, 1, 1};
     int n_dims = 1;
 
-    uint64_t raw_file_offset = 0;  // Exact byte offset in .gguf file
+    uint32_t shard_idx = 0;      // GGUF split shard index (0 for single-file or 00001)
+    uint64_t raw_file_offset = 0;  // Exact byte offset in .gguf shard file
     size_t raw_size = 0;           // Exact byte size of tensor payload
 
     // 4096-byte block-aligned parameters for O_DIRECT + io_uring
@@ -269,6 +270,8 @@ public:
     static GgufIndex load(const std::string& path, size_t vram_alignment);
 
     [[nodiscard]] const std::string& file_path() const noexcept { return file_path_; }
+    [[nodiscard]] const std::vector<std::string>& shard_paths() const noexcept { return shard_paths_; }
+    [[nodiscard]] size_t shard_count() const noexcept { return shard_paths_.empty() ? 1 : shard_paths_.size(); }
     [[nodiscard]] const ModelHyperparams& hparams() const noexcept { return hparams_; }
     [[nodiscard]] uint64_t data_offset() const noexcept { return data_offset_; }
     [[nodiscard]] const std::vector<TensorLocation>& resident_tensors() const noexcept {
@@ -294,6 +297,7 @@ public:
 
 private:
     std::string file_path_;
+    std::vector<std::string> shard_paths_;
     ModelHyperparams hparams_;
     uint64_t data_offset_ = 0;
     std::vector<TensorLocation> resident_tensors_;

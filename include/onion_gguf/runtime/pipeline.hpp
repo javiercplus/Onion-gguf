@@ -87,6 +87,7 @@ struct PipelineConfig {
     Tier2ComputePolicy tier2_compute = Tier2ComputePolicy::Auto;
     bool fuse_moe_decode = true;
     bool verbose = false;
+    bool quiet = false;
     int n_threads = 0;                   // 0 = auto-detect physical CPU cores (fallback: hw_concurrency / 2)
     size_t expert_profile_tokens = 128;  // 0 disables live hot-expert calibration
     std::string expert_map_load_path;
@@ -387,6 +388,20 @@ private:
     int n_threads_ = 1;
     GgufIndex index_;
     MappedFile mmap_file_;
+    std::vector<MappedFile> extra_mmaps_;
+
+    [[nodiscard]] const uint8_t* mmap_data_for_shard(uint32_t shard_idx) const noexcept {
+        if (shard_idx == 0) return mmap_file_.data();
+        const size_t idx = static_cast<size_t>(shard_idx - 1);
+        return (idx < extra_mmaps_.size()) ? extra_mmaps_[idx].data() : mmap_file_.data();
+    }
+    [[nodiscard]] std::vector<const uint8_t*> mmap_shard_ptrs() const {
+        std::vector<const uint8_t*> ptrs;
+        ptrs.reserve(1 + extra_mmaps_.size());
+        ptrs.push_back(mmap_file_.data());
+        for (const auto& mf : extra_mmaps_) ptrs.push_back(mf.data());
+        return ptrs;
+    }
     IoUringReader reader_;
     PinnedHostPool host_pool_;
     VramRingBuffer vram_ring_;

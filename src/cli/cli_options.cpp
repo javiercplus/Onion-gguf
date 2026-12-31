@@ -442,6 +442,10 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     bind_flag(table, {"--system"}, [&](std::string_view f) { opts.system_prompt = next_arg(f); });
     bind_flag(table, {"--no-chat"}, [&](std::string_view) { opts.no_chat_flag = true; });
     bind_flag(table, {"--no-think"}, [&](std::string_view) { opts.no_think = true; });
+    bind_flag(table, {"-q", "--quiet"}, [&](std::string_view) {
+        opts.quiet = true;
+        opts.cfg.quiet = true;
+    });
     bind_flag(table, {"--chat-template"}, [&](std::string_view f) {
         const std::string val = next_arg(f);
         std::error_code ec;
