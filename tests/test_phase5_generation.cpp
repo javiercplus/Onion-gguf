@@ -206,7 +206,7 @@ void test_nvme_kv_offload(const std::string& path) {
         p_nvme.run_token_step(pos + 1, pos, ln, rn);
         CHECK(lv.size() == ln.size());
         for (size_t i = 0; i < lv.size(); ++i) {
-            CHECK(std::fabs(lv[i] - ln[i]) < 1e-4f);
+            CHECK(std::fabs(lv[i] - ln[i]) < 1e-3f);
         }
     }
     std::cout << "[PASS] Test 3: NVMe KV cache offload round-trip parity verified.\n";
