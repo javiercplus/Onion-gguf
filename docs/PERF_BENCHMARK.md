@@ -101,3 +101,59 @@ them.
    remaining gap needs a "resident-in-RAM compute" mode (weights live in RAM,
    MoE GEMMs on CPU AVX2, GPU only for what fits) — converging on llama.cpp's
    execution model.
+
+## RTX 3060 12 GB — Qwen4-35B-A3B-Uncensored AD-IQ2_XS (2026-12-31)
+
+### Environment
+
+- MSI Linux desktop: Intel Core i7-7700 (4 cores / 8 threads), 15.1 GiB RAM, Ubuntu Linux
+  x86_64, kernel 7.0.0-48-generic, ADATA SU630 SATA SSD on `/`.
+- NVIDIA GeForce RTX 3060, 12,288 MiB VRAM, driver 580.196.07, compute capability 8.6.
+- onion-gguf commit `55295ec`, `build-cuda`, CUDA 12.4 `nvcc`,
+  `-DONION_GGUF_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`, host compiler `g++-13`.
+- Model: `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` **AD-IQ2_XS**, two shards
+  (12.7 GB + 11.5 GB) merged with `llama-gguf-split --merge` to one 23 GB GGUF
+  (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf`). onion-gguf does not load the split
+  shards directly.
+
+### Command and method
+
+```bash
+./build-cuda/onion-gguf-cli --serve \
+  -m Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf \
+  --host 0.0.0.0 --port 8087 \
+  --vram-budget 11000 --ram-budget auto --experts-preload auto \
+  --ctx-size 16384 --kv-offload vram --kv-type q8_0 --flash-attn -v
+```
+
+- Same synthetic prompt sizes as a same-day RTX 3060 comparison: short (~35–36 prompt
+  tokens, cap 32/64), medium (~3,340 prompt tokens, cap 64), long (~13,705 prompt tokens,
+  asks for the hidden code, cap 32). Non-streaming `/v1/chat/completions`,
+  `temperature=0`, a fresh nonce per request. onion's response has no `timings` field;
+  TTFT and decode come from the verbose server log (`[Done] ... TTFT=... decode=... tok/s`).
+- Loaded layout: 40/41 dense layers in VRAM, 9,215 experts VRAM (8,471 MiB) + 1,025 mmap
+  RAM (1,049 MiB), 0 disk experts, KV q8_0 in VRAM (170 MiB), VRAM 10,936 / 11,000 MiB,
+  RAM 1,049 MiB. The first request after load includes startup overhead.
+- `--profile ide` (Q4_0 RAM KV, N-gram speculative, dynamic expert cache) on the same
+  model gave 3.64 s cold / 1.04 s warm short TTFT and 20.6 / 22.9 tok/s decode, slower
+  than the q8_0 VRAM configuration above.
+
+### Results
+
+| Request | Prompt tokens | TTFT | Effective prefill tok/s | Generated tokens | Decode tok/s | Wall s |
+|---|---:|---:|---:|---:|---:|---:|
+| short, cap 32 (first request) | 36 | 4,101.1 ms | 8.8 | 32 | 26.0 | 5.35 |
+| short, cap 64 (warm) | 35 | 962.1 ms | 36.4 | 64 | 28.2 | 3.28 |
+| medium, cap 64 | 3,340 | 99,843.5 ms | 33.5 | 64 | 26.9 | 103.54 |
+| long, cap 32 | 13,707 | 455,059.6 ms | 30.1 | 32 | 22.4 | 485.56 |
+
+Effective prefill is prompt tokens divided by TTFT. The server ignored
+`reasoning_effort="none"`, so at the 32/64-token caps the visible `content` was empty and
+tokens went to `reasoning_content`. A separate repeat of the same long prompt with a
+256-token cap hit the prefix cache (13,312 tokens): 256 tokens finished, 15.3 s TTFT,
+22.1 tok/s decode, and the exact hidden code (`GIZLI-KOD-2o6u7ly3`) was returned in
+`content`.
+
+Same machine, updated Strata 0.1.100 shortcut (Qwen4-35B-A3B GSQ-RCO IQ3_XXS, 131K
+context, MTP on) measured warm 84–1,752 tok/s prefill, 45–82 tok/s decode and 285–290
+tok/s long-prompt prefill; the two engines used different quantizations.
