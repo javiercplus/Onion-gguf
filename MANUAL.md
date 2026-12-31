@@ -51,7 +51,9 @@ cmake --build build-cpu -j
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-m, --model <path>` | *(required)* | Path to `.gguf` model file |
+| `-m, --model <path>` | *(required)* | Path to `.gguf` model file (or first shard `*-00001-of-0000N.gguf`) |
+| `--mmproj <path>` | *(none)* | Path to multimodal vision projector `.gguf` (e.g., Qwen-VL) |
+| `--mmproj-tier <mode>` | `on-demand` | Vision projector tier: `auto`, `vram`, `ram`, or `on-demand` |
 | `-p, --prompt <text>` | `"Hello onion-gguf"` | Input prompt for CLI generation |
 | `-n, --n-predict <N>` | `64` | Maximum tokens to generate |
 | `--vram-budget <MB>` | `auto` | Hard GPU VRAM cap in MiB. When unset, auto-detected as free VRAM − `--vram-headroom-mb` (nominal `3500`) |

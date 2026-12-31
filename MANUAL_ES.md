@@ -51,7 +51,9 @@ cmake --build build-cpu -j
 
 | Parámetro | Por defecto | Descripción |
 | :--- | :--- | :--- |
-| `-m, --model <ruta>` | *(obligatorio)* | Ruta al archivo `.gguf` |
+| `-m, --model <ruta>` | *(obligatorio)* | Ruta al archivo `.gguf` (o primer shard `*-00001-of-0000N.gguf`) |
+| `--mmproj <ruta>` | *(ninguno)* | Ruta al proyector multimodal de visión `.gguf` (ej. Qwen-VL) |
+| `--mmproj-tier <modo>` | `on-demand` | Tier del proyector de visión: `auto`, `vram`, `ram` u `on-demand` |
 | `-p, --prompt <texto>` | `"Hello onion-gguf"` | Prompt de entrada para inferencia CLI |
 | `-n, --n-predict <N>` | `64` | Número máximo de tokens a generar |
 | `--vram-budget <MB>` | `auto` | Límite estricto de VRAM en MiB. Sin especificar = VRAM libre − `--vram-headroom-mb` (nominal `3500`) |
