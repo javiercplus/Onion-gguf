@@ -134,6 +134,7 @@ cmake --build build-cpu -j
 | `--max-agent-steps <N>` | `12` | Maximum agent steps per task |
 | `--tool-timeout-ms <ms>` | `30000` | Timeout for each `bash` tool call |
 | `-v, --verbose` | `off` | Print real-time HTTP, prefill, parser state, and turn metrics to `stderr` |
+| `-q, --quiet` | `off` | Silence interactive `stderr` progress bars (`--pinned`) and prefill spinners (which auto-enable only when `stderr` is a TTY and never pollute `stdout`) |
 | `--log-tokens` / `--no-log-tokens` | `auto` | Stream live `[AI Think]`, `[AI Out]`, and `[AI Tool]` to `stderr` (ON by default with `-v`) |
 | `--chat`, `-i` | `off` | Interactive multi-turn terminal chat (`/clear`, `/stats`, `/exit`) |
 | `-h, --help` | — | Show CLI usage |
@@ -141,6 +142,20 @@ cmake --build build-cpu -j
 ---
 
 ## 3. CLI Usage Examples
+
+### Native Multi-Shard GGUF (`*-00001-of-0000N.gguf`)
+Split GGUF models load natively without `llama-gguf-split --merge` or duplicating ~23–24 GB on disk:
+- Always pass the **first shard** (`*-00001-of-0000N.gguf`) to `-m`.
+- Keep all shards (`00001..0000N`) in the **same directory** with their original filenames.
+- `onion-gguf` auto-detects the split via the filename pattern and `split.count` / `split.no` GGUF header metadata, dispatching per-tensor reads (`mmap`, `io_uring` `O_DIRECT`, and `qwen4exp` PLE table) directly to the matching shard.
+
+```bash
+./onion-gguf-cli \
+  -m /models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf \
+  --kv-type q8_0 --ctx-size 8192 --pinned --chat -n 512
+```
+
+> **Interactive `stderr` progress:** When `stderr` is a TTY (and `-q`/`--quiet` is not set), `--pinned` preloading prints a single-line `\r` progress bar (MiB and `%`) and prefill displays a lightweight elapsed-time spinner that clears (`\r\033[K`) before the first token—keeping `stdout` clean for piping.
 
 ### Hybrid GPU + RAM Interactive Chat (`gpt-oss-20b-MXFP4`, `11.709 tok/s` on 4 GB VRAM)
 ```bash
@@ -303,6 +318,20 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 2. Set the OpenAI API Base URL in your client to `http://<server-ip>:8080/v1` and model name to `onion-gguf`.
 3. Every response—including `OPTIONS` (`204`), `200`, `401`, `404`, `429`, `500`, and `text/event-stream`—includes full CORS headers (`Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Cache-Control`).
 4. **Reasoning (`reasoning_content`) & Tool Calling (`tools` / `tool_calls`):** `<think>...</think>` blocks are automatically extracted into `reasoning_content` (and `delta.reasoning_content` in SSE), while OpenAI `tools`, `tool_choice`, `role: "tool"` messages, and `<tool_call>...</tool_call>` responses map natively to `tool_calls` with `finish_reason: "tool_calls"`.
+5. **Per-Request `reasoning_effort`:** Passing `"reasoning_effort": "none"` (or `"off"`) in `/v1/chat/completions` disables thinking **for that request only** without mutating server config—preventing short `max_tokens` budgets from being consumed inside `reasoning_content` with an empty `content`:
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"onion-gguf","messages":[{"role":"user","content":"Reply OK"}],"reasoning_effort":"none","max_tokens":16}'
+```
+6. **`timings` Object:** Both `/v1/chat/completions` and `/v1/completions` include a `llama.cpp`-style `timings` object alongside `usage` in non-streaming responses and final SSE chunks for easy benchmarking without `-v` logs:
+```json
+"timings": {
+  "prompt_n": 24, "prompt_ms": 48.20, "prompt_per_second": 497.93,
+  "predicted_n": 16, "predicted_ms": 340.50, "predicted_per_second": 46.99,
+  "cache_n": 18
+}
+```
 
 ---
 

@@ -20,7 +20,8 @@ C++20 LLM inference engine over `ggml` + Linux `io_uring` (`O_DIRECT`) + **CUDA 
   - **Pure CPU Zero-Copy (`--backend cpu`):** Auto `vram_budget=0` + `bind_layer_zero_copy` + fused attention/router + `ggml_mul_mat_id` (`0.000 ms` DMA).
 - **Fused FlashAttention & Quantized KV:** Native `F16` / `Q8_0` / `Q4_0` KV caches with GQA, QK-Norm, NEOX/YaRN RoPE, Attention Sinks, and Longest-Common-Prefix (LCP) reuse.
 - **Supported Architectures:** `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, `qwen4exp` (Gated-DeltaNet + Hyper-Connections + zero-VRAM PLE), `gpt-oss` (`MXFP4` + Harmony), `bailingmoe`/`bailingmoe2`/`bailingmoe3` (Ling 3.0 KDA + MLA), `granite`/`granitehybrid`/`granitemoe`/`granitemoehybrid` (Mamba-2), `cohere`/`command-r`, `phi3`/`phi4`, `deepseek2`, and `llama`/`mistral` *(Gemma excluded)*.
-- **OpenAI Server & IDE Preset (`--profile ide`):** Drop-in `/v1/chat/completions` & `/v1/completions` for **Zed**, Open WebUI, Cline, and Roo Code — `max_concurrent=1` (FIFO queue), `reasoning_content` (`deepseek`/`none`), JSON + Qwen XML + Harmony `tool_calls`, N-gram speculative decoding, dynamic hot-expert VRAM promotion, and `/v1/cache/{stats,clear}`.
+- **Native Multi-Shard GGUF & CLI UX:** Directly loads split GGUFs (`*-00001-of-0000N.gguf` / `split.count`) across `mmap`, `io_uring` `O_DIRECT`, and `qwen4exp` PLE without merging, plus TTY `stderr` progress bars (`--pinned`) and prefill spinners (`-q`/`--quiet` to silence).
+- **OpenAI Server & IDE Preset (`--profile ide`):** Drop-in `/v1/chat/completions` & `/v1/completions` for **Zed**, Open WebUI, Cline, and Roo Code — `max_concurrent=1` (FIFO queue), `reasoning_content` (`deepseek`/`none`) + per-request `reasoning_effort: "none"`, `llama.cpp`-style `timings` JSON metrics, JSON + Qwen XML + Harmony `tool_calls`, N-gram speculative decoding, dynamic hot-expert VRAM promotion, and `/v1/cache/{stats,clear}`.
 
 ## Architecture
 
