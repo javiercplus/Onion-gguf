@@ -67,6 +67,9 @@ add_library(onion_gguf STATIC
     src/memory/kv_snapshot.cpp
     src/memory/kv_cache_dir.cpp
     src/memory/recurrent_state.cpp
+    src/vision/mmproj_loader.cpp
+    src/vision/image_preprocess.cpp
+    src/vision/vision_encoder.cpp
     src/architectures/moe_router.cpp
     src/runtime/sampler.cpp
     src/chat/chat_template.cpp
@@ -102,6 +105,7 @@ add_library(onion_gguf STATIC
     src/runtime/pipeline_decode.cpp
     src/runtime/pipeline_experts.cpp
     src/runtime/speculative.cpp
+    src/runtime/model_bundle.cpp
     src/server/http_stream_feed.cpp
     src/server/http_stream_parser.cpp
     src/server/http_lifecycle.cpp
@@ -120,6 +124,8 @@ target_include_directories(onion_gguf
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${ONION_GGUF_GGML_DIR}/include
+    PRIVATE
+        ${ONION_GGUF_GGML_DIR}/examples
 )
 
 target_link_libraries(onion_gguf
@@ -216,6 +222,11 @@ add_executable(test_phase13_mmap_hybrid_bailing3 tests/test_phase13_mmap_hybrid_
 target_link_libraries(test_phase13_mmap_hybrid_bailing3 PRIVATE onion_gguf)
 target_compile_options(test_phase13_mmap_hybrid_bailing3 PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME phase13_mmap_hybrid_bailing3 COMMAND test_phase13_mmap_hybrid_bailing3)
+
+add_executable(test_phase14_multimodal tests/test_phase14_multimodal.cpp)
+target_link_libraries(test_phase14_multimodal PRIVATE onion_gguf)
+target_compile_options(test_phase14_multimodal PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME phase14_multimodal COMMAND test_phase14_multimodal)
 
 add_executable(test_agent_tools tests/test_agent_tools.cpp)
 target_link_libraries(test_agent_tools PRIVATE onion_gguf)

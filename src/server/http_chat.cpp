@@ -151,6 +151,33 @@ void HttpServer::handle_chat_completions(int fd, const HttpRequest& req, uint64_
     int32_t pos = static_cast<int32_t>(cached_prefix);
     client_alive = run_prefill(fd, creq, cached_prefix, pin_target_pos, tools_active, pos, logits, rep);
 
+    if (cfg_.verbose && client_alive && !logits.empty()) {
+        size_t non_finite = 0;
+        std::array<std::pair<float, int32_t>, 5> top5{};
+        for (auto& p : top5) p = {-1e30f, -1};
+        for (size_t i = 0; i < logits.size(); ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v)) {
+                ++non_finite;
+                continue;
+            }
+            if (v > top5[4].first) {
+                top5[4] = {v, static_cast<int32_t>(i)};
+                for (int j = 4; j > 0 && top5[j].first > top5[j - 1].first; --j) {
+                    std::swap(top5[j], top5[j - 1]);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lck(log_mtx_);
+        std::cerr << "[Prefill Top-5] non_finite=" << non_finite;
+        for (int r = 0; r < 5 && top5[r].second >= 0; ++r) {
+            const std::string piece = !tokenizer_.empty() ? tokenizer_.decode({top5[r].second}) : "";
+            std::cerr << " | #" << (r + 1) << " id=" << top5[r].second
+                      << " logit=" << top5[r].first << " text=\"" << piece << "\"";
+        }
+        std::cerr << "\n" << std::flush;
+    }
+
     const auto ttft_t1 = std::chrono::steady_clock::now();
     const double ttft_ms = std::chrono::duration<double, std::milli>(ttft_t1 - req_t0).count();
 

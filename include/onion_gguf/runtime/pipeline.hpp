@@ -59,6 +59,7 @@ enum class Tier2ComputePolicy { Auto = 0, Cpu, GpuStream };
 
 struct PipelineConfig {
     std::string model_path;
+    std::string mmproj_path;
     size_t vram_budget_mb = 3500;
     int64_t ram_budget_mb = -1;  // -1 = auto (up to 50% of MemAvailable), 0 = disabled
     TierPolicy weights_tier = TierPolicy::Auto;
@@ -112,6 +113,12 @@ public:
                         std::vector<float>& out_logits,
                         TelemetryReport& telemetry);
 
+    void run_embedding_step(int32_t token_id,
+                            std::span<const float> external_embd,
+                            int32_t pos,
+                            std::vector<float>& out_logits,
+                            TelemetryReport& telemetry);
+
     /**
      * Zero-D2H-logit greedy decode step on StaticDecodeGraph:
      * runs compute graph on GPU and reads back only the 4-byte argmax token ID.
@@ -131,6 +138,14 @@ public:
                          std::vector<std::vector<float>>& out_logits,
                          TelemetryReport& telemetry,
                          bool only_last_logits = false);
+
+    void run_embedding_batch(std::span<const int32_t> token_ids,
+                             const std::unordered_map<size_t, std::vector<float>>& visual_embeddings,
+                             size_t batch_offset,
+                             int32_t start_pos,
+                             std::vector<std::vector<float>>& out_logits,
+                             TelemetryReport& telemetry,
+                             bool only_last_logits = false);
 
     void reset_kv_cache() {
         kv_cache_.clear();
@@ -188,6 +203,7 @@ public:
     }
     [[nodiscard]] bool is_flash_attn_active() const noexcept { return flash_attn_active_; }
     [[nodiscard]] int n_threads() const noexcept { return n_threads_; }
+    [[nodiscard]] ggml_threadpool_t cpu_threadpool() const noexcept { return cpu_threadpool_.get(); }
     [[nodiscard]] static int resolve_cpu_threads(int requested) noexcept;
     [[nodiscard]] bool is_io_uring_active() const noexcept { return reader_.is_io_uring_active(); }
     [[nodiscard]] bool is_direct_io() const noexcept { return reader_.is_direct_io(); }
@@ -252,6 +268,7 @@ private:
     void mmap_warmup_loop(std::stop_token stoken);
 
     void embed_token(int32_t token_id, std::vector<float>& out_hidden);
+    void prepare_external_embedding(std::span<const float> ext_embd, std::vector<float>& out_hidden) const;
     void execute_dense_layer(int layer_idx, int32_t pos, size_t vram_slot, bool pinned, std::vector<float>& hidden);
     void execute_dense_layer_batch(int layer_idx, int32_t start_pos, size_t vram_slot, bool pinned,
                                    std::vector<std::vector<float>>& hiddens, TelemetryReport& telemetry);

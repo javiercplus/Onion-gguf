@@ -67,7 +67,11 @@ bool apply_config_file(CliOptions& opts, const std::string& path, std::string* e
     }
     auto& cfg = opts.cfg;
     for (const auto& [key, val] : root.as_object()) {
-        if (key == "threads" && val.is_number()) {
+        if (key == "mmproj" && val.is_string()) {
+            cfg.mmproj_path = val.as_string();
+        } else if (key == "mmproj_tier" && val.is_string()) {
+            opts.mmproj_tier = val.as_string();
+        } else if (key == "threads" && val.is_number()) {
             cfg.n_threads = val.as_int(0);
         } else if (key == "vram_budget_mb" && val.is_number()) {
             cfg.vram_budget_mb = static_cast<size_t>(val.as_number());

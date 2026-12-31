@@ -19,10 +19,18 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
                                             int32_t pos,
                                             std::vector<float>& out_logits,
                                             TelemetryReport& telemetry) {
+    run_embedding_step(token_id, {}, pos, out_logits, telemetry);
+}
+
+void DoubleBufferedPipeline::run_embedding_step(int32_t token_id,
+                                                std::span<const float> external_embd,
+                                                int32_t pos,
+                                                std::vector<float>& out_logits,
+                                                TelemetryReport& telemetry) {
     if (pos < 0 || static_cast<size_t>(pos) >= kv_cache_.ctx_size()) {
-        throw std::out_of_range("DoubleBufferedPipeline::run_token_step: pos exceeds ctx_size");
+        throw std::out_of_range("DoubleBufferedPipeline::run_embedding_step: pos exceeds ctx_size");
     }
-    if (static_decode_.active) {
+    if (external_embd.empty() && static_decode_.active) {
         run_static_decode_step(token_id, pos, out_logits, telemetry);
         return;
     }
@@ -31,10 +39,14 @@ void DoubleBufferedPipeline::run_token_step(int32_t token_id,
 
     host_pool_.reset_all();
     std::vector<float> hidden;
-    embed_token(token_id, hidden);
+    if (!external_embd.empty()) {
+        prepare_external_embedding(external_embd, hidden);
+    } else {
+        embed_token(token_id, hidden);
+    }
 
     std::vector<float> ple_emb;
-    if (index_.hparams().has_ple()) {
+    if (index_.hparams().has_ple() && token_id >= 0) {
         fetch_ple_embedding(token_id, pos, ple_emb, telemetry);
     }
 
@@ -163,6 +175,18 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
                                              std::vector<std::vector<float>>& out_logits,
                                              TelemetryReport& telemetry,
                                              bool only_last_logits) {
+    static const std::unordered_map<size_t, std::vector<float>> kEmptyVisual;
+    run_embedding_batch(token_ids, kEmptyVisual, 0, start_pos, out_logits, telemetry, only_last_logits);
+}
+
+void DoubleBufferedPipeline::run_embedding_batch(
+    std::span<const int32_t> token_ids,
+    const std::unordered_map<size_t, std::vector<float>>& visual_embeddings,
+    size_t batch_offset,
+    int32_t start_pos,
+    std::vector<std::vector<float>>& out_logits,
+    TelemetryReport& telemetry,
+    bool only_last_logits) {
     const size_t B = token_ids.size();
     if (B == 0) {
         out_logits.clear();
@@ -170,11 +194,16 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
         return;
     }
     if (start_pos < 0 || static_cast<size_t>(start_pos) + B > kv_cache_.ctx_size()) {
-        throw std::out_of_range("DoubleBufferedPipeline::run_token_batch: batch exceeds ctx_size");
+        throw std::out_of_range("DoubleBufferedPipeline::run_embedding_batch: batch exceeds ctx_size");
     }
     if (B == 1) {
         out_logits.resize(1);
-        run_token_step(token_ids[0], start_pos, out_logits[0], telemetry);
+        auto vit = visual_embeddings.find(batch_offset);
+        if (vit != visual_embeddings.end()) {
+            run_embedding_step(token_ids[0], vit->second, start_pos, out_logits[0], telemetry);
+        } else {
+            run_token_step(token_ids[0], start_pos, out_logits[0], telemetry);
+        }
         return;
     }
 
@@ -184,10 +213,23 @@ void DoubleBufferedPipeline::run_token_batch(std::span<const int32_t> token_ids,
     host_pool_.reset_all();
     std::vector<std::vector<float>> hiddens(B);
     std::vector<std::vector<float>> ple_embs(B);
+    const size_t ple_dim = index_.hparams().has_ple()
+                               ? static_cast<size_t>(index_.hparams().ple_n_heads()) *
+                                     static_cast<size_t>(index_.hparams().ple_head_dim)
+                               : 0;
     for (size_t b = 0; b < B; ++b) {
-        embed_token(token_ids[b], hiddens[b]);
+        auto vit = visual_embeddings.find(batch_offset + b);
+        if (vit != visual_embeddings.end()) {
+            prepare_external_embedding(vit->second, hiddens[b]);
+        } else {
+            embed_token(token_ids[b], hiddens[b]);
+        }
         if (index_.hparams().has_ple()) {
-            fetch_ple_embedding(token_ids[b], start_pos + static_cast<int32_t>(b), ple_embs[b], telemetry);
+            if (token_ids[b] >= 0) {
+                fetch_ple_embedding(token_ids[b], start_pos + static_cast<int32_t>(b), ple_embs[b], telemetry);
+            } else {
+                ple_embs[b].assign(ple_dim, 0.0f);
+            }
             kv_cache_.record_token(token_ids[b], start_pos + static_cast<int32_t>(b));
         }
     }

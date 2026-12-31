@@ -34,6 +34,8 @@ struct TempFileGuard {
 struct CliOptions {
     bool vram_budget_explicit = false;
     std::string chat_template_file;
+    std::string mmproj_tier = "on-demand";
+    std::vector<std::string> image_paths;
     onion_gguf::PipelineConfig cfg;
     onion_gguf::SpeculativeConfig spec_cfg;
     onion_gguf::SamplingConfig samp_cfg;

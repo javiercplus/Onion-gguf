@@ -1,9 +1,13 @@
 #include "onion_gguf/server/http_server.hpp"
 
+#include "onion_gguf/runtime/model_bundle.hpp"
 #include "onion_gguf/server/http_json.hpp"
 #include "onion_gguf/server/http_tool_parse.hpp"
+#include "onion_gguf/vision/image_preprocess.hpp"
+#include "onion_gguf/vision/vision_encoder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -29,6 +33,7 @@ bool HttpServer::parse_chat_request(const JsonValue& root,
         return false;
     }
 
+    std::vector<ImageAttachment> pending_images;
     out.messages.reserve(msg_it->second.as_array().size());
     for (const auto& m : msg_it->second.as_array()) {
         if (!m.is_object()) {
@@ -54,8 +59,40 @@ bool HttpServer::parse_chat_request(const JsonValue& root,
                         cm.content += part.as_string();
                     } else if (part.is_object()) {
                         const auto& pobj = part.as_object();
-                        if (auto txt_it = pobj.find("text");
-                            txt_it != pobj.end() && txt_it->second.is_string()) {
+                        const auto type_it = pobj.find("type");
+                        const std::string ptype = (type_it != pobj.end() && type_it->second.is_string())
+                                                      ? type_it->second.as_string()
+                                                      : "";
+                        if (ptype == "image_url") {
+                            auto iu_it = pobj.find("image_url");
+                            if (iu_it == pobj.end() || !iu_it->second.is_object()) {
+                                err = "image_url part must be an object";
+                                return false;
+                            }
+                            auto url_it = iu_it->second.as_object().find("url");
+                            if (url_it == iu_it->second.as_object().end() || !url_it->second.is_string()) {
+                                err = "image_url.url must be a string";
+                                return false;
+                            }
+                            const std::string& url = url_it->second.as_string();
+                            if (url.starts_with("http://") || url.starts_with("https://")) {
+                                err = "Remote image URLs are not supported; use data:image/...;base64,...";
+                                return false;
+                            }
+                            ImageAttachment att;
+                            try {
+                                att.bytes = decode_base64(url);
+                            } catch (const std::exception& ex) {
+                                err = std::string("Invalid base64 image: ") + ex.what();
+                                return false;
+                            }
+                            att.hash = hash_image_bytes(att.bytes);
+                            const size_t img_idx = pending_images.size();
+                            pending_images.push_back(att);
+                            cm.images.push_back(std::move(att));
+                            cm.content += "<|vision_start|>\x1EONION_IMG_" + std::to_string(img_idx) + "\x1E<|vision_end|>";
+                        } else if (auto txt_it = pobj.find("text");
+                                   txt_it != pobj.end() && txt_it->second.is_string()) {
                             cm.content += txt_it->second.as_string();
                         }
                     }
@@ -223,20 +260,90 @@ bool HttpServer::parse_chat_request(const JsonValue& root,
         }
     }
 
-    if (!tokenizer_.empty()) {
-        out.prompt_ids = tokenizer_.encode(out.formatted_prompt, /*allow_special=*/true);
+    auto encode_text_segment = [&](const std::string& seg) {
+        if (seg.empty()) return;
+        if (!tokenizer_.empty()) {
+            auto ids = tokenizer_.encode(seg, /*allow_special=*/true);
+            out.prompt_ids.insert(out.prompt_ids.end(), ids.begin(), ids.end());
+        } else {
+            const size_t vocab_sz =
+                std::max<size_t>(1, static_cast<size_t>(pipeline_.index().hparams().n_vocab));
+            for (unsigned char ch : seg) {
+                out.prompt_ids.push_back(static_cast<int32_t>(ch % vocab_sz));
+            }
+        }
+    };
+
+    if (pending_images.empty()) {
+        encode_text_segment(out.formatted_prompt);
         if (out.prompt_ids.empty()) {
-            out.prompt_ids.push_back(tokenizer_.bos_id() >= 0 ? tokenizer_.bos_id() : 0);
+            out.prompt_ids.push_back(!tokenizer_.empty() && tokenizer_.bos_id() >= 0 ? tokenizer_.bos_id() : 1);
         }
-    } else {
-        const size_t vocab_sz =
-            std::max<size_t>(1, static_cast<size_t>(pipeline_.index().hparams().n_vocab));
-        for (unsigned char ch : out.formatted_prompt) {
-            out.prompt_ids.push_back(static_cast<int32_t>(ch % vocab_sz));
+        return true;
+    }
+
+    if (!vision_) {
+        err = "Image input requires --mmproj to be loaded";
+        return false;
+    }
+
+    size_t cursor = 0;
+    for (size_t k = 0; k < pending_images.size(); ++k) {
+        const std::string marker = "\x1EONION_IMG_" + std::to_string(k) + "\x1E";
+        const size_t pos = out.formatted_prompt.find(marker, cursor);
+        if (pos != std::string::npos) {
+            encode_text_segment(out.formatted_prompt.substr(cursor, pos - cursor));
+            cursor = pos + marker.size();
         }
-        if (out.prompt_ids.empty()) {
-            out.prompt_ids.push_back(1);
+
+        VisionEncodeResult enc;
+        try {
+            const DecodedImage dec = decode_image_bytes(pending_images[k].bytes);
+            const PreprocessedImage prep = preprocess_qwen_vl_image(dec, vision_->model().hparams());
+            enc = vision_->encode(prep);
+        } catch (const std::exception& ex) {
+            err = std::string("Failed to encode image: ") + ex.what();
+            return false;
         }
+
+        if (cfg_.verbose && !enc.embeddings.empty()) {
+            double sum = 0.0;
+            double sq = 0.0;
+            float mn = enc.embeddings[0];
+            float mx = enc.embeddings[0];
+            size_t non_finite = 0;
+            for (float v : enc.embeddings) {
+                if (!std::isfinite(v)) {
+                    ++non_finite;
+                    continue;
+                }
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+                sum += v;
+                sq += static_cast<double>(v) * v;
+            }
+            const double mean = sum / static_cast<double>(enc.embeddings.size());
+            const double l2 = std::sqrt(sq / static_cast<double>(std::max(1, enc.n_tokens)));
+            std::lock_guard<std::mutex> lck(log_mtx_);
+            std::cerr << "[Vision] image #" << k << ": n_tokens=" << enc.n_tokens
+                      << ", embd_dim=" << enc.embd_dim
+                      << ", min=" << mn << ", max=" << mx
+                      << ", mean=" << mean << ", l2_norm=" << l2
+                      << ", non_finite=" << non_finite << "\n" << std::flush;
+        }
+
+        const size_t start_pos = out.prompt_ids.size();
+        for (int p = 0; p < enc.n_tokens; ++p) {
+            const int32_t syn_id = make_synthetic_visual_token_id(pending_images[k].hash, p);
+            out.prompt_ids.push_back(syn_id);
+            const float* emb_ptr = enc.embeddings.data() + static_cast<size_t>(p) * enc.embd_dim;
+            out.visual_embeddings.emplace(
+                start_pos + static_cast<size_t>(p),
+                std::vector<float>(emb_ptr, emb_ptr + enc.embd_dim));
+        }
+    }
+    if (cursor < out.formatted_prompt.size()) {
+        encode_text_segment(out.formatted_prompt.substr(cursor));
     }
     return true;
 }

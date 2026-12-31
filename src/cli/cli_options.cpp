@@ -24,6 +24,9 @@ void handle_signal(int /*sig*/) {
 void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << "  -m, --model <path>       Path to .gguf model file\n"
+              << "  --mmproj <path>          Path to multimodal projector .gguf (e.g. Qwen-VL)\n"
+              << "  --mmproj-tier <mode>     Projector tier: auto|vram|ram|on-demand (default: on-demand)\n"
+              << "  --image <path>           Attach image file for CLI prompt (repeatable)\n"
               << "  -p, --prompt <text>      Input prompt (default: \"Hello onion-gguf\")\n"
               << "  --serve                  Start OpenAI-compatible HTTP/1.1 + SSE server\n"
               << "  --profile <name>         Preset profile: ide|agentic (Q4_0 RAM KV, batch=512, spec-ngram, dyn-experts, max_concurrent=1; later flags override)\n"
@@ -204,6 +207,15 @@ std::optional<CliOptions> parse_cli_args(int argc, char** argv) {
     FlagTable table;
 
     bind_flag(table, {"-m", "--model"}, [&](std::string_view f) { opts.cfg.model_path = next_arg(f); });
+    bind_flag(table, {"--mmproj"}, [&](std::string_view f) { opts.cfg.mmproj_path = next_arg(f); });
+    bind_flag(table, {"--mmproj-tier"}, [&](std::string_view f) {
+        const std::string tier = next_arg(f);
+        if (tier != "auto" && tier != "vram" && tier != "ram" && tier != "on-demand") {
+            throw std::invalid_argument("Invalid --mmproj-tier: " + tier);
+        }
+        opts.mmproj_tier = tier;
+    });
+    bind_flag(table, {"--image"}, [&](std::string_view f) { opts.image_paths.push_back(next_arg(f)); });
     bind_flag(table, {"-p", "--prompt"}, [&](std::string_view f) {
         opts.prompt = next_arg(f);
         opts.prompt_explicit = true;

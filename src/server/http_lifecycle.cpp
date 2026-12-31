@@ -23,10 +23,14 @@ namespace onion_gguf {
 
 using namespace detail;
 
-HttpServer::HttpServer(ServerConfig cfg, DoubleBufferedPipeline& pipeline, const GgufTokenizer& tokenizer)
+HttpServer::HttpServer(ServerConfig cfg,
+                       DoubleBufferedPipeline& pipeline,
+                       const GgufTokenizer& tokenizer,
+                       const VisionEncoder* vision)
     : cfg_(std::move(cfg))
     , pipeline_(pipeline)
-    , tokenizer_(tokenizer) {}
+    , tokenizer_(tokenizer)
+    , vision_(vision) {}
 
 HttpServer::~HttpServer() {
     stop();

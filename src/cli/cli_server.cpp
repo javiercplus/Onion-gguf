@@ -1,8 +1,11 @@
 #include "onion_gguf/cli/cli_options.hpp"
+#include "onion_gguf/vision/mmproj_loader.hpp"
+#include "onion_gguf/vision/vision_encoder.hpp"
 
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 namespace onion_gguf {
@@ -19,10 +22,18 @@ int run_server(DoubleBufferedPipeline& pipeline, const GgufTokenizer& tokenizer,
             std::signal(SIGINT, handle_signal);
             std::signal(SIGTERM, handle_signal);
 
-            onion_gguf::HttpServer server(srv_cfg, pipeline, tokenizer);
+            std::unique_ptr<onion_gguf::VisionEncoder> vision;
+            if (!cfg.mmproj_path.empty()) {
+                auto mmproj = onion_gguf::MmprojModel::load(cfg.mmproj_path);
+                vision = std::make_unique<onion_gguf::VisionEncoder>(
+                    std::move(mmproj), pipeline.n_threads(), pipeline.cpu_threadpool());
+            }
+
+            onion_gguf::HttpServer server(srv_cfg, pipeline, tokenizer, vision.get());
             server.start();
             std::cout << "Server     : http://" << srv_cfg.host << ":" << server.bound_port()
                       << " (model_id=" << srv_cfg.model_id
+                      << ", mmproj=" << (vision ? "ON" : "OFF")
                       << ", unified_kv=" << (srv_cfg.unified_kv ? "ON" : "OFF")
                       << ", max_concurrent=" << srv_cfg.max_concurrent
                       << ", max_queue=" << srv_cfg.max_queue_size

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,12 +31,19 @@ struct ToolFunctionDef {
     std::string parameters_json;  // JSON schema string (e.g. "{\"type\":\"object\",...}")
 };
 
+struct ImageAttachment {
+    std::vector<uint8_t> bytes;
+    uint64_t hash = 0;
+    std::string media_type;
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
     std::string name;
+    std::vector<ImageAttachment> images;
 
     ChatMessage() = default;
     ChatMessage(std::string r, std::string c) : role(std::move(r)), content(std::move(c)) {}

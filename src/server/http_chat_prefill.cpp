@@ -47,8 +47,10 @@ bool HttpServer::run_prefill(int fd,
             if (pin_target_pos > i && pin_target_pos < i + chunk) {
                 chunk = pin_target_pos - i;
             }
-            pipeline_.run_token_batch(
+            pipeline_.run_embedding_batch(
                 std::span<const int32_t>(prompt_ids.data() + i, chunk),
+                creq.visual_embeddings,
+                i,
                 pos,
                 batch_logits,
                 rep,
@@ -106,7 +108,11 @@ bool HttpServer::run_prefill(int fd,
                 }
                 break;
             }
-            pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+            if (auto vit = creq.visual_embeddings.find(i); vit != creq.visual_embeddings.end()) {
+                pipeline_.run_embedding_step(prompt_ids[i], vit->second, pos++, logits, rep);
+            } else {
+                pipeline_.run_token_step(prompt_ids[i], pos++, logits, rep);
+            }
             if (cfg_.prefix_cache) {
                 cached_prompt_tokens_.push_back(prompt_ids[i]);
             }

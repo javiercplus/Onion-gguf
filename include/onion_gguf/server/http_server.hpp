@@ -22,6 +22,8 @@
 
 namespace onion_gguf {
 
+class VisionEncoder;
+
 enum class ReasoningFormat {
     DeepSeek = 0,
     None,
@@ -124,6 +126,7 @@ struct ChatCompletionRequest {
     std::string tool_choice = "auto";
     std::string formatted_prompt;
     std::vector<int32_t> prompt_ids;
+    std::unordered_map<size_t, std::vector<float>> visual_embeddings;
     SamplingConfig samp_cfg;
     int max_tokens = 4096;
     bool stream = false;
@@ -170,7 +173,10 @@ struct HttpRequest {
  */
 class HttpServer {
 public:
-    HttpServer(ServerConfig cfg, DoubleBufferedPipeline& pipeline, const GgufTokenizer& tokenizer);
+    HttpServer(ServerConfig cfg,
+               DoubleBufferedPipeline& pipeline,
+               const GgufTokenizer& tokenizer,
+               const VisionEncoder* vision = nullptr);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -258,6 +264,7 @@ private:
     ServerConfig cfg_;
     DoubleBufferedPipeline& pipeline_;
     const GgufTokenizer& tokenizer_;
+    const VisionEncoder* vision_ = nullptr;
 
     UniqueFd listen_fd_;
     UniqueFd wakeup_fd_;

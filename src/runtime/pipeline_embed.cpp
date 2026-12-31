@@ -67,4 +67,30 @@ void DoubleBufferedPipeline::embed_token(int32_t token_id, std::vector<float>& o
     }
 }
 
+void DoubleBufferedPipeline::prepare_external_embedding(std::span<const float> ext_embd,
+                                                          std::vector<float>& out_hidden) const {
+    const size_t n_embd = static_cast<size_t>(index_.hparams().n_embd);
+    if (ext_embd.size() != n_embd) {
+        throw std::invalid_argument("prepare_external_embedding: size mismatch with n_embd");
+    }
+    out_hidden.assign(ext_embd.begin(), ext_embd.end());
+
+    const float embd_scale = index_.hparams().embedding_scale;
+    if (embd_scale != 1.0f) {
+        for (float& v : out_hidden) {
+            v *= embd_scale;
+        }
+    }
+
+    if (index_.hparams().is_qwen4exp()) {
+        const size_t hc_count = static_cast<size_t>(std::max(1, index_.hparams().hc_count));
+        if (hc_count > 1) {
+            out_hidden.resize(n_embd * hc_count);
+            for (size_t c = 1; c < hc_count; ++c) {
+                std::memcpy(out_hidden.data() + c * n_embd, out_hidden.data(), n_embd * sizeof(float));
+            }
+        }
+    }
+}
+
 }  // namespace onion_gguf

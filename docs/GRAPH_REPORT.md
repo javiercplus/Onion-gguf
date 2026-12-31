@@ -561,3 +561,18 @@ _Questions this graph is uniquely positioned to answer:_
   _`KvCache` has 17 INFERRED edges - model-reasoned connections that need verification._
 - **Should `DoubleBufferedPipeline::moe_batch_experts` be split into smaller, more focused modules?**
   _Cohesion score 0.05656108597285068 - nodes in this community are weakly interconnected._
+
+
+## Multimodal Extension (Phase 14 — `--mmproj` / Qwen-VL)
+
+- **`vision/` layer** (`core -> gguf -> memory -> vision -> architectures -> runtime -> chat -> server/cli`):
+  - `include/onion_gguf/vision/mmproj_loader.hpp` + `src/vision/mmproj_loader.cpp`: `MmprojModel` (RAII `MappedFile` + `ggml_context_ptr`, `0 B` VRAM) parses `clip.projector_type` (`Qwen2VL`, `Qwen25VL`, `Qwen3VL`, `Qwen4VL`) and `clip.vision.*` hyperparameters.
+  - `include/onion_gguf/vision/image_preprocess.hpp` + `src/vision/image_preprocess.cpp`: `decode_base64`, `decode_image_bytes` / `decode_image_file` (`stb_image.h` with `UniqueFd`), `compute_qwen_vl_smart_resize`, `preprocess_qwen_vl_image` (CHW normalization), and `hash_image_bytes` (FNV-1a 64-bit).
+  - `include/onion_gguf/vision/vision_encoder.hpp` + `src/vision/vision_encoder.cpp`: `VisionEncoder` executes the Qwen-VL ViT + spatial merger (`M x M`) + projector MLP (`mm.0`/`mm.2`) on-demand on CPU (sharing `cpu_threadpool_`, `0 B` VRAM).
+- **`runtime/` integration**:
+  - `include/onion_gguf/runtime/model_bundle.hpp` + `src/runtime/model_bundle.cpp`: `ModelBundle` coordinates `DoubleBufferedPipeline` + `std::unique_ptr<VisionEncoder>`; `make_synthetic_visual_token_id()` generates deterministic negative token IDs (`splitmix64`) for `KvCache::match_prefix()`.
+  - `DoubleBufferedPipeline::run_embedding_step()` + `prepare_external_embedding()` (`pipeline_decode.cpp` / `pipeline_embed.cpp`) inject visual embeddings with `embedding_scale` and `qwen4exp` `hc_count` replication.
+- **CLI & HTTP OpenAI**:
+  - `CliOptions` / `cli_options.cpp` / `cli_config.cpp` / `cli_server.cpp`: `--mmproj <path>`, `--mmproj-tier auto|vram|ram|on-demand` (default `on-demand`), `--image <path>`, and `--config` keys `"mmproj"` / `"mmproj_tier"`.
+  - `ChatMessage::images` (`ImageAttachment`) + `HttpServer::parse_chat_request()` (`http_chat_parse.cpp`) + `HttpServer::run_prefill()` (`http_chat_prefill.cpp`): parses `image_url` (`data:image/...;base64,...`, rejecting remote HTTP URLs), encodes via `VisionEncoder`, and injects embeddings + negative synthetic IDs into prefill and LCP prefix cache.
+- **Verification**: `tests/test_phase14_multimodal.cpp` (`phase14_multimodal`) covers `MmprojModel`, `image_preprocess`, `VisionEncoder`, `KvCache::match_prefix` with negative visual IDs, `ImageAttachment`, `/proc/self/fd` balance, and `mallinfo2().uordblks` steady-state heap stability.
